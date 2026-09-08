@@ -7,6 +7,12 @@ export interface InlineKeyboardMarkup {
 	inline_keyboard: InlineKeyboardButton[][];
 }
 
+export interface ForceReplyMarkup {
+	force_reply: true;
+}
+
+export type ReplyMarkup = InlineKeyboardMarkup | ForceReplyMarkup;
+
 export function button(text: string, callback_data: string): InlineKeyboardButton {
 	return { text, callback_data };
 }
@@ -67,7 +73,7 @@ export async function sendMessage(
 	botToken: string,
 	chatId: number,
 	text: string,
-	extra?: { reply_markup?: InlineKeyboardMarkup },
+	extra?: { reply_markup?: ReplyMarkup },
 ): Promise<Response> {
 	return callTelegramApi(botToken, 'sendMessage', { chat_id: chatId, text, ...extra });
 }
@@ -77,7 +83,7 @@ export async function editMessageText(
 	chatId: number,
 	messageId: number,
 	text: string,
-	extra?: { reply_markup?: InlineKeyboardMarkup },
+	extra?: { reply_markup?: ReplyMarkup },
 ): Promise<Response> {
 	return callTelegramApi(botToken, 'editMessageText', { chat_id: chatId, message_id: messageId, text, ...extra });
 }

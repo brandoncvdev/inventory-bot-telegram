@@ -5,6 +5,7 @@ import { getGoogleAccessToken } from '../src/google-auth';
 import { fetchRows, findRowByKey, updateCells } from '../src/sheets';
 import { DOMAINS, type DomainId } from '../src/domains';
 import { encodeCb } from '../src/telegram';
+import { clearFlow, getFlow, putFlow, type FlowState } from '../src/state';
 
 vi.mock('../src/google-auth', () => ({
 	getGoogleAccessToken: vi.fn(),
@@ -16,6 +17,12 @@ vi.mock('../src/sheets', () => ({
 	updateCells: vi.fn(),
 }));
 
+vi.mock('../src/state', () => ({
+	getFlow: vi.fn(),
+	putFlow: vi.fn(),
+	clearFlow: vi.fn(),
+}));
+
 const IncomingRequest = Request<unknown, IncomingRequestCfProperties>;
 
 const testEnv: Env = {
@@ -25,14 +32,34 @@ const testEnv: Env = {
 	ALLOWED_USER_IDS: '111111111,222222222',
 	WEBHOOK_SECRET: 'test-webhook-secret',
 	SHEET_ID: 'test-sheet-id',
+	FLOW_KV: {} as KVNamespace,
 };
 
 function telegramUpdate(userId: number, chatId: number, text: string) {
 	return { message: { from: { id: userId }, chat: { id: chatId }, text } };
 }
 
+function telegramReply(userId: number, chatId: number, text: string, replyToMessageId: number) {
+	return { message: { from: { id: userId }, chat: { id: chatId }, text, reply_to_message: { message_id: replyToMessageId } } };
+}
+
 function telegramCallback(userId: number, chatId: number, messageId: number, data: string) {
 	return { callback_query: { id: 'cbq-1', from: { id: userId }, message: { chat: { id: chatId }, message_id: messageId }, data } };
+}
+
+function pendingFlow(overrides: Partial<FlowState> = {}): FlowState {
+	const now = Date.now();
+	return {
+		v: 1,
+		domain: 'equipo',
+		key: 'EQ-01',
+		fieldId: 'usuario',
+		chatId: 1,
+		promptMessageId: 501,
+		createdAt: now,
+		expiresAt: now + 300_000,
+		...overrides,
+	};
 }
 
 async function runWebhook(body: unknown, secret: string | undefined = testEnv.WEBHOOK_SECRET) {
@@ -58,6 +85,9 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(fetchRows).mockReset();
 		vi.mocked(findRowByKey).mockReset();
 		vi.mocked(updateCells).mockReset();
+		vi.mocked(getFlow).mockReset().mockResolvedValue(null);
+		vi.mocked(putFlow).mockReset();
+		vi.mocked(clearFlow).mockReset();
 		fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ok: true }));
 	});
 
@@ -143,36 +173,163 @@ describe('telegram inventory bot webhook', () => {
 		['/ee', 'equipo'],
 		['/es', 'servidor'],
 		['/ei', 'impresora'],
-	])('%s editar', (alias, domainId) => {
+	])('%s editar entry point', (alias, domainId) => {
 		const domain = DOMAINS[domainId];
 
-		it(`routes to the ${domainId} domain and rejects an unrecognized field`, async () => {
-			await runWebhook(telegramUpdate(111111111, 1, `${alias} KEY1 not-a-real-field valor`));
+		it(`shows a field-pick keyboard for ${domainId} when the key is found, with no write`, async () => {
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: domain.fields.map((_, i) => `value-${i}`) });
+
+			await runWebhook(telegramUpdate(111111111, 1, `${alias} KEY1`));
 
 			expect(updateCells).not.toHaveBeenCalled();
-			expect(sentTexts()[0]).toContain('no reconocido');
+			const editableFields = domain.fields.filter((f) => f.editable);
+			const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+			expect(buttons.map((b: { text: string }) => b.text)).toEqual(editableFields.map((f) => f.label));
+			expect(buttons.every((b: { callback_data: string }) => b.callback_data.startsWith(`f:${domain.letter}:KEY1:`))).toBe(true);
 		});
 
-		it(`routes to the ${domainId} domain, updates the matching cell and confirms`, async () => {
-			const editableField = domain.fields.find((f) => f.editable)!;
-			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: [] });
-
-			await runWebhook(telegramUpdate(111111111, 1, `${alias} KEY1 ${editableField.id} nuevo valor`));
-
-			expect(updateCells).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }), 5, [
-				{ fieldId: editableField.id, value: 'nuevo valor' },
-			]);
-			expect(sentTexts()).toEqual([expect.stringContaining('nuevo valor')]);
-		});
-
-		it(`routes to the ${domainId} domain and replies with a not-found message when the key does not exist`, async () => {
+		it(`replies with a not-found message for ${domainId} when the key does not exist`, async () => {
 			vi.mocked(findRowByKey).mockResolvedValue(null);
-			const editableField = domain.fields.find((f) => f.editable)!;
 
-			await runWebhook(telegramUpdate(111111111, 1, `${alias} NOPE ${editableField.id} valor`));
+			await runWebhook(telegramUpdate(111111111, 1, `${alias} NOPE`));
+
+			expect(sentTexts()[0]).toContain('NOPE');
+			expect(updateCells).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('guided edit flow (field pick -> value capture -> confirm)', () => {
+		it('field-pick callback sends a force_reply prompt and stores the flow in KV', async () => {
+			fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 501 } }));
+
+			await runWebhook(telegramCallback(111111111, 1, 50, encodeCb(['f', 'e', 'EQ-01', 'usuario'])));
+
+			expect(calledMethods()).toEqual(['sendMessage', 'answerCallbackQuery']);
+			expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+			expect(putFlow).toHaveBeenCalledWith(
+				testEnv.FLOW_KV,
+				'111111111',
+				expect.objectContaining({ domain: 'equipo', key: 'EQ-01', fieldId: 'usuario', chatId: 1, promptMessageId: 501 }),
+			);
+		});
+
+		it('overwrites a pending flow when a second field is picked, notifies about the cancelled edit, and the superseded prompt then fails the id check', async () => {
+			vi.mocked(getFlow).mockResolvedValueOnce(pendingFlow({ fieldId: 'usuario', promptMessageId: 501 }));
+			fetchSpy.mockResolvedValueOnce(Response.json({ ok: true }));
+			fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 777 } }));
+
+			await runWebhook(telegramCallback(111111111, 1, 50, encodeCb(['f', 'e', 'EQ-01', 'ip'])));
+
+			expect(sentTexts()[0]).toContain('Cancelé la edición pendiente de EQ-01.usuario');
+			expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ fieldId: 'ip', promptMessageId: 777 }));
+
+			vi.mocked(getFlow).mockResolvedValueOnce(pendingFlow({ fieldId: 'ip', promptMessageId: 777 }));
+			fetchSpy.mockClear();
+			await runWebhook(telegramReply(111111111, 1, 'valor tardío', 501));
+			expect(fetchSpy).not.toHaveBeenCalled();
+			expect(updateCells).not.toHaveBeenCalled();
+		});
+
+		it('rejects a reply whose reply_to_message.message_id does not match the stored promptMessageId', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingFlow({ promptMessageId: 501 }));
+
+			await runWebhook(telegramReply(111111111, 1, 'nuevo valor', 999));
+
+			expect(fetchSpy).not.toHaveBeenCalled();
+			expect(putFlow).not.toHaveBeenCalled();
+			expect(updateCells).not.toHaveBeenCalled();
+		});
+
+		it('replies that the edit expired and applies no write when the flow is gone by reply time', async () => {
+			vi.mocked(getFlow).mockResolvedValue(null);
+
+			await runWebhook(telegramReply(111111111, 1, 'nuevo valor', 501));
+
+			expect(sentTexts()).toEqual([expect.stringContaining('expiró')]);
+			expect(updateCells).not.toHaveBeenCalled();
+		});
+
+		it('captures a matching reply as the new value, shows current -> new with Confirmar/Cancelar, and does not write yet', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingFlow({ promptMessageId: 501 }));
+			vi.mocked(findRowByKey).mockResolvedValue({
+				rowNumber: 5,
+				row: ['EQ-01', 'Juan Actual', '10.0.0.1', 'PC-01', 'Piso 3', 'Sistemas'],
+			});
+
+			await runWebhook(telegramReply(111111111, 1, 'Juan Nuevo', 501));
 
 			expect(updateCells).not.toHaveBeenCalled();
-			expect(sentTexts()[0]).toContain('NOPE');
+			expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ value: 'Juan Nuevo' }));
+			expect(bodyOf(0).text).toContain('Juan Actual → Juan Nuevo');
+			const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
+			expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
+		});
+
+		it('replies that the edit expired and applies no write when Confirmar is tapped after the flow is gone', async () => {
+			vi.mocked(getFlow).mockResolvedValue(null);
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+			expect(updateCells).not.toHaveBeenCalled();
+			expect(bodyOf(0)).toMatchObject({ show_alert: true });
+			expect(bodyOf(0).text).toContain('expiró');
+		});
+
+		it('clears the flow with no write and replies cancelado when Cancelar is tapped', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingFlow({ value: 'Juan Nuevo' }));
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['x'])));
+
+			expect(updateCells).not.toHaveBeenCalled();
+			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+			expect(sentTexts()[0]).toContain('ancelad');
+		});
+
+		describe.each<[DomainId, number]>([
+			['equipo', 1],
+			['impresora', 1],
+			['servidor', 2],
+		])('Confirmar for domain %s', (domainId, expectedCellUpdates) => {
+			const domain = DOMAINS[domainId];
+
+			it(`writes ${expectedCellUpdates} cell update(s), re-resolving the row fresh by key (never a cached rowNumber)`, async () => {
+				const editableField = domain.fields.find((f) => f.editable && f.id !== domain.autoStamp?.fieldId)!;
+				vi.mocked(getFlow).mockResolvedValue(
+					pendingFlow({ domain: domainId, key: 'KEY1', fieldId: editableField.id, value: 'nuevo valor' }),
+				);
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 9, row: domain.fields.map(() => 'x') });
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+				expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }), 'KEY1');
+				const updates = vi.mocked(updateCells).mock.calls[0][4];
+				expect(updates).toHaveLength(expectedCellUpdates);
+				expect(updates[0]).toEqual({ fieldId: editableField.id, value: 'nuevo valor' });
+				if (domain.autoStamp) {
+					expect(updates[1]).toEqual({ fieldId: domain.autoStamp.fieldId, value: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
+				}
+				expect(updateCells).toHaveBeenCalledWith(
+					'fake-access-token',
+					testEnv.SHEET_ID,
+					expect.objectContaining({ id: domainId }),
+					9,
+					updates,
+				);
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+			});
+		});
+
+		it('produces exactly one cell update for servidor when the edited field is ultima-actualizacion itself', async () => {
+			const domain = DOMAINS.servidor;
+			vi.mocked(getFlow).mockResolvedValue(
+				pendingFlow({ domain: 'servidor', key: 'KEY1', fieldId: 'ultima-actualizacion', value: '2026-01-01' }),
+			);
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 9, row: domain.fields.map(() => 'x') });
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+			const updates = vi.mocked(updateCells).mock.calls[0][4];
+			expect(updates).toEqual([{ fieldId: 'ultima-actualizacion', value: '2026-01-01' }]);
 		});
 	});
 

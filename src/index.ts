@@ -1,5 +1,5 @@
 import { getGoogleAccessToken } from './google-auth';
-import { fetchRows, findRowByKey, updateCells } from './sheets';
+import { fetchRows, findRowByKey, updateCells, type CellUpdate } from './sheets';
 import { ALIASES, aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
 import {
 	answerCallbackQuery,
@@ -11,6 +11,7 @@ import {
 	sendMessage,
 	type InlineKeyboardMarkup,
 } from './telegram';
+import { clearFlow, getFlow, putFlow, type FlowState } from './state';
 
 export interface Env {
 	GOOGLE_CLIENT_EMAIL: string;
@@ -19,12 +20,17 @@ export interface Env {
 	ALLOWED_USER_IDS: string;
 	WEBHOOK_SECRET: string;
 	SHEET_ID: string;
+	FLOW_KV: KVNamespace;
 }
 
 const DEPRECATION_NOTICE = 'Ese comando ya no existe. Usa /ce <no-control> o abre /menu.';
 const NOT_ALLOWED = 'No tienes permiso para usar este bot.';
 const GENERIC_ERROR = 'Ocurrió un error procesando tu solicitud.';
+const EDIT_EXPIRED = 'La edición expiró, vuelve a empezar.';
 const PAGE_SIZE = 10;
+const FLOW_TTL_MS = 5 * 60 * 1000;
+
+type Alert = { text: string; show_alert: true } | undefined;
 
 const ACTION_LABELS: Record<ActionId, string> = {
 	consultar: 'Consultar',
@@ -75,27 +81,10 @@ async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, k
 }
 
 async function handleEditar(env: Env, chatId: number, domain: DomainConfig, parts: string[]) {
-	const editableFieldIds = domain.fields.filter((f) => f.editable).map((f) => f.id);
+	const key = parts[1];
 
-	if (parts.length < 4) {
-		await sendMessage(
-			env.TELEGRAM_BOT_TOKEN,
-			chatId,
-			`Uso: ${aliasFor('editar', domain.id)} <clave> <campo> <valor>. Campos: ${editableFieldIds.join(', ')}.`,
-		);
-		return;
-	}
-
-	const [, key, campo, ...valorParts] = parts;
-	const valor = valorParts.join(' ');
-	const fieldId = campo.toLowerCase();
-
-	if (!editableFieldIds.includes(fieldId)) {
-		await sendMessage(
-			env.TELEGRAM_BOT_TOKEN,
-			chatId,
-			`Campo "${campo}" no reconocido para ${domain.label}. Usa: ${editableFieldIds.join(', ')}.`,
-		);
+	if (!key) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Uso: ${aliasFor('editar', domain.id)} <clave>.`);
 		return;
 	}
 
@@ -107,8 +96,117 @@ async function handleEditar(env: Env, chatId: number, domain: DomainConfig, part
 		return;
 	}
 
-	await updateCells(accessToken, env.SHEET_ID, domain, found.rowNumber, [{ fieldId, value: valor }]);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Actualicé ${campo} de ${key} a "${valor}".`);
+	const editableFields = domain.fields.filter((f) => f.editable);
+	const rows = editableFields.map((f) => [button(f.label, encodeCb(['f', domain.letter, key, f.id]))]);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué campo de ${key} quieres editar?`, { reply_markup: keyboard(rows) });
+}
+
+function todayInMexicoCity(): string {
+	return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Mexico_City' }).format(new Date());
+}
+
+async function extractSentMessageId(response: Response): Promise<number> {
+	const body = (await response.json()) as { result?: { message_id?: number } };
+	return body.result?.message_id ?? 0;
+}
+
+async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfig, key: string, fieldId: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const field = domain.fields.find((f) => f.id === fieldId)!;
+
+	// D5/single-active-flow: a second field pick overwrites any pending flow for
+	// this user, and says so explicitly. A late reply to the superseded prompt
+	// then fails the promptMessageId check in handleFlowReply and is rejected.
+	const existing = await getFlow(env.FLOW_KV, userId);
+	if (existing) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Cancelé la edición pendiente de ${existing.key}.${existing.fieldId}.`);
+	}
+
+	const promptResponse = await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`Escribe el nuevo valor para ${field.label} de ${key} (responde a este mensaje).`,
+		{ reply_markup: { force_reply: true } },
+	);
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		domain: domain.id,
+		key,
+		fieldId,
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+async function handleFlowReply(env: Env, userId: string, chatId: number, message: any): Promise<void> {
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED);
+		return;
+	}
+	if (flow.promptMessageId !== message.reply_to_message.message_id) {
+		// A reply to a superseded/unrelated prompt — ignored, no write, no reply.
+		return;
+	}
+
+	const domain = DOMAINS[flow.domain];
+	const field = domain.fields.find((f) => f.id === flow.fieldId)!;
+	const newValue = message.text as string;
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, flow.key);
+	const currentValue = found ? (found.row[domain.fields.indexOf(field)] ?? '') : '';
+
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: newValue });
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${field.label}: ${currentValue || '(vacío)'} → ${newValue}`, {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+	});
+}
+
+async function handleConfirmEdit(env: Env, callbackQuery: any): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.value === undefined) {
+		return { text: EDIT_EXPIRED, show_alert: true };
+	}
+
+	const domain = DOMAINS[flow.domain];
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	// Never trust a rowNumber cached from the field-pick step (D5): re-resolve
+	// the row by key here, right before writing.
+	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, flow.key);
+	if (!found) {
+		await clearFlow(env.FLOW_KV, userId);
+		return { text: notFoundText(domain, flow.key), show_alert: true };
+	}
+
+	const field = domain.fields.find((f) => f.id === flow.fieldId)!;
+	const updates: CellUpdate[] = [{ fieldId: flow.fieldId, value: flow.value }];
+	if (domain.autoStamp && domain.autoStamp.fieldId !== flow.fieldId) {
+		updates.push({ fieldId: domain.autoStamp.fieldId, value: todayInMexicoCity() });
+	}
+
+	await updateCells(accessToken, env.SHEET_ID, domain, found.rowNumber, updates);
+	await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Actualicé ${field.label} de ${flow.key} a "${flow.value}".`);
+	return undefined;
+}
+
+async function handleCancelEdit(env: Env, callbackQuery: any): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Edición cancelada.');
 }
 
 async function buildListarPage(env: Env, domain: DomainConfig, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
@@ -143,7 +241,7 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 	const messageId = callbackQuery.message?.message_id;
 	const allowedIds = env.ALLOWED_USER_IDS.split(',');
 
-	let alert: { text: string; show_alert: true } | undefined;
+	let alert: Alert;
 
 	try {
 		if (!allowedIds.includes(userId)) {
@@ -162,6 +260,12 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			const page = Number(rest[0]) || 1;
 			const { text, markup } = await buildListarPage(env, domain, page);
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
+		} else if (kind === 'f' && domain && rest[0] && domain.fields.some((f) => f.id === rest[1] && f.editable)) {
+			await handleFieldPick(env, callbackQuery, domain, rest[0], rest[1]);
+		} else if (kind === 'y') {
+			alert = await handleConfirmEdit(env, callbackQuery);
+		} else if (kind === 'x') {
+			await handleCancelEdit(env, callbackQuery);
 		} else {
 			alert = { text: 'Acción no reconocida.', show_alert: true };
 		}
@@ -195,6 +299,16 @@ export default {
 
 		if (!allowedIds.includes(userId)) {
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, NOT_ALLOWED);
+			return new Response('ok');
+		}
+
+		if (message.reply_to_message) {
+			try {
+				await handleFlowReply(env, userId, chatId, message);
+			} catch (err) {
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR);
+				console.error(err);
+			}
 			return new Response('ok');
 		}
 

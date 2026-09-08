@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker, { type Env } from '../src/index';
 import { getGoogleAccessToken } from '../src/google-auth';
 import { findRowByKey, updateCells } from '../src/sheets';
+import { DOMAINS, type DomainId } from '../src/domains';
 
 vi.mock('../src/google-auth', () => ({
 	getGoogleAccessToken: vi.fn(),
@@ -62,7 +63,7 @@ describe('telegram inventory bot webhook', () => {
 	}
 
 	it('rejects a request without the correct webhook secret', async () => {
-		const response = await runWebhook(telegramUpdate(111111111, 1, '/consultar ABC123'), 'wrong-secret');
+		const response = await runWebhook(telegramUpdate(111111111, 1, '/ce ABC123'), 'wrong-secret');
 
 		expect(response.status).toBe(401);
 		expect(await response.text()).toBe('Unauthorized');
@@ -77,67 +78,130 @@ describe('telegram inventory bot webhook', () => {
 	});
 
 	it('rejects a user outside ALLOWED_USER_IDS', async () => {
-		await runWebhook(telegramUpdate(999999999, 1, '/consultar ABC123'));
+		await runWebhook(telegramUpdate(999999999, 1, '/ce ABC123'));
 
 		expect(sentTexts()).toEqual(['No tienes permiso para usar este bot.']);
 	});
 
-	it('shows the help text for an unrecognized command', async () => {
+	it('shows the help text listing the generated aliases for an unrecognized command', async () => {
 		await runWebhook(telegramUpdate(111111111, 1, '/foo'));
 
-		expect(sentTexts()[0]).toContain('Comandos disponibles');
+		const text = sentTexts()[0];
+		expect(text).toContain('/ce');
+		expect(text).toContain('/es');
+		expect(text).toContain('/li');
+		expect(text).toContain('/menu');
+		expect(getGoogleAccessToken).not.toHaveBeenCalled();
 	});
 
-	describe('/consultar', () => {
-		it('replies with the row data when the sku is found', async () => {
-			vi.mocked(findRowByKey).mockResolvedValue({
-				rowNumber: 5,
-				row: ['ABC123', 'jperez', '10.0.0.5', 'PC-01', 'Piso 3', 'Sistemas'],
-			});
+	describe.each<[string, DomainId]>([
+		['/ce', 'equipo'],
+		['/cs', 'servidor'],
+		['/ci', 'impresora'],
+	])('%s consultar', (alias, domainId) => {
+		const domain = DOMAINS[domainId];
 
-			await runWebhook(telegramUpdate(111111111, 1, '/consultar ABC123'));
+		it(`routes to the ${domainId} domain and replies with the row data when the key is found`, async () => {
+			const row = domain.fields.map((_, index) => `value-${index}`);
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
 
-			expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }), 'ABC123');
-			expect(sentTexts()[0]).toContain('No. Control: ABC123');
-			expect(sentTexts()[0]).toContain('Usuario: jperez');
+			await runWebhook(telegramUpdate(111111111, 1, `${alias} KEY1`));
+
+			expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }), 'KEY1');
+			const text = sentTexts()[0];
+			expect(text).toContain(`${domain.fields[0].label}: value-0`);
+			expect(text).toContain(`${domain.fields[1].label}: value-1`);
 		});
 
-		it('replies with a not-found message when the sku does not exist', async () => {
+		it(`routes to the ${domainId} domain and replies with a not-found message when the key does not exist`, async () => {
 			vi.mocked(findRowByKey).mockResolvedValue(null);
 
-			await runWebhook(telegramUpdate(111111111, 1, '/consultar NOPE'));
+			await runWebhook(telegramUpdate(111111111, 1, `${alias} NOPE`));
 
-			expect(sentTexts()).toEqual(['No encontré el control NOPE.']);
+			expect(sentTexts()[0]).toContain('NOPE');
+			expect(updateCells).not.toHaveBeenCalled();
 		});
 	});
 
-	describe('/editar', () => {
-		it('rejects an unrecognized field', async () => {
-			await runWebhook(telegramUpdate(111111111, 1, '/editar ABC123 color rojo'));
+	describe.each<[string, DomainId]>([
+		['/ee', 'equipo'],
+		['/es', 'servidor'],
+		['/ei', 'impresora'],
+	])('%s editar', (alias, domainId) => {
+		const domain = DOMAINS[domainId];
+
+		it(`routes to the ${domainId} domain and rejects an unrecognized field`, async () => {
+			await runWebhook(telegramUpdate(111111111, 1, `${alias} KEY1 not-a-real-field valor`));
 
 			expect(updateCells).not.toHaveBeenCalled();
 			expect(sentTexts()[0]).toContain('no reconocido');
-			expect(sentTexts()[0]).toContain('usuario, ip, hostname, direccion, subdireccion');
 		});
 
-		it('replies with a not-found message when the sku does not exist', async () => {
-			vi.mocked(findRowByKey).mockResolvedValue(null);
+		it(`routes to the ${domainId} domain, updates the matching cell and confirms`, async () => {
+			const editableField = domain.fields.find((f) => f.editable)!;
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: [] });
 
-			await runWebhook(telegramUpdate(111111111, 1, '/editar NOPE usuario jperez'));
+			await runWebhook(telegramUpdate(111111111, 1, `${alias} KEY1 ${editableField.id} nuevo valor`));
+
+			expect(updateCells).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }), 5, [
+				{ fieldId: editableField.id, value: 'nuevo valor' },
+			]);
+			expect(sentTexts()).toEqual([expect.stringContaining('nuevo valor')]);
+		});
+
+		it(`routes to the ${domainId} domain and replies with a not-found message when the key does not exist`, async () => {
+			vi.mocked(findRowByKey).mockResolvedValue(null);
+			const editableField = domain.fields.find((f) => f.editable)!;
+
+			await runWebhook(telegramUpdate(111111111, 1, `${alias} NOPE ${editableField.id} valor`));
 
 			expect(updateCells).not.toHaveBeenCalled();
-			expect(sentTexts()).toEqual(['No encontré el SKU NOPE.']);
+			expect(sentTexts()[0]).toContain('NOPE');
+		});
+	});
+
+	describe.each<[string, DomainId]>([
+		['/le', 'equipo'],
+		['/ls', 'servidor'],
+		['/li', 'impresora'],
+	])('%s listar', (alias, domainId) => {
+		it(`routes to the ${domainId} domain without fetching a Google access token in this slice`, async () => {
+			await runWebhook(telegramUpdate(111111111, 1, alias));
+
+			expect(sentTexts()[0]).toContain(DOMAINS[domainId].label);
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
+		});
+	});
+
+	it('/menu replies with a text-based domain selector and fetches no Google access token', async () => {
+		await runWebhook(telegramUpdate(111111111, 1, '/menu'));
+
+		const text = sentTexts()[0];
+		expect(text).toContain('Equipo');
+		expect(text).toContain('Servidor');
+		expect(text).toContain('Impresora');
+		expect(getGoogleAccessToken).not.toHaveBeenCalled();
+	});
+
+	describe('removed-command cutover', () => {
+		it('replies with the deprecation notice for the literal /consultar command and fetches no token', async () => {
+			await runWebhook(telegramUpdate(111111111, 1, '/consultar ABC123'));
+
+			expect(sentTexts()).toEqual(['Ese comando ya no existe. Usa /ce <no-control> o abre /menu.']);
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});
 
-		it('updates the matching cell and confirms', async () => {
-			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: ['ABC123'] });
+		it('replies with the deprecation notice for the literal /editar command and fetches no token', async () => {
+			await runWebhook(telegramUpdate(111111111, 1, '/editar ABC123 usuario Juan'));
 
-			await runWebhook(telegramUpdate(111111111, 1, '/editar ABC123 usuario Juan Perez'));
+			expect(sentTexts()).toEqual(['Ese comando ya no existe. Usa /ce <no-control> o abre /menu.']);
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
+		});
 
-			expect(updateCells).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }), 5, [
-				{ fieldId: 'usuario', value: 'Juan Perez' },
-			]);
-			expect(sentTexts()).toEqual(['Actualicé usuario de ABC123 a "Juan Perez".']);
+		it('does not treat /consultarx or /editarx as the deprecated commands', async () => {
+			await runWebhook(telegramUpdate(111111111, 1, '/consultarx ABC123'));
+
+			expect(sentTexts()[0]).not.toContain('Ese comando ya no existe');
 		});
 	});
 
@@ -145,7 +209,7 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(getGoogleAccessToken).mockRejectedValue(new Error('boom'));
 		vi.spyOn(console, 'error').mockImplementation(() => {});
 
-		await runWebhook(telegramUpdate(111111111, 1, '/consultar ABC123'));
+		await runWebhook(telegramUpdate(111111111, 1, '/ce ABC123'));
 
 		expect(sentTexts()).toEqual(['Ocurrió un error procesando tu solicitud.']);
 	});

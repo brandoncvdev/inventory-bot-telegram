@@ -98,3 +98,18 @@ export function aliasFor(action: ActionId, domain: DomainId): string {
 export const ALIASES: string[] = ACTIONS.flatMap((action) =>
 	(Object.keys(DOMAINS) as DomainId[]).map((domain) => aliasFor(action, domain)),
 );
+
+export interface AliasRoute {
+	action: ActionId;
+	domain: DomainConfig;
+}
+
+const ALIAS_ROUTES: Record<string, AliasRoute> = Object.fromEntries(
+	ACTIONS.flatMap((action) =>
+		(Object.keys(DOMAINS) as DomainId[]).map((domain) => [aliasFor(action, domain), { action, domain: DOMAINS[domain] }]),
+	),
+);
+
+export function resolveAlias(command: string): AliasRoute | null {
+	return ALIAS_ROUTES[command] ?? null;
+}

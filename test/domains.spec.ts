@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ALIASES, columnLetter, DOMAINS, rangeOf, type DomainConfig } from '../src/domains';
+import { ALIASES, columnLetter, DOMAINS, rangeOf, resolveAlias, type DomainConfig } from '../src/domains';
 
 describe('domains registry', () => {
 	it('generates exactly 9 unique aliases (3 actions x 3 domains)', () => {
@@ -55,5 +55,16 @@ describe('domains registry', () => {
 		expect(DOMAINS.equipo.autoStamp).toBeUndefined();
 		expect(DOMAINS.servidor.autoStamp).toEqual({ fieldId: 'ultima-actualizacion' });
 		expect(DOMAINS.impresora.autoStamp).toBeUndefined();
+	});
+
+	it('resolveAlias maps each generated alias back to its (action, domain) pair', () => {
+		expect(resolveAlias('/cs')).toEqual({ action: 'consultar', domain: DOMAINS.servidor });
+		expect(resolveAlias('/ee')).toEqual({ action: 'editar', domain: DOMAINS.equipo });
+		expect(resolveAlias('/li')).toEqual({ action: 'listar', domain: DOMAINS.impresora });
+	});
+
+	it('resolveAlias returns null for a command that is not one of the 9 generated aliases', () => {
+		expect(resolveAlias('/foo')).toBeNull();
+		expect(resolveAlias('/consultar')).toBeNull();
 	});
 });

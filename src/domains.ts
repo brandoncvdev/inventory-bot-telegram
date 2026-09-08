@@ -15,6 +15,8 @@ export interface DomainConfig {
 	fields: FieldDef[];
 	listLabel: (row: string[]) => string;
 	autoStamp?: { fieldId: string };
+	/** fieldId consultar falls back to searching (case-insensitive substring) when the exact key lookup misses. */
+	searchField?: string;
 }
 
 export const DOMAINS: Record<DomainId, DomainConfig> = {
@@ -32,6 +34,7 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 			{ id: 'subdireccion', label: 'Subdirección', sheetHeader: 'SUBDIRECCION', editable: true },
 		],
 		listLabel: (row) => `${row[0]} — ${row[1]}`,
+		searchField: 'usuario',
 	},
 	servidor: {
 		id: 'servidor',

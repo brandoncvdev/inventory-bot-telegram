@@ -46,6 +46,12 @@ describe('domains registry', () => {
 		expect(DOMAINS.impresora.fields[0].sheetHeader).toBe('IP');
 	});
 
+	it('only equipo declares a searchField, for the name-based consultar fallback', () => {
+		expect(DOMAINS.equipo.searchField).toBe('usuario');
+		expect(DOMAINS.servidor.searchField).toBeUndefined();
+		expect(DOMAINS.impresora.searchField).toBeUndefined();
+	});
+
 	it('impresora renders the "# CONTROL" sheet header as the "No. Control" UI label', () => {
 		const field = DOMAINS.impresora.fields.find((f) => f.sheetHeader === '# CONTROL');
 		expect(field?.label).toBe('No. Control');

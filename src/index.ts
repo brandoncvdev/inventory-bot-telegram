@@ -1,5 +1,5 @@
 import { getGoogleAccessToken } from './google-auth';
-import { fetchRows, findRowByKey, updateCells, type CellUpdate } from './sheets';
+import { fetchRows, findRowByKey, findRowsByField, updateCells, type CellUpdate, type FoundRow } from './sheets';
 import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
 import {
 	answerCallbackQuery,
@@ -81,6 +81,14 @@ function notFoundText(domain: DomainConfig, key: string): string {
 	return `No encontré ${domain.label.toLowerCase()} con clave "${key}".`;
 }
 
+async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig, found: FoundRow) {
+	const key = found.row[0];
+	const text = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, {
+		reply_markup: keyboard([[button('✏️ Editar', encodeCb(['v', domain.letter, key]))]]),
+	});
+}
+
 async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, key: string | undefined) {
 	if (!key) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Uso: ${aliasFor('consultar', domain.id)} <clave>.`);
@@ -90,15 +98,29 @@ async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, k
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, key);
 
-	if (!found) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key));
+	if (found) {
+		await sendConsultarCard(env, chatId, domain, found);
 		return;
 	}
 
-	const text = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, {
-		reply_markup: keyboard([[button('✏️ Editar', encodeCb(['v', domain.letter, key]))]]),
-	});
+	if (domain.searchField) {
+		const matches = await findRowsByField(accessToken, env.SHEET_ID, domain, domain.searchField, key);
+
+		if (matches.length === 1) {
+			await sendConsultarCard(env, chatId, domain, matches[0]);
+			return;
+		}
+
+		if (matches.length > 1) {
+			const rows = matches.map(({ row }) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, row[0]]))]);
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Encontré ${matches.length} coincidencias para "${key}":`, {
+				reply_markup: keyboard(rows),
+			});
+			return;
+		}
+	}
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key));
 }
 
 async function handleEditar(env: Env, chatId: number, domain: DomainConfig, parts: string[]) {

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DOMAINS } from '../src/domains';
-import { fetchRows, findRowByKey, updateCells } from '../src/sheets';
+import { fetchRows, findRowByKey, findRowsByField, updateCells } from '../src/sheets';
 
 const TOKEN = 'fake-access-token';
 const SHEET_ID = 'test-sheet-id';
@@ -95,6 +95,40 @@ describe('sheets.ts', () => {
 			const found = await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, 'no-control');
 
 			expect(found).toEqual({ rowNumber: 2, row: ['no-control', 'weird-but-real-value', 'b', 'c', 'd', 'e'] });
+		});
+	});
+
+	describe('findRowsByField', () => {
+		it('returns case-insensitive substring matches on the given field, skipping the header row', async () => {
+			fetchSpy.mockResolvedValue(
+				jsonResponse({
+					values: [
+						['NO. CONTROL', 'USUARIO', 'IP', 'HOSTNAME', 'DIRECCION', 'SUBDIRECCION'],
+						['EQ-01', 'Juan Perez', 'a', 'b', 'c', 'd'],
+						['EQ-02', 'Ana Lopez', 'e', 'f', 'g', 'h'],
+						['EQ-03', 'juan gomez', 'i', 'j', 'k', 'l'],
+					],
+				}),
+			);
+
+			const matches = await findRowsByField(TOKEN, SHEET_ID, DOMAINS.equipo, 'usuario', 'juan');
+
+			expect(matches).toEqual([
+				{ rowNumber: 2, row: ['EQ-01', 'Juan Perez', 'a', 'b', 'c', 'd'] },
+				{ rowNumber: 4, row: ['EQ-03', 'juan gomez', 'i', 'j', 'k', 'l'] },
+			]);
+		});
+
+		it('returns an empty array when no row matches', async () => {
+			fetchSpy.mockResolvedValue(jsonResponse({ values: [['header'], ['EQ-01', 'Ana']] }));
+
+			expect(await findRowsByField(TOKEN, SHEET_ID, DOMAINS.equipo, 'usuario', 'zzz')).toEqual([]);
+		});
+
+		it('returns an empty array for an unknown fieldId', async () => {
+			fetchSpy.mockResolvedValue(jsonResponse({ values: [['header'], ['EQ-01', 'Ana']] }));
+
+			expect(await findRowsByField(TOKEN, SHEET_ID, DOMAINS.equipo, 'not-a-field', 'ana')).toEqual([]);
 		});
 	});
 

@@ -2,7 +2,7 @@ import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker, { type Env } from '../src/index';
 import { getGoogleAccessToken } from '../src/google-auth';
-import { fetchRows, findRowByKey, updateCells } from '../src/sheets';
+import { fetchRows, findRowByKey, findRowsByField, updateCells } from '../src/sheets';
 import { DOMAINS, type DomainId } from '../src/domains';
 import { encodeCb } from '../src/telegram';
 import { clearFlow, getFlow, putFlow, type FlowState } from '../src/state';
@@ -14,6 +14,7 @@ vi.mock('../src/google-auth', () => ({
 vi.mock('../src/sheets', () => ({
 	fetchRows: vi.fn(),
 	findRowByKey: vi.fn(),
+	findRowsByField: vi.fn(),
 	updateCells: vi.fn(),
 }));
 
@@ -95,6 +96,7 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(getGoogleAccessToken).mockReset().mockResolvedValue('fake-access-token');
 		vi.mocked(fetchRows).mockReset();
 		vi.mocked(findRowByKey).mockReset();
+		vi.mocked(findRowsByField).mockReset().mockResolvedValue([]);
 		vi.mocked(updateCells).mockReset();
 		vi.mocked(getFlow).mockReset().mockResolvedValue(null);
 		vi.mocked(putFlow).mockReset();
@@ -142,14 +144,14 @@ describe('telegram inventory bot webhook', () => {
 
 	describe('bare control-number lookup (no leading slash, no /ce)', () => {
 		it('treats a plain-text message as an equipo control number and consults it directly', async () => {
-			const row = DOMAINS.equipo.fields.map((_, index) => `value-${index}`);
+			const row = DOMAINS.equipo.fields.map((_, index) => (index === 0 ? 'EQ-01' : `value-${index}`));
 			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
 
 			await runWebhook(telegramUpdate(111111111, 1, 'EQ-01'));
 
 			expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }), 'EQ-01');
 			const body = bodyOf(0);
-			expect(body.text).toContain(`${DOMAINS.equipo.fields[0].label}: value-0`);
+			expect(body.text).toContain(`${DOMAINS.equipo.fields[0].label}: EQ-01`);
 			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-01']) }]]);
 		});
 
@@ -180,14 +182,14 @@ describe('telegram inventory bot webhook', () => {
 		const domain = DOMAINS[domainId];
 
 		it(`routes to the ${domainId} domain and replies with the row data plus an Editar shortcut button when the key is found`, async () => {
-			const row = domain.fields.map((_, index) => `value-${index}`);
+			const row = domain.fields.map((_, index) => (index === 0 ? 'KEY1' : `value-${index}`));
 			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
 
 			await runWebhook(telegramUpdate(111111111, 1, `${alias} KEY1`));
 
 			expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }), 'KEY1');
 			const body = bodyOf(0);
-			expect(body.text).toContain(`${domain.fields[0].label}: value-0`);
+			expect(body.text).toContain(`${domain.fields[0].label}: KEY1`);
 			expect(body.text).toContain(`${domain.fields[1].label}: value-1`);
 			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '✏️ Editar', callback_data: encodeCb(['v', domain.letter, 'KEY1']) }]]);
 		});
@@ -201,6 +203,55 @@ describe('telegram inventory bot webhook', () => {
 			expect(body.text).toContain('NOPE');
 			expect(body.reply_markup).toBeUndefined();
 			expect(updateCells).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('consultar by name (equipo only, when the exact key lookup misses)', () => {
+		it('falls back to a name search and shows the card directly when exactly one match', async () => {
+			vi.mocked(findRowByKey).mockResolvedValue(null);
+			const row = ['EQ-07', 'Juan Perez', 'ip', 'host', 'dir', 'sub'];
+			vi.mocked(findRowsByField).mockResolvedValue([{ rowNumber: 8, row }]);
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ce Juan'));
+
+			expect(findRowsByField).toHaveBeenCalledWith(
+				'fake-access-token',
+				testEnv.SHEET_ID,
+				expect.objectContaining({ id: 'equipo' }),
+				'usuario',
+				'Juan',
+			);
+			const body = bodyOf(0);
+			expect(body.text).toContain('Usuario: Juan Perez');
+			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-07']) }]]);
+		});
+
+		it('shows a pick list when the name matches more than one equipo', async () => {
+			vi.mocked(findRowByKey).mockResolvedValue(null);
+			const matchA = ['EQ-01', 'Juan Perez', '', '', '', ''];
+			const matchB = ['EQ-02', 'Juan Gomez', '', '', '', ''];
+			vi.mocked(findRowsByField).mockResolvedValue([
+				{ rowNumber: 2, row: matchA },
+				{ rowNumber: 3, row: matchB },
+			]);
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ce Juan'));
+
+			const body = bodyOf(0);
+			expect(body.text).toContain('Juan');
+			expect(body.reply_markup.inline_keyboard).toEqual([
+				[{ text: DOMAINS.equipo.listLabel(matchA), callback_data: encodeCb(['c', 'e', 'EQ-01']) }],
+				[{ text: DOMAINS.equipo.listLabel(matchB), callback_data: encodeCb(['c', 'e', 'EQ-02']) }],
+			]);
+		});
+
+		it('does not attempt a name search for servidor/impresora (no searchField configured), replying not-found', async () => {
+			vi.mocked(findRowByKey).mockResolvedValue(null);
+
+			await runWebhook(telegramUpdate(111111111, 1, '/cs Juan'));
+
+			expect(findRowsByField).not.toHaveBeenCalled();
+			expect(bodyOf(0).text).toContain('Juan');
 		});
 	});
 

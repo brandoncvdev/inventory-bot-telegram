@@ -32,6 +32,24 @@ export async function findRowByKey(accessToken: string, sheetId: string, domain:
 	return { rowNumber: dataIndex + 2, row: rows[dataIndex] };
 }
 
+export async function findRowsByField(
+	accessToken: string,
+	sheetId: string,
+	domain: DomainConfig,
+	fieldId: string,
+	query: string,
+): Promise<FoundRow[]> {
+	const fieldIndex = domain.fields.findIndex((f) => f.id === fieldId);
+	if (fieldIndex === -1) return [];
+
+	const { rows } = await fetchRows(accessToken, sheetId, domain);
+	const needle = query.trim().toLowerCase();
+
+	return rows
+		.map((row, index) => ({ rowNumber: index + 2, row }))
+		.filter(({ row }) => (row[fieldIndex] ?? '').toLowerCase().includes(needle));
+}
+
 export async function updateCells(
 	accessToken: string,
 	sheetId: string,

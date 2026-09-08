@@ -41,7 +41,12 @@ export async function updateCells(
 ): Promise<void> {
 	const { header } = await fetchRows(accessToken, sheetId, domain);
 	const expectedHeaders = domain.fields.map((f) => f.sheetHeader);
-	const headerMatches = expectedHeaders.every((expected, index) => header[index] === expected);
+	// Real Sheet headers vary in casing/whitespace across tabs and over time as
+	// people edit them by hand; normalize before comparing so this still catches
+	// genuine schema drift (renamed/reordered columns) without being brittle
+	// about formatting that carries no semantic meaning.
+	const normalize = (text: string) => text.trim().toUpperCase();
+	const headerMatches = expectedHeaders.every((expected, index) => normalize(header[index] ?? '') === normalize(expected));
 	if (!headerMatches) {
 		throw new Error(
 			`Sheets header mismatch for domain "${domain.id}": expected ${JSON.stringify(expectedHeaders)}, got ${JSON.stringify(header)}`,

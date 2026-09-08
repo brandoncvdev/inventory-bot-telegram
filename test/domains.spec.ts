@@ -41,7 +41,7 @@ describe('domains registry', () => {
 	});
 
 	it('fields[0] is the lookup key column for all three domains', () => {
-		expect(DOMAINS.equipo.fields[0].sheetHeader).toBe('no-control');
+		expect(DOMAINS.equipo.fields[0].sheetHeader).toBe('NO. CONTROL');
 		expect(DOMAINS.servidor.fields[0].sheetHeader).toBe('IP');
 		expect(DOMAINS.impresora.fields[0].sheetHeader).toBe('IP');
 	});

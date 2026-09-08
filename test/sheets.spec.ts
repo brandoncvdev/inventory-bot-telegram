@@ -111,7 +111,7 @@ describe('sheets.ts', () => {
 			fetchSpy
 				.mockResolvedValueOnce(
 					jsonResponse({
-						values: [['no-control', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion']],
+						values: [['NO. CONTROL', 'USUARIO', 'IP', 'HOSTNAME', 'DIRECCION', 'SUBDIRECCION']],
 					}),
 				)
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
@@ -126,6 +126,20 @@ describe('sheets.ts', () => {
 				valueInputOption: 'USER_ENTERED',
 				data: [{ range: "'Control QR'!B5", values: [['Juan Perez']] }],
 			});
+		});
+
+		it('regression: tolerates case/whitespace differences in the live header row without refusing the write', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(
+					jsonResponse({
+						// Real Sheet headers are uppercase with irregular spacing; the schema in
+						// domains.ts must not have to match byte-for-byte for the write to proceed.
+						values: [[' no. control ', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion']],
+					}),
+				)
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			await expect(updateCells(TOKEN, SHEET_ID, DOMAINS.equipo, 5, [{ fieldId: 'usuario', value: 'Juan' }])).resolves.not.toThrow();
 		});
 
 		it('regression: writes a field whose sheet header contains "#" (Impresoras) using the derived column, never the raw header text', async () => {

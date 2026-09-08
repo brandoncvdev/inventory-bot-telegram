@@ -1,0 +1,100 @@
+export type DomainId = 'equipo' | 'servidor' | 'impresora';
+
+export interface FieldDef {
+	id: string;
+	label: string;
+	sheetHeader: string;
+	editable: boolean;
+}
+
+export interface DomainConfig {
+	id: DomainId;
+	letter: 'e' | 's' | 'i';
+	label: string;
+	tab: string;
+	fields: FieldDef[];
+	listLabel: (row: string[]) => string;
+	autoStamp?: { fieldId: string };
+}
+
+export const DOMAINS: Record<DomainId, DomainConfig> = {
+	equipo: {
+		id: 'equipo',
+		letter: 'e',
+		label: 'Equipo',
+		tab: 'Control QR',
+		fields: [
+			{ id: 'no-control', label: 'No. Control', sheetHeader: 'no-control', editable: false },
+			{ id: 'usuario', label: 'Usuario', sheetHeader: 'usuario', editable: true },
+			{ id: 'ip', label: 'IP', sheetHeader: 'ip', editable: true },
+			{ id: 'hostname', label: 'Hostname', sheetHeader: 'hostname', editable: true },
+			{ id: 'direccion', label: 'Dirección', sheetHeader: 'direccion', editable: true },
+			{ id: 'subdireccion', label: 'Subdirección', sheetHeader: 'subdireccion', editable: true },
+		],
+		listLabel: (row) => `${row[0]} — ${row[1]}`,
+	},
+	servidor: {
+		id: 'servidor',
+		letter: 's',
+		label: 'Servidor',
+		tab: 'Servidores',
+		fields: [
+			{ id: 'ip', label: 'IP', sheetHeader: 'IP', editable: false },
+			{ id: 'nombre', label: 'NOMBRE', sheetHeader: 'NOMBRE', editable: true },
+			{ id: 'sistema', label: 'SISTEMA', sheetHeader: 'SISTEMA', editable: true },
+			{ id: 'ultima-actualizacion', label: 'ULTIMA ACTUALIZACION', sheetHeader: 'ULTIMA ACTUALIZACION', editable: true },
+			{ id: 'estado', label: 'ESTADO', sheetHeader: 'ESTADO', editable: true },
+			{ id: 'direccion', label: 'DIRECCION', sheetHeader: 'DIRECCION', editable: true },
+			{ id: 'notas', label: 'NOTAS', sheetHeader: 'NOTAS', editable: true },
+		],
+		listLabel: (row) => `${row[0]} — ${row[1]}`,
+		autoStamp: { fieldId: 'ultima-actualizacion' },
+	},
+	impresora: {
+		id: 'impresora',
+		letter: 'i',
+		label: 'Impresora',
+		tab: 'Impresoras',
+		fields: [
+			{ id: 'ip', label: 'IP', sheetHeader: 'IP', editable: false },
+			{ id: 'ubicacion', label: 'UBICACION', sheetHeader: 'UBICACION', editable: true },
+			{ id: 'serie', label: 'SERIE', sheetHeader: 'SERIE', editable: true },
+			{ id: 'marca', label: 'MARCA', sheetHeader: 'MARCA', editable: true },
+			{ id: 'modelo', label: 'MODELO', sheetHeader: 'MODELO', editable: true },
+			{ id: 'tipo', label: 'TIPO', sheetHeader: 'TIPO', editable: true },
+			{ id: 'no-control', label: 'No. Control', sheetHeader: '# CONTROL', editable: true },
+			{ id: 'direccion', label: 'DIRECCION', sheetHeader: 'DIRECCION', editable: true },
+		],
+		listLabel: (row) => `${row[0]} — ${row[1]}`,
+	},
+};
+
+export function columnLetter(index: number): string {
+	return String.fromCharCode(65 + index);
+}
+
+function quoteSheetName(tab: string): string {
+	return `'${tab.replace(/'/g, "''")}'`;
+}
+
+export function rangeOf(d: DomainConfig): string {
+	const lastColumn = columnLetter(d.fields.length - 1);
+	return `${quoteSheetName(d.tab)}!A:${lastColumn}`;
+}
+
+const ACTIONS = ['consultar', 'editar', 'listar'] as const;
+export type ActionId = (typeof ACTIONS)[number];
+
+const ACTION_LETTERS: Record<ActionId, string> = {
+	consultar: 'c',
+	editar: 'e',
+	listar: 'l',
+};
+
+export function aliasFor(action: ActionId, domain: DomainId): string {
+	return `/${ACTION_LETTERS[action]}${DOMAINS[domain].letter}`;
+}
+
+export const ALIASES: string[] = ACTIONS.flatMap((action) =>
+	(Object.keys(DOMAINS) as DomainId[]).map((domain) => aliasFor(action, domain)),
+);

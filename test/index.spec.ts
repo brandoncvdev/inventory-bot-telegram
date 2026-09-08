@@ -2,15 +2,15 @@ import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker, { type Env } from '../src/index';
 import { getGoogleAccessToken } from '../src/google-auth';
-import { findRowBySku, updateCell } from '../src/sheets';
+import { findRowByKey, updateCells } from '../src/sheets';
 
 vi.mock('../src/google-auth', () => ({
 	getGoogleAccessToken: vi.fn(),
 }));
 
 vi.mock('../src/sheets', () => ({
-	findRowBySku: vi.fn(),
-	updateCell: vi.fn(),
+	findRowByKey: vi.fn(),
+	updateCells: vi.fn(),
 }));
 
 const IncomingRequest = Request<unknown, IncomingRequestCfProperties>;
@@ -48,8 +48,8 @@ describe('telegram inventory bot webhook', () => {
 
 	beforeEach(() => {
 		vi.mocked(getGoogleAccessToken).mockReset().mockResolvedValue('fake-access-token');
-		vi.mocked(findRowBySku).mockReset();
-		vi.mocked(updateCell).mockReset();
+		vi.mocked(findRowByKey).mockReset();
+		vi.mocked(updateCells).mockReset();
 		fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ok: true }));
 	});
 
@@ -90,20 +90,20 @@ describe('telegram inventory bot webhook', () => {
 
 	describe('/consultar', () => {
 		it('replies with the row data when the sku is found', async () => {
-			vi.mocked(findRowBySku).mockResolvedValue({
+			vi.mocked(findRowByKey).mockResolvedValue({
 				rowNumber: 5,
 				row: ['ABC123', 'jperez', '10.0.0.5', 'PC-01', 'Piso 3', 'Sistemas'],
 			});
 
 			await runWebhook(telegramUpdate(111111111, 1, '/consultar ABC123'));
 
-			expect(findRowBySku).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, 'ABC123');
+			expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }), 'ABC123');
 			expect(sentTexts()[0]).toContain('No. Control: ABC123');
 			expect(sentTexts()[0]).toContain('Usuario: jperez');
 		});
 
 		it('replies with a not-found message when the sku does not exist', async () => {
-			vi.mocked(findRowBySku).mockResolvedValue(null);
+			vi.mocked(findRowByKey).mockResolvedValue(null);
 
 			await runWebhook(telegramUpdate(111111111, 1, '/consultar NOPE'));
 
@@ -115,26 +115,28 @@ describe('telegram inventory bot webhook', () => {
 		it('rejects an unrecognized field', async () => {
 			await runWebhook(telegramUpdate(111111111, 1, '/editar ABC123 color rojo'));
 
-			expect(updateCell).not.toHaveBeenCalled();
+			expect(updateCells).not.toHaveBeenCalled();
 			expect(sentTexts()[0]).toContain('no reconocido');
 			expect(sentTexts()[0]).toContain('usuario, ip, hostname, direccion, subdireccion');
 		});
 
 		it('replies with a not-found message when the sku does not exist', async () => {
-			vi.mocked(findRowBySku).mockResolvedValue(null);
+			vi.mocked(findRowByKey).mockResolvedValue(null);
 
 			await runWebhook(telegramUpdate(111111111, 1, '/editar NOPE usuario jperez'));
 
-			expect(updateCell).not.toHaveBeenCalled();
+			expect(updateCells).not.toHaveBeenCalled();
 			expect(sentTexts()).toEqual(['No encontré el SKU NOPE.']);
 		});
 
 		it('updates the matching cell and confirms', async () => {
-			vi.mocked(findRowBySku).mockResolvedValue({ rowNumber: 5, row: ['ABC123'] });
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: ['ABC123'] });
 
 			await runWebhook(telegramUpdate(111111111, 1, '/editar ABC123 usuario Juan Perez'));
 
-			expect(updateCell).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, 5, 'B', 'Juan Perez');
+			expect(updateCells).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }), 5, [
+				{ fieldId: 'usuario', value: 'Juan Perez' },
+			]);
 			expect(sentTexts()).toEqual(['Actualicé usuario de ABC123 a "Juan Perez".']);
 		});
 	});

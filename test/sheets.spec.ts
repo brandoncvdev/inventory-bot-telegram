@@ -1,0 +1,148 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DOMAINS } from '../src/domains';
+import { fetchRows, findRowByKey, updateCells } from '../src/sheets';
+
+const TOKEN = 'fake-access-token';
+const SHEET_ID = 'test-sheet-id';
+
+function jsonResponse(body: unknown, ok = true) {
+	return {
+		ok,
+		json: async () => body,
+		text: async () => JSON.stringify(body),
+	} as Response;
+}
+
+describe('sheets.ts', () => {
+	let fetchSpy: ReturnType<typeof vi.spyOn>;
+
+	beforeEach(() => {
+		fetchSpy = vi.spyOn(globalThis, 'fetch');
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	describe('fetchRows', () => {
+		it('requests the quoted + encoded range for the domain and splits header from data rows', async () => {
+			fetchSpy.mockResolvedValue(
+				jsonResponse({
+					values: [
+						['no-control', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion'],
+						['EQ-01', 'jperez', '10.0.0.1', 'PC-01', 'Piso 3', 'Sistemas'],
+					],
+				}),
+			);
+
+			const result = await fetchRows(TOKEN, SHEET_ID, DOMAINS.equipo);
+
+			const [url, init] = fetchSpy.mock.calls[0];
+			expect(url).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent("'Control QR'!A:F")}`);
+			expect((init as RequestInit).headers).toMatchObject({ Authorization: `Bearer ${TOKEN}` });
+			expect(result.header).toEqual(['no-control', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion']);
+			expect(result.rows).toEqual([['EQ-01', 'jperez', '10.0.0.1', 'PC-01', 'Piso 3', 'Sistemas']]);
+		});
+
+		it('builds a safe encoded URL for the Impresoras domain whose header contains "#"', async () => {
+			fetchSpy.mockResolvedValue(
+				jsonResponse({
+					values: [['IP', 'UBICACION', 'SERIE', 'MARCA', 'MODELO', 'TIPO', '# CONTROL', 'DIRECCION']],
+				}),
+			);
+
+			await fetchRows(TOKEN, SHEET_ID, DOMAINS.impresora);
+
+			const [url] = fetchSpy.mock.calls[0];
+			expect(url).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent("'Impresoras'!A:H")}`);
+			expect(url as string).not.toContain('#');
+		});
+	});
+
+	describe('findRowByKey', () => {
+		it('returns null when the key is not found', async () => {
+			fetchSpy.mockResolvedValue(jsonResponse({ values: [['no-control', 'usuario']] }));
+
+			expect(await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, 'NOPE')).toBeNull();
+		});
+
+		it('resolves rowNumber as dataIndex + 2, skipping the header row', async () => {
+			fetchSpy.mockResolvedValue(
+				jsonResponse({
+					values: [
+						['no-control', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion'],
+						['EQ-01', 'a', 'b', 'c', 'd', 'e'],
+						['EQ-02', 'f', 'g', 'h', 'i', 'j'],
+					],
+				}),
+			);
+
+			const found = await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, 'EQ-02');
+
+			expect(found).toEqual({ rowNumber: 3, row: ['EQ-02', 'f', 'g', 'h', 'i', 'j'] });
+		});
+
+		it('regression: a lookup key equal to the header text does NOT resolve to row 1', async () => {
+			fetchSpy.mockResolvedValue(
+				jsonResponse({
+					values: [
+						['no-control', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion'],
+						['no-control', 'weird-but-real-value', 'b', 'c', 'd', 'e'],
+					],
+				}),
+			);
+
+			const found = await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, 'no-control');
+
+			expect(found).toEqual({ rowNumber: 2, row: ['no-control', 'weird-but-real-value', 'b', 'c', 'd', 'e'] });
+		});
+	});
+
+	describe('updateCells', () => {
+		it('refuses to write when the fetched header row does not match the domain schema', async () => {
+			fetchSpy.mockResolvedValue(jsonResponse({ values: [['totally', 'different', 'header']] }));
+
+			await expect(updateCells(TOKEN, SHEET_ID, DOMAINS.equipo, 5, [{ fieldId: 'usuario', value: 'Juan' }])).rejects.toThrow();
+
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('sends a values:batchUpdate request shaped from the field id -> column mapping', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(
+					jsonResponse({
+						values: [['no-control', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion']],
+					}),
+				)
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			await updateCells(TOKEN, SHEET_ID, DOMAINS.equipo, 5, [{ fieldId: 'usuario', value: 'Juan Perez' }]);
+
+			const [url, init] = fetchSpy.mock.calls[1];
+			expect(url).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values:batchUpdate`);
+			expect((init as RequestInit).method).toBe('POST');
+			const body = JSON.parse((init as RequestInit).body as string);
+			expect(body).toEqual({
+				valueInputOption: 'USER_ENTERED',
+				data: [{ range: "'Control QR'!B5", values: [['Juan Perez']] }],
+			});
+		});
+
+		it('regression: writes a field whose sheet header contains "#" (Impresoras) using the derived column, never the raw header text', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(
+					jsonResponse({
+						values: [['IP', 'UBICACION', 'SERIE', 'MARCA', 'MODELO', 'TIPO', '# CONTROL', 'DIRECCION']],
+					}),
+				)
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			await updateCells(TOKEN, SHEET_ID, DOMAINS.impresora, 12, [{ fieldId: 'no-control', value: 'CTRL-99' }]);
+
+			const [, init] = fetchSpy.mock.calls[1];
+			const body = JSON.parse((init as RequestInit).body as string);
+			expect(body.data[0].range).toBe("'Impresoras'!G12");
+			expect(body.data[0].range).not.toContain('#');
+		});
+	});
+});

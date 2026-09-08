@@ -1,5 +1,6 @@
 import { getGoogleAccessToken } from './google-auth';
-import { findRowBySku, updateCell } from './sheets';
+import { findRowByKey, updateCells } from './sheets';
+import { DOMAINS } from './domains';
 
 export interface Env {
 	GOOGLE_CLIENT_EMAIL: string;
@@ -10,13 +11,10 @@ export interface Env {
 	SHEET_ID: string;
 }
 
-const FIELD_TO_COLUMN: Record<string, string> = {
-	usuario: 'B',
-	ip: 'C',
-	hostname: 'D',
-	direccion: 'E',
-	subdireccion: 'F',
-};
+// TODO(PR2): this equipo-only /consultar and /editar handling is replaced by the
+// domain-aliased commands (/ce /cs /ci, /ee /es /ei) and deleted in the routing slice.
+const EQUIPO = DOMAINS.equipo;
+const EDITABLE_FIELD_IDS = EQUIPO.fields.filter((f) => f.editable).map((f) => f.id);
 
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
@@ -44,7 +42,7 @@ export default {
 			const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 
 			if (command === '/consultar' && parts[1]) {
-				const found = await findRowBySku(accessToken, env.SHEET_ID, parts[1]);
+				const found = await findRowByKey(accessToken, env.SHEET_ID, EQUIPO, parts[1]);
 				if (!found) {
 					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré el control ${parts[1]}.`);
 				} else {
@@ -58,20 +56,16 @@ export default {
 			} else if (command === '/editar' && parts.length >= 4) {
 				const [, sku, campo, ...valorParts] = parts;
 				const valor = valorParts.join(' ');
-				const column = FIELD_TO_COLUMN[campo.toLowerCase()];
+				const fieldId = campo.toLowerCase();
 
-				if (!column) {
-					await sendMessage(
-						env.TELEGRAM_BOT_TOKEN,
-						chatId,
-						`Campo "${campo}" no reconocido. Usa: usuario, ip, hostname, direccion, subdireccion.`,
-					);
+				if (!EDITABLE_FIELD_IDS.includes(fieldId)) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Campo "${campo}" no reconocido. Usa: ${EDITABLE_FIELD_IDS.join(', ')}.`);
 				} else {
-					const found = await findRowBySku(accessToken, env.SHEET_ID, sku);
+					const found = await findRowByKey(accessToken, env.SHEET_ID, EQUIPO, sku);
 					if (!found) {
 						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré el SKU ${sku}.`);
 					} else {
-						await updateCell(accessToken, env.SHEET_ID, found.rowNumber, column, valor);
+						await updateCells(accessToken, env.SHEET_ID, EQUIPO, found.rowNumber, [{ fieldId, value: valor }]);
 						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Actualicé ${campo} de ${sku} a "${valor}".`);
 					}
 				}

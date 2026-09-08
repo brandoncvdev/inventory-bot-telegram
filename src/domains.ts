@@ -73,7 +73,7 @@ export function columnLetter(index: number): string {
 	return String.fromCharCode(65 + index);
 }
 
-function quoteSheetName(tab: string): string {
+export function quoteSheetName(tab: string): string {
 	return `'${tab.replace(/'/g, "''")}'`;
 }
 

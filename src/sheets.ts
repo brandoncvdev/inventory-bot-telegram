@@ -1,25 +1,67 @@
-const SHEET_TAB = 'Control QR';
+import { columnLetter, quoteSheetName, rangeOf, type DomainConfig } from './domains';
 
-export async function findRowBySku(accessToken: string, sheetId: string, sku: string) {
-	const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${SHEET_TAB}!A:F`, {
-		headers: { Authorization: `Bearer ${accessToken}` },
-	});
-	const data = (await res.json()) as { values: string[][] };
-	const rows = data.values || [];
-	const rowIndex = rows.findIndex((row) => row[0] === sku);
-	if (rowIndex === -1) return null;
-	return { rowNumber: rowIndex + 1, row: rows[rowIndex] };
+export interface FoundRow {
+	rowNumber: number;
+	row: string[];
 }
 
-export async function updateCell(accessToken: string, sheetId: string, rowNumber: number, column: string, value: string) {
-	const range = `${SHEET_TAB}!${column}${rowNumber}`;
-	const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}?valueInputOption=USER_ENTERED`, {
-		method: 'PUT',
+export interface CellUpdate {
+	fieldId: string;
+	value: string;
+}
+
+export async function fetchRows(
+	accessToken: string,
+	sheetId: string,
+	domain: DomainConfig,
+): Promise<{ header: string[]; rows: string[][] }> {
+	const range = encodeURIComponent(rangeOf(domain));
+	const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`, {
+		headers: { Authorization: `Bearer ${accessToken}` },
+	});
+	const data = (await res.json()) as { values?: string[][] };
+	const values = data.values || [];
+	const [header = [], ...rows] = values;
+	return { header, rows };
+}
+
+export async function findRowByKey(accessToken: string, sheetId: string, domain: DomainConfig, key: string): Promise<FoundRow | null> {
+	const { rows } = await fetchRows(accessToken, sheetId, domain);
+	const dataIndex = rows.findIndex((row) => row[0] === key);
+	if (dataIndex === -1) return null;
+	return { rowNumber: dataIndex + 2, row: rows[dataIndex] };
+}
+
+export async function updateCells(
+	accessToken: string,
+	sheetId: string,
+	domain: DomainConfig,
+	rowNumber: number,
+	updates: CellUpdate[],
+): Promise<void> {
+	const { header } = await fetchRows(accessToken, sheetId, domain);
+	const expectedHeaders = domain.fields.map((f) => f.sheetHeader);
+	const headerMatches = expectedHeaders.every((expected, index) => header[index] === expected);
+	if (!headerMatches) {
+		throw new Error(
+			`Sheets header mismatch for domain "${domain.id}": expected ${JSON.stringify(expectedHeaders)}, got ${JSON.stringify(header)}`,
+		);
+	}
+
+	const data = updates.map(({ fieldId, value }) => {
+		const fieldIndex = domain.fields.findIndex((f) => f.id === fieldId);
+		if (fieldIndex === -1) throw new Error(`Unknown field "${fieldId}" for domain "${domain.id}"`);
+		const range = `${quoteSheetName(domain.tab)}!${columnLetter(fieldIndex)}${rowNumber}`;
+		return { range, values: [[value]] };
+	});
+
+	const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchUpdate`, {
+		method: 'POST',
 		headers: {
 			Authorization: `Bearer ${accessToken}`,
 			'Content-Type': 'application/json',
 		},
-		body: JSON.stringify({ range, values: [[value]] }),
+		body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data }),
 	});
 	if (!res.ok) throw new Error(`Sheets update failed: ${await res.text()}`);
 }

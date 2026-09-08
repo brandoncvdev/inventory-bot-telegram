@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ALIASES, columnLetter, DOMAINS, rangeOf, resolveAlias, type DomainConfig } from '../src/domains';
+import { ALIASES, columnLetter, DOMAINS, domainByLetter, rangeOf, resolveAlias, type DomainConfig } from '../src/domains';
 
 describe('domains registry', () => {
 	it('generates exactly 9 unique aliases (3 actions x 3 domains)', () => {
@@ -66,5 +66,15 @@ describe('domains registry', () => {
 	it('resolveAlias returns null for a command that is not one of the 9 generated aliases', () => {
 		expect(resolveAlias('/foo')).toBeNull();
 		expect(resolveAlias('/consultar')).toBeNull();
+	});
+
+	it('domainByLetter resolves each of the 3 domain letters used in callback_data', () => {
+		expect(domainByLetter('e')).toBe(DOMAINS.equipo);
+		expect(domainByLetter('s')).toBe(DOMAINS.servidor);
+		expect(domainByLetter('i')).toBe(DOMAINS.impresora);
+	});
+
+	it('domainByLetter returns undefined for an unknown letter', () => {
+		expect(domainByLetter('x')).toBeUndefined();
 	});
 });

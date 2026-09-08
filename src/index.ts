@@ -1,7 +1,16 @@
 import { getGoogleAccessToken } from './google-auth';
-import { findRowByKey, updateCells } from './sheets';
-import { ALIASES, aliasFor, DOMAINS, resolveAlias, type ActionId, type DomainConfig } from './domains';
-import { sendMessage } from './telegram';
+import { fetchRows, findRowByKey, updateCells } from './sheets';
+import { ALIASES, aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
+import {
+	answerCallbackQuery,
+	button,
+	decodeCb,
+	editMessageText,
+	encodeCb,
+	keyboard,
+	sendMessage,
+	type InlineKeyboardMarkup,
+} from './telegram';
 
 export interface Env {
 	GOOGLE_CLIENT_EMAIL: string;
@@ -13,6 +22,9 @@ export interface Env {
 }
 
 const DEPRECATION_NOTICE = 'Ese comando ya no existe. Usa /ce <no-control> o abre /menu.';
+const NOT_ALLOWED = 'No tienes permiso para usar este bot.';
+const GENERIC_ERROR = 'Ocurrió un error procesando tu solicitud.';
+const PAGE_SIZE = 10;
 
 const ACTION_LABELS: Record<ActionId, string> = {
 	consultar: 'Consultar',
@@ -99,10 +111,66 @@ async function handleEditar(env: Env, chatId: number, domain: DomainConfig, part
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Actualicé ${campo} de ${key} a "${valor}".`);
 }
 
-// TODO(PR3): replace this placeholder with real pagination (10 rows/page,
-// inline keyboard navigation, row tap opens consultar card) per design D-listar.
+async function buildListarPage(env: Env, domain: DomainConfig, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { rows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+	const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+	const currentPage = Math.min(Math.max(page, 1), totalPages);
+	const start = (currentPage - 1) * PAGE_SIZE;
+	const pageRows = rows.slice(start, start + PAGE_SIZE);
+
+	const text =
+		pageRows.length > 0 ? `${domain.label} — página ${currentPage} de ${totalPages}` : `No hay registros de ${domain.label.toLowerCase()}.`;
+
+	const rowButtons = pageRows.map((row) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, row[0]]))]);
+
+	const navRow = [];
+	if (currentPage > 1) navRow.push(button('◀', encodeCb(['l', domain.letter, String(currentPage - 1)])));
+	navRow.push(button(`página ${currentPage} de ${totalPages}`, encodeCb(['n'])));
+	if (currentPage < totalPages) navRow.push(button('▶', encodeCb(['l', domain.letter, String(currentPage + 1)])));
+
+	return { text, markup: keyboard([...rowButtons, navRow]) };
+}
+
 async function handleListar(env: Env, chatId: number, domain: DomainConfig) {
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Listado de ${domain.label} disponible próximamente. Usa /menu para más opciones.`);
+	const { text, markup } = await buildListarPage(env, domain, 1);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
+}
+
+async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message?.chat?.id;
+	const messageId = callbackQuery.message?.message_id;
+	const allowedIds = env.ALLOWED_USER_IDS.split(',');
+
+	let alert: { text: string; show_alert: true } | undefined;
+
+	try {
+		if (!allowedIds.includes(userId)) {
+			alert = { text: NOT_ALLOWED, show_alert: true };
+			return;
+		}
+
+		const [kind, letter, ...rest] = decodeCb(callbackQuery.data ?? '');
+		const domain = letter ? domainByLetter(letter) : undefined;
+
+		if (kind === 'n') {
+			// no-op page-indicator button — acknowledge only, nothing to do.
+		} else if (kind === 'c' && domain) {
+			await handleConsultar(env, chatId, domain, rest[0]);
+		} else if (kind === 'l' && domain) {
+			const page = Number(rest[0]) || 1;
+			const { text, markup } = await buildListarPage(env, domain, page);
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
+		} else {
+			alert = { text: 'Acción no reconocida.', show_alert: true };
+		}
+	} catch (err) {
+		console.error(err);
+		alert = { text: GENERIC_ERROR, show_alert: true };
+	} finally {
+		await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, alert);
+	}
 }
 
 export default {
@@ -112,6 +180,12 @@ export default {
 		}
 
 		const update = (await request.json()) as any;
+
+		if (update.callback_query) {
+			await handleCallbackQuery(env, update.callback_query);
+			return new Response('ok');
+		}
+
 		const message = update.message;
 		if (!message?.text) return new Response('ok');
 
@@ -120,7 +194,7 @@ export default {
 		const allowedIds = env.ALLOWED_USER_IDS.split(',');
 
 		if (!allowedIds.includes(userId)) {
-			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'No tienes permiso para usar este bot.');
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, NOT_ALLOWED);
 			return new Response('ok');
 		}
 
@@ -145,7 +219,7 @@ export default {
 				}
 			}
 		} catch (err) {
-			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Ocurrió un error procesando tu solicitud.');
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR);
 			console.error(err);
 		}
 

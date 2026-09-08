@@ -113,3 +113,11 @@ const ALIAS_ROUTES: Record<string, AliasRoute> = Object.fromEntries(
 export function resolveAlias(command: string): AliasRoute | null {
 	return ALIAS_ROUTES[command] ?? null;
 }
+
+const DOMAIN_BY_LETTER: Record<string, DomainConfig> = Object.fromEntries(
+	(Object.keys(DOMAINS) as DomainId[]).map((id) => [DOMAINS[id].letter, DOMAINS[id]]),
+);
+
+export function domainByLetter(letter: string): DomainConfig | undefined {
+	return DOMAIN_BY_LETTER[letter];
+}

@@ -1,6 +1,6 @@
 import { getGoogleAccessToken } from './google-auth';
 import { fetchRows, findRowByKey, updateCells, type CellUpdate } from './sheets';
-import { ACTIONS, ALIASES, aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
+import { ACTIONS, aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
 import {
 	answerCallbackQuery,
 	button,
@@ -38,16 +38,6 @@ const ACTION_LABELS: Record<ActionId, string> = {
 	listar: 'Listar',
 };
 
-function helpText(): string {
-	const lines = ['Comandos disponibles:'];
-	for (const alias of ALIASES) {
-		const route = resolveAlias(alias)!;
-		lines.push(`${alias} — ${ACTION_LABELS[route.action]} ${route.domain.label.toLowerCase()}`);
-	}
-	lines.push('/menu — abre el menú de selección.');
-	return lines.join('\n');
-}
-
 const MENU_PROMPT = 'Elige un tipo de registro:';
 
 function chunk<T>(items: T[], size: number): T[][] {
@@ -64,6 +54,11 @@ function domainMenuKeyboard(): InlineKeyboardMarkup {
 function actionMenuKeyboard(domain: DomainConfig): InlineKeyboardMarkup {
 	const buttons = ACTIONS.map((action) => button(ACTION_LABELS[action], encodeCb(['a', aliasFor(action, domain.id)])));
 	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
+}
+
+function fieldPickKeyboard(domain: DomainConfig, key: string): InlineKeyboardMarkup {
+	const editableFields = domain.fields.filter((f) => f.editable);
+	return keyboard(editableFields.map((f) => [button(f.label, encodeCb(['f', domain.letter, key, f.id]))]));
 }
 
 function notFoundText(domain: DomainConfig, key: string): string {
@@ -85,7 +80,9 @@ async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, k
 	}
 
 	const text = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, {
+		reply_markup: keyboard([[button('✏️ Editar', encodeCb(['v', domain.letter, key]))]]),
+	});
 }
 
 async function handleEditar(env: Env, chatId: number, domain: DomainConfig, parts: string[]) {
@@ -104,9 +101,9 @@ async function handleEditar(env: Env, chatId: number, domain: DomainConfig, part
 		return;
 	}
 
-	const editableFields = domain.fields.filter((f) => f.editable);
-	const rows = editableFields.map((f) => [button(f.label, encodeCb(['f', domain.letter, key, f.id]))]);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué campo de ${key} quieres editar?`, { reply_markup: keyboard(rows) });
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué campo de ${key} quieres editar?`, {
+		reply_markup: fieldPickKeyboard(domain, key),
+	});
 }
 
 function todayInMexicoCity(): string {
@@ -276,6 +273,10 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			});
 		} else if (kind === 'm') {
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
+		} else if (kind === 'v' && domain && rest[0]) {
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué campo de ${rest[0]} quieres editar?`, {
+				reply_markup: fieldPickKeyboard(domain, rest[0]),
+			});
 		} else if (kind === 'a') {
 			const route = resolveAlias(letter ?? '');
 			if (!route) {
@@ -347,7 +348,7 @@ export default {
 			} else {
 				const route = resolveAlias(command);
 				if (!route) {
-					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, helpText());
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 				} else if (route.action === 'consultar') {
 					await handleConsultar(env, chatId, route.domain, parts[1]);
 				} else if (route.action === 'editar') {

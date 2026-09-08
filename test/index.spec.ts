@@ -129,14 +129,11 @@ describe('telegram inventory bot webhook', () => {
 		expect(sentTexts()).toEqual(['No tienes permiso para usar este bot.']);
 	});
 
-	it('shows the help text listing the generated aliases for an unrecognized command', async () => {
+	it('shows the domain-selector menu buttons (not a text wall) for an unrecognized command, e.g. /start', async () => {
 		await runWebhook(telegramUpdate(111111111, 1, '/foo'));
 
-		const text = sentTexts()[0];
-		expect(text).toContain('/ce');
-		expect(text).toContain('/es');
-		expect(text).toContain('/li');
-		expect(text).toContain('/menu');
+		expect(calledMethods()).toEqual(['sendMessage']);
+		expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({ text: 'Equipo', callback_data: encodeCb(['d', 'e']) });
 		expect(getGoogleAccessToken).not.toHaveBeenCalled();
 	});
 
@@ -147,25 +144,44 @@ describe('telegram inventory bot webhook', () => {
 	])('%s consultar', (alias, domainId) => {
 		const domain = DOMAINS[domainId];
 
-		it(`routes to the ${domainId} domain and replies with the row data when the key is found`, async () => {
+		it(`routes to the ${domainId} domain and replies with the row data plus an Editar shortcut button when the key is found`, async () => {
 			const row = domain.fields.map((_, index) => `value-${index}`);
 			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
 
 			await runWebhook(telegramUpdate(111111111, 1, `${alias} KEY1`));
 
 			expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }), 'KEY1');
-			const text = sentTexts()[0];
-			expect(text).toContain(`${domain.fields[0].label}: value-0`);
-			expect(text).toContain(`${domain.fields[1].label}: value-1`);
+			const body = bodyOf(0);
+			expect(body.text).toContain(`${domain.fields[0].label}: value-0`);
+			expect(body.text).toContain(`${domain.fields[1].label}: value-1`);
+			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '✏️ Editar', callback_data: encodeCb(['v', domain.letter, 'KEY1']) }]]);
 		});
 
-		it(`routes to the ${domainId} domain and replies with a not-found message when the key does not exist`, async () => {
+		it(`routes to the ${domainId} domain and replies with a not-found message (no Editar button) when the key does not exist`, async () => {
 			vi.mocked(findRowByKey).mockResolvedValue(null);
 
 			await runWebhook(telegramUpdate(111111111, 1, `${alias} NOPE`));
 
-			expect(sentTexts()[0]).toContain('NOPE');
+			const body = bodyOf(0);
+			expect(body.text).toContain('NOPE');
+			expect(body.reply_markup).toBeUndefined();
 			expect(updateCells).not.toHaveBeenCalled();
+		});
+	});
+
+	describe.each<[DomainId]>([['equipo'], ['servidor'], ['impresora']])('consultar -> editar shortcut (no slash command)', (domainId) => {
+		const domain = DOMAINS[domainId];
+
+		it(`the Editar button on a ${domainId} consultar card opens the field-pick keyboard directly, via editMessageText`, async () => {
+			await runWebhook(telegramCallback(111111111, 1, 90, encodeCb(['v', domain.letter, 'KEY1'])));
+
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			const body = bodyOf(0);
+			expect(body.message_id).toBe(90);
+			const editableFields = domain.fields.filter((f) => f.editable);
+			const buttons = body.reply_markup.inline_keyboard.flat();
+			expect(buttons.map((b: { text: string }) => b.text)).toEqual(editableFields.map((f) => f.label));
+			expect(buttons.every((b: { callback_data: string }) => b.callback_data.startsWith(`f:${domain.letter}:KEY1:`))).toBe(true);
 		});
 	});
 

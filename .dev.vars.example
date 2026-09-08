@@ -1,0 +1,19 @@
+# Copiar como .dev.vars para desarrollo local (wrangler dev) y completar con valores reales.
+# .dev.vars nunca se commitea (ver .gitignore). En producción, estos valores se
+# configuran como secrets con: wrangler secret put <NOMBRE>
+
+# Service account de Google Cloud con acceso a Sheets API
+GOOGLE_CLIENT_EMAIL=service-account@project-id.iam.gserviceaccount.com
+GOOGLE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\nPLACEHOLDER\n-----END PRIVATE KEY-----\n"
+
+# Token del bot de Telegram (obtenido de @BotFather)
+TELEGRAM_BOT_TOKEN=000000000:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+
+# IDs de usuario de Telegram permitidos, separados por coma
+ALLOWED_USER_IDS=111111111,222222222
+
+# Secreto para validar el header X-Telegram-Bot-Api-Secret-Token del webhook
+WEBHOOK_SECRET=change-me
+
+# ID del Google Sheet (el valor entre /d/ y /edit en la URL)
+SHEET_ID=your-google-sheet-id

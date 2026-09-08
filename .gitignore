@@ -165,3 +165,6 @@ dist
 .env*
 !.env.example
 .wrangler/
+
+# local tooling cache (machine-specific, not project data)
+.atl/

@@ -61,7 +61,11 @@ export default {
 				const column = FIELD_TO_COLUMN[campo.toLowerCase()];
 
 				if (!column) {
-					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Campo "${campo}" no reconocido. Usa: producto, cantidad, ubicacion, precio.`);
+					await sendMessage(
+						env.TELEGRAM_BOT_TOKEN,
+						chatId,
+						`Campo "${campo}" no reconocido. Usa: usuario, ip, hostname, direccion, subdireccion.`,
+					);
 				} else {
 					const found = await findRowBySku(accessToken, env.SHEET_ID, sku);
 					if (!found) {

@@ -117,6 +117,7 @@ describe('telegram inventory bot webhook', () => {
 
 			expect(updateCell).not.toHaveBeenCalled();
 			expect(sentTexts()[0]).toContain('no reconocido');
+			expect(sentTexts()[0]).toContain('usuario, ip, hostname, direccion, subdireccion');
 		});
 
 		it('replies with a not-found message when the sku does not exist', async () => {

@@ -154,17 +154,20 @@ describe('telegram inventory bot webhook', () => {
 			expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }), 'EQ-01');
 			const body = bodyOf(0);
 			expect(body.text).toContain(`${DOMAINS.equipo.fields[0].label}: EQ-01`);
-			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-01']) }]]);
+			expect(body.reply_markup.inline_keyboard).toEqual([
+				[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-01']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
 		});
 
-		it('replies with the not-found message (no Editar button) for a control number that does not exist', async () => {
+		it('replies with the not-found message and a Menú button for a control number that does not exist', async () => {
 			vi.mocked(findRowByKey).mockResolvedValue(null);
 
 			await runWebhook(telegramUpdate(111111111, 1, 'NOPE'));
 
 			const body = bodyOf(0);
 			expect(body.text).toContain('NOPE');
-			expect(body.reply_markup).toBeUndefined();
+			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
 		});
 	});
 
@@ -193,17 +196,20 @@ describe('telegram inventory bot webhook', () => {
 			const body = bodyOf(0);
 			expect(body.text).toContain(`${domain.fields[0].label}: KEY1`);
 			expect(body.text).toContain(`${domain.fields[1].label}: value-1`);
-			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '✏️ Editar', callback_data: encodeCb(['v', domain.letter, 'KEY1']) }]]);
+			expect(body.reply_markup.inline_keyboard).toEqual([
+				[{ text: '✏️ Editar', callback_data: encodeCb(['v', domain.letter, 'KEY1']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
 		});
 
-		it(`routes to the ${domainId} domain and replies with a not-found message (no Editar button) when the key does not exist`, async () => {
+		it(`routes to the ${domainId} domain and replies with a not-found message and a Menú button when the key does not exist`, async () => {
 			vi.mocked(findRowByKey).mockResolvedValue(null);
 
 			await runWebhook(telegramUpdate(111111111, 1, `${alias} NOPE`));
 
 			const body = bodyOf(0);
 			expect(body.text).toContain('NOPE');
-			expect(body.reply_markup).toBeUndefined();
+			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
 			expect(updateCells).not.toHaveBeenCalled();
 		});
 	});
@@ -225,7 +231,10 @@ describe('telegram inventory bot webhook', () => {
 			);
 			const body = bodyOf(0);
 			expect(body.text).toContain('Usuario: Juan Perez');
-			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-07']) }]]);
+			expect(body.reply_markup.inline_keyboard).toEqual([
+				[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-07']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
 		});
 
 		it('shows a pick list when the name matches more than one equipo', async () => {
@@ -244,6 +253,7 @@ describe('telegram inventory bot webhook', () => {
 			expect(body.reply_markup.inline_keyboard).toEqual([
 				[{ text: DOMAINS.equipo.listLabel(matchA), callback_data: encodeCb(['c', 'e', 'EQ-01']) }],
 				[{ text: DOMAINS.equipo.listLabel(matchB), callback_data: encodeCb(['c', 'e', 'EQ-02']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 			]);
 		});
 
@@ -253,7 +263,9 @@ describe('telegram inventory bot webhook', () => {
 			await runWebhook(telegramUpdate(111111111, 1, '/cs Juan'));
 
 			expect(findRowsByField).not.toHaveBeenCalled();
-			expect(bodyOf(0).text).toContain('Juan');
+			const body = bodyOf(0);
+			expect(body.text).toContain('Juan');
+			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
 		});
 	});
 
@@ -267,9 +279,11 @@ describe('telegram inventory bot webhook', () => {
 			const body = bodyOf(0);
 			expect(body.message_id).toBe(90);
 			const editableFields = domain.fields.filter((f) => f.editable);
-			const buttons = body.reply_markup.inline_keyboard.flat();
-			expect(buttons.map((b: { text: string }) => b.text)).toEqual(editableFields.map((f) => f.label));
-			expect(buttons.every((b: { callback_data: string }) => b.callback_data.startsWith(`f:${domain.letter}:KEY1:`))).toBe(true);
+			const rows = body.reply_markup.inline_keyboard;
+			const fieldButtons = rows.slice(0, -1).flat();
+			expect(fieldButtons.map((b: { text: string }) => b.text)).toEqual(editableFields.map((f) => f.label));
+			expect(fieldButtons.every((b: { callback_data: string }) => b.callback_data.startsWith(`f:${domain.letter}:KEY1:`))).toBe(true);
+			expect(rows.at(-1)).toEqual([{ text: '❌ Cancelar', callback_data: encodeCb(['x']) }]);
 		});
 	});
 
@@ -280,24 +294,28 @@ describe('telegram inventory bot webhook', () => {
 	])('%s editar entry point', (alias, domainId) => {
 		const domain = DOMAINS[domainId];
 
-		it(`shows a field-pick keyboard for ${domainId} when the key is found, with no write`, async () => {
+		it(`shows a field-pick keyboard plus a Cancelar button for ${domainId} when the key is found, with no write`, async () => {
 			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: domain.fields.map((_, i) => `value-${i}`) });
 
 			await runWebhook(telegramUpdate(111111111, 1, `${alias} KEY1`));
 
 			expect(updateCells).not.toHaveBeenCalled();
 			const editableFields = domain.fields.filter((f) => f.editable);
-			const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
-			expect(buttons.map((b: { text: string }) => b.text)).toEqual(editableFields.map((f) => f.label));
-			expect(buttons.every((b: { callback_data: string }) => b.callback_data.startsWith(`f:${domain.letter}:KEY1:`))).toBe(true);
+			const rows = bodyOf(0).reply_markup.inline_keyboard;
+			const fieldButtons = rows.slice(0, -1).flat();
+			expect(fieldButtons.map((b: { text: string }) => b.text)).toEqual(editableFields.map((f) => f.label));
+			expect(fieldButtons.every((b: { callback_data: string }) => b.callback_data.startsWith(`f:${domain.letter}:KEY1:`))).toBe(true);
+			expect(rows.at(-1)).toEqual([{ text: '❌ Cancelar', callback_data: encodeCb(['x']) }]);
 		});
 
-		it(`replies with a not-found message for ${domainId} when the key does not exist`, async () => {
+		it(`replies with a not-found message and a Menú button for ${domainId} when the key does not exist`, async () => {
 			vi.mocked(findRowByKey).mockResolvedValue(null);
 
 			await runWebhook(telegramUpdate(111111111, 1, `${alias} NOPE`));
 
-			expect(sentTexts()[0]).toContain('NOPE');
+			const body = bodyOf(0);
+			expect(body.text).toContain('NOPE');
+			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
 			expect(updateCells).not.toHaveBeenCalled();
 		});
 	});
@@ -368,6 +386,19 @@ describe('telegram inventory bot webhook', () => {
 			const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
 			expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
 		});
+
+		it.each(['cancelar', 'Cancelar', ' CANCELAR '])(
+			'replying "%s" to the value prompt clears the flow and cancels, without capturing it as the value',
+			async (text) => {
+				vi.mocked(getFlow).mockResolvedValue(pendingFlow({ promptMessageId: 501 }));
+
+				await runWebhook(telegramReply(111111111, 1, text, 501));
+
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(putFlow).not.toHaveBeenCalled();
+				expect(sentTexts()).toEqual(['Edición cancelada.']);
+			},
+		);
 
 		it('replies that the edit expired and applies no write when Confirmar is tapped after the flow is gone', async () => {
 			vi.mocked(getFlow).mockResolvedValue(null);
@@ -460,11 +491,12 @@ describe('telegram inventory bot webhook', () => {
 			const body = bodyOf(0);
 			expect(body.text).toContain('página 1 de 2');
 			const keyboardRows = body.reply_markup.inline_keyboard;
-			expect(keyboardRows).toHaveLength(11);
+			expect(keyboardRows).toHaveLength(12);
 			expect(keyboardRows[0][0].text).toBe(domain.listLabel(rowsFor(12)[0]));
-			const navRow = keyboardRows.at(-1);
+			const navRow = keyboardRows.at(-2);
 			expect(navRow.some((b: { text: string }) => b.text === '◀')).toBe(false);
 			expect(navRow.some((b: { text: string }) => b.text === '▶')).toBe(true);
+			expect(keyboardRows.at(-1)).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
 		});
 
 		it(`advances to page 2 for ${domainId} via editMessageText (not a new message) when the ▶ callback fires`, async () => {
@@ -476,7 +508,7 @@ describe('telegram inventory bot webhook', () => {
 			const body = bodyOf(0);
 			expect(body.message_id).toBe(77);
 			expect(body.text).toContain('página 2 de 2');
-			const navRow = body.reply_markup.inline_keyboard.at(-1);
+			const navRow = body.reply_markup.inline_keyboard.at(-2);
 			expect(navRow.some((b: { text: string }) => b.text === '◀')).toBe(true);
 			expect(navRow.some((b: { text: string }) => b.text === '▶')).toBe(false);
 		});
@@ -574,6 +606,13 @@ describe('telegram inventory bot webhook', () => {
 				expect(bodyOf(0).text).toContain(`${domain.fields[0].label}: value-0`);
 			},
 		);
+
+		it('replying "cancelar" to the consultar prompt cancels without attempting a lookup', async () => {
+			await runWebhook(telegramReply(111111111, 1, 'cancelar', 501, consultarPromptTextFor(DOMAINS.servidor)));
+
+			expect(findRowByKey).not.toHaveBeenCalled();
+			expect(sentTexts()).toEqual(['Consulta cancelada.']);
+		});
 
 		it('the back button returns to the domain selector, via editMessageText', async () => {
 			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['m'])));

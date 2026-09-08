@@ -51,6 +51,18 @@ function domainMenuKeyboard(): InlineKeyboardMarkup {
 	return keyboard(chunk(buttons, 2));
 }
 
+// Appended to end states (a card, a list, a not-found reply) so the user can
+// always get back to /menu without retyping it.
+function menuButtonRow() {
+	return [button('◀ Menú', encodeCb(['m']))];
+}
+
+const CANCEL_WORD = 'cancelar';
+
+function isCancelWord(text: string): boolean {
+	return text.trim().toLowerCase() === CANCEL_WORD;
+}
+
 const MENU_ACTIONS: ActionId[] = ['consultar', 'editar', 'listar'];
 
 function actionMenuKeyboard(domain: DomainConfig): InlineKeyboardMarkup {
@@ -74,7 +86,8 @@ const CONSULTAR_PROMPT_DOMAIN: Record<string, DomainConfig> = Object.fromEntries
 
 function fieldPickKeyboard(domain: DomainConfig, key: string): InlineKeyboardMarkup {
 	const editableFields = domain.fields.filter((f) => f.editable);
-	return keyboard(editableFields.map((f) => [button(f.label, encodeCb(['f', domain.letter, key, f.id]))]));
+	const fieldRows = editableFields.map((f) => [button(f.label, encodeCb(['f', domain.letter, key, f.id]))]);
+	return keyboard([...fieldRows, [button('❌ Cancelar', encodeCb(['x']))]]);
 }
 
 function notFoundText(domain: DomainConfig, key: string): string {
@@ -85,7 +98,7 @@ async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig,
 	const key = found.row[0];
 	const text = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, {
-		reply_markup: keyboard([[button('✏️ Editar', encodeCb(['v', domain.letter, key]))]]),
+		reply_markup: keyboard([[button('✏️ Editar', encodeCb(['v', domain.letter, key]))], menuButtonRow()]),
 	});
 }
 
@@ -114,13 +127,13 @@ async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, k
 		if (matches.length > 1) {
 			const rows = matches.map(({ row }) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, row[0]]))]);
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Encontré ${matches.length} coincidencias para "${key}":`, {
-				reply_markup: keyboard(rows),
+				reply_markup: keyboard([...rows, menuButtonRow()]),
 			});
 			return;
 		}
 	}
 
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key));
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
 }
 
 async function handleEditar(env: Env, chatId: number, domain: DomainConfig, parts: string[]) {
@@ -135,7 +148,7 @@ async function handleEditar(env: Env, chatId: number, domain: DomainConfig, part
 	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, key);
 
 	if (!found) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key));
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
 		return;
 	}
 
@@ -196,6 +209,12 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 	}
 	if (flow.promptMessageId !== message.reply_to_message.message_id) {
 		// A reply to a superseded/unrelated prompt — ignored, no write, no reply.
+		return;
+	}
+
+	if (isCancelWord(message.text as string)) {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Edición cancelada.');
 		return;
 	}
 
@@ -270,7 +289,7 @@ async function buildListarPage(env: Env, domain: DomainConfig, page: number): Pr
 	navRow.push(button(`página ${currentPage} de ${totalPages}`, encodeCb(['n'])));
 	if (currentPage < totalPages) navRow.push(button('▶', encodeCb(['l', domain.letter, String(currentPage + 1)])));
 
-	return { text, markup: keyboard([...rowButtons, navRow]) };
+	return { text, markup: keyboard([...rowButtons, navRow, menuButtonRow()]) };
 }
 
 async function handleListar(env: Env, chatId: number, domain: DomainConfig) {
@@ -371,7 +390,11 @@ export default {
 			const consultarDomain = CONSULTAR_PROMPT_DOMAIN[message.reply_to_message.text ?? ''];
 			try {
 				if (consultarDomain) {
-					await handleConsultar(env, chatId, consultarDomain, message.text.trim());
+					if (isCancelWord(message.text)) {
+						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.');
+					} else {
+						await handleConsultar(env, chatId, consultarDomain, message.text.trim());
+					}
 				} else {
 					await handleFlowReply(env, userId, chatId, message);
 				}

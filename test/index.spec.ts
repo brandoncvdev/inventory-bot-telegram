@@ -39,8 +39,19 @@ function telegramUpdate(userId: number, chatId: number, text: string) {
 	return { message: { from: { id: userId }, chat: { id: chatId }, text } };
 }
 
-function telegramReply(userId: number, chatId: number, text: string, replyToMessageId: number) {
-	return { message: { from: { id: userId }, chat: { id: chatId }, text, reply_to_message: { message_id: replyToMessageId } } };
+function telegramReply(userId: number, chatId: number, text: string, replyToMessageId: number, replyToMessageText?: string) {
+	return {
+		message: {
+			from: { id: userId },
+			chat: { id: chatId },
+			text,
+			reply_to_message: { message_id: replyToMessageId, text: replyToMessageText },
+		},
+	};
+}
+
+function consultarPromptTextFor(domain: { label: string }): string {
+	return `Escribe el número de control de ${domain.label.toLowerCase()}:`;
 }
 
 function telegramCallback(userId: number, chatId: number, messageId: number, data: string) {
@@ -443,7 +454,7 @@ describe('telegram inventory bot webhook', () => {
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});
 
-		it('a domain button opens a 2-button action selector (Editar/Listar — consultar is by typing the key directly), fetching no token', async () => {
+		it('a domain button opens a 2-column, 3-action selector (Consultar/Editar/Listar), fetching no token', async () => {
 			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['d', 's'])));
 
 			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
@@ -451,13 +462,38 @@ describe('telegram inventory bot webhook', () => {
 			expect(body.message_id).toBe(77);
 			expect(body.reply_markup.inline_keyboard).toEqual([
 				[
+					{ text: 'Consultar', callback_data: encodeCb(['a', '/cs']) },
 					{ text: 'Editar', callback_data: encodeCb(['a', '/es']) },
-					{ text: 'Listar', callback_data: encodeCb(['a', '/ls']) },
 				],
+				[{ text: 'Listar', callback_data: encodeCb(['a', '/ls']) }],
 				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 			]);
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});
+
+		it('tapping "Consultar" in the action selector sends a force_reply prompt (new message, not an edit), fetching no token', async () => {
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', '/cs'])));
+
+			expect(calledMethods()).toEqual(['sendMessage', 'answerCallbackQuery']);
+			const body = bodyOf(0);
+			expect(body.text).toBe('Escribe el número de control de servidor:');
+			expect(body.reply_markup).toEqual({ force_reply: true });
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
+		});
+
+		it.each<[DomainId]>([['equipo'], ['servidor'], ['impresora']])(
+			'replying to the %s consultar prompt looks it up under that domain, no /ce needed',
+			async (domainId) => {
+				const domain = DOMAINS[domainId];
+				const row = domain.fields.map((_, index) => `value-${index}`);
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
+
+				await runWebhook(telegramReply(111111111, 1, 'KEY1', 501, consultarPromptTextFor(domain)));
+
+				expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }), 'KEY1');
+				expect(bodyOf(0).text).toContain(`${domain.fields[0].label}: value-0`);
+			},
+		);
 
 		it('the back button returns to the domain selector, via editMessageText', async () => {
 			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['m'])));

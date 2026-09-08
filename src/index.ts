@@ -51,16 +51,26 @@ function domainMenuKeyboard(): InlineKeyboardMarkup {
 	return keyboard(chunk(buttons, 2));
 }
 
-// Consultar isn't offered as a menu button: typing the bare control number
-// already consults it directly (see the fetch handler), and browsing without
-// a key is what Listar is for — a third "consultar" button would just
-// duplicate one of those two.
-const MENU_ACTIONS: ActionId[] = ['editar', 'listar'];
+const MENU_ACTIONS: ActionId[] = ['consultar', 'editar', 'listar'];
 
 function actionMenuKeyboard(domain: DomainConfig): InlineKeyboardMarkup {
 	const buttons = MENU_ACTIONS.map((action) => button(ACTION_LABELS[action], encodeCb(['a', aliasFor(action, domain.id)])));
 	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
 }
+
+// Consultar can't be answered by a button alone (it needs a key), and typing
+// the full alias is exactly what we're trying to avoid — so tapping Consultar
+// opens a force_reply prompt, same shape as the guided-edit value step: the
+// bot asks, the user just types the number, no /ce required. Telegram's
+// editMessageText can't attach a ForceReply (only inline keyboards), so this
+// sends a fresh message rather than editing the menu in place.
+function consultarPromptText(domain: DomainConfig): string {
+	return `Escribe el número de control de ${domain.label.toLowerCase()}:`;
+}
+
+const CONSULTAR_PROMPT_DOMAIN: Record<string, DomainConfig> = Object.fromEntries(
+	Object.values(DOMAINS).map((d) => [consultarPromptText(d), d]),
+);
 
 function fieldPickKeyboard(domain: DomainConfig, key: string): InlineKeyboardMarkup {
 	const editableFields = domain.fields.filter((f) => f.editable);
@@ -290,6 +300,8 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else if (route.action === 'listar') {
 				const { text, markup } = await buildListarPage(env, route.domain, 1);
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
+			} else if (route.action === 'consultar') {
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, consultarPromptText(route.domain), { reply_markup: { force_reply: true } });
 			} else {
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `Uso: ${aliasFor(route.action, route.domain.id)} <clave>.`);
 			}
@@ -334,8 +346,13 @@ export default {
 		}
 
 		if (message.reply_to_message) {
+			const consultarDomain = CONSULTAR_PROMPT_DOMAIN[message.reply_to_message.text ?? ''];
 			try {
-				await handleFlowReply(env, userId, chatId, message);
+				if (consultarDomain) {
+					await handleConsultar(env, chatId, consultarDomain, message.text.trim());
+				} else {
+					await handleFlowReply(env, userId, chatId, message);
+				}
 			} catch (err) {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR);
 				console.error(err);

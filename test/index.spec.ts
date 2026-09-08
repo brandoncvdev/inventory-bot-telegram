@@ -443,20 +443,24 @@ describe('telegram inventory bot webhook', () => {
 			expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({ text: 'Equipo', callback_data: encodeCb(['d', 'e']) });
 		});
 
-		it('tapping "Listar" in the action selector executes the listing directly', async () => {
-			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+		it.each(['/le', '/ce'])(
+			'tapping "Listar" or "Consultar" (%s) in the action selector shows a pickable list, not a usage prompt',
+			async (alias) => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
 
-			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', '/le'])));
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', alias])));
 
-			expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }));
+				expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }));
+				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+				expect(bodyOf(0).text).not.toContain('Uso:');
+			},
+		);
+
+		it('tapping "Editar" in the action selector still shows the usage syntax (editar needs a key typed in), fetching no token', async () => {
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', '/ee'])));
+
 			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
-		});
-
-		it.each(['/ce', '/ee'])('tapping "%s" in the action selector shows the usage syntax, fetching no token', async (alias) => {
-			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', alias])));
-
-			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
-			expect(bodyOf(0).text).toBe(`Uso: ${alias} <clave>.`);
+			expect(bodyOf(0).text).toBe('Uso: /ee <clave>.');
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});
 

@@ -281,7 +281,11 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			const route = resolveAlias(letter ?? '');
 			if (!route) {
 				alert = { text: 'Acción no reconocida.', show_alert: true };
-			} else if (route.action === 'listar') {
+			} else if (route.action === 'listar' || route.action === 'consultar') {
+				// Consultar needs a key, and a button can't carry free text — so instead
+				// of asking the user to type one, show the same pickable list as listar.
+				// Editar still needs the usage prompt (see kind 'v' for the tap-through
+				// shortcut once a record is already on screen).
 				const { text, markup } = await buildListarPage(env, route.domain, 1);
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 			} else {

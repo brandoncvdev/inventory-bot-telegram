@@ -1,6 +1,6 @@
 import { getGoogleAccessToken } from './google-auth';
 import { fetchRows, findRowByKey, updateCells, type CellUpdate } from './sheets';
-import { ACTIONS, aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
+import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
 import {
 	answerCallbackQuery,
 	button,
@@ -51,8 +51,14 @@ function domainMenuKeyboard(): InlineKeyboardMarkup {
 	return keyboard(chunk(buttons, 2));
 }
 
+// Consultar isn't offered as a menu button: typing the bare control number
+// already consults it directly (see the fetch handler), and browsing without
+// a key is what Listar is for — a third "consultar" button would just
+// duplicate one of those two.
+const MENU_ACTIONS: ActionId[] = ['editar', 'listar'];
+
 function actionMenuKeyboard(domain: DomainConfig): InlineKeyboardMarkup {
-	const buttons = ACTIONS.map((action) => button(ACTION_LABELS[action], encodeCb(['a', aliasFor(action, domain.id)])));
+	const buttons = MENU_ACTIONS.map((action) => button(ACTION_LABELS[action], encodeCb(['a', aliasFor(action, domain.id)])));
 	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
 }
 
@@ -281,11 +287,7 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			const route = resolveAlias(letter ?? '');
 			if (!route) {
 				alert = { text: 'Acción no reconocida.', show_alert: true };
-			} else if (route.action === 'listar' || route.action === 'consultar') {
-				// Consultar needs a key, and a button can't carry free text — so instead
-				// of asking the user to type one, show the same pickable list as listar.
-				// Editar still needs the usage prompt (see kind 'v' for the tap-through
-				// shortcut once a record is already on screen).
+			} else if (route.action === 'listar') {
 				const { text, markup } = await buildListarPage(env, route.domain, 1);
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 			} else {
@@ -349,6 +351,10 @@ export default {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 			} else if (command === '/consultar' || command === '/editar') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, DEPRECATION_NOTICE);
+			} else if (!command.startsWith('/')) {
+				// No leading slash: treat the whole message as an equipo control
+				// number and consult it directly, no /ce needed.
+				await handleConsultar(env, chatId, DOMAINS.equipo, message.text.trim());
 			} else {
 				const route = resolveAlias(command);
 				if (!route) {

@@ -129,7 +129,31 @@ describe('telegram inventory bot webhook', () => {
 		expect(sentTexts()).toEqual(['No tienes permiso para usar este bot.']);
 	});
 
-	it('shows the domain-selector menu buttons (not a text wall) for an unrecognized command, e.g. /start', async () => {
+	describe('bare control-number lookup (no leading slash, no /ce)', () => {
+		it('treats a plain-text message as an equipo control number and consults it directly', async () => {
+			const row = DOMAINS.equipo.fields.map((_, index) => `value-${index}`);
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
+
+			await runWebhook(telegramUpdate(111111111, 1, 'EQ-01'));
+
+			expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }), 'EQ-01');
+			const body = bodyOf(0);
+			expect(body.text).toContain(`${DOMAINS.equipo.fields[0].label}: value-0`);
+			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-01']) }]]);
+		});
+
+		it('replies with the not-found message (no Editar button) for a control number that does not exist', async () => {
+			vi.mocked(findRowByKey).mockResolvedValue(null);
+
+			await runWebhook(telegramUpdate(111111111, 1, 'NOPE'));
+
+			const body = bodyOf(0);
+			expect(body.text).toContain('NOPE');
+			expect(body.reply_markup).toBeUndefined();
+		});
+	});
+
+	it('shows the domain-selector menu buttons (not a text wall) for an unrecognized slash command, e.g. /foo', async () => {
 		await runWebhook(telegramUpdate(111111111, 1, '/foo'));
 
 		expect(calledMethods()).toEqual(['sendMessage']);
@@ -419,7 +443,7 @@ describe('telegram inventory bot webhook', () => {
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});
 
-		it('a domain button opens a 2-column action selector for that domain, via editMessageText, fetching no token', async () => {
+		it('a domain button opens a 2-button action selector (Editar/Listar — consultar is by typing the key directly), fetching no token', async () => {
 			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['d', 's'])));
 
 			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
@@ -427,10 +451,9 @@ describe('telegram inventory bot webhook', () => {
 			expect(body.message_id).toBe(77);
 			expect(body.reply_markup.inline_keyboard).toEqual([
 				[
-					{ text: 'Consultar', callback_data: encodeCb(['a', '/cs']) },
 					{ text: 'Editar', callback_data: encodeCb(['a', '/es']) },
+					{ text: 'Listar', callback_data: encodeCb(['a', '/ls']) },
 				],
-				[{ text: 'Listar', callback_data: encodeCb(['a', '/ls']) }],
 				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 			]);
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
@@ -443,18 +466,14 @@ describe('telegram inventory bot webhook', () => {
 			expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({ text: 'Equipo', callback_data: encodeCb(['d', 'e']) });
 		});
 
-		it.each(['/le', '/ce'])(
-			'tapping "Listar" or "Consultar" (%s) in the action selector shows a pickable list, not a usage prompt',
-			async (alias) => {
-				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+		it('tapping "Listar" in the action selector executes the listing directly', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
 
-				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', alias])));
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', '/le'])));
 
-				expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }));
-				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
-				expect(bodyOf(0).text).not.toContain('Uso:');
-			},
-		);
+			expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }));
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+		});
 
 		it('tapping "Editar" in the action selector still shows the usage syntax (editar needs a key typed in), fetching no token', async () => {
 			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', '/ee'])));

@@ -1,0 +1,91 @@
+export interface InlineKeyboardButton {
+	text: string;
+	callback_data: string;
+}
+
+export interface InlineKeyboardMarkup {
+	inline_keyboard: InlineKeyboardButton[][];
+}
+
+export function button(text: string, callback_data: string): InlineKeyboardButton {
+	return { text, callback_data };
+}
+
+export function keyboard(rows: InlineKeyboardButton[][]): InlineKeyboardMarkup {
+	return { inline_keyboard: rows };
+}
+
+const CB_MAX_BYTES = 64;
+
+/**
+ * Encodes an ordered list of parts into a Telegram `callback_data` string.
+ * Escapes literal ':' and '\' inside each part so decoding can unambiguously
+ * split on unescaped ':' separators. Throws if the encoded payload exceeds
+ * the 64-byte limit Telegram enforces on callback_data.
+ */
+export function encodeCb(parts: string[]): string {
+	const encoded = parts.map((part) => part.replace(/\\/g, '\\\\').replace(/:/g, '\\:')).join(':');
+
+	const byteLength = new TextEncoder().encode(encoded).length;
+	if (byteLength > CB_MAX_BYTES) {
+		throw new Error(`callback_data exceeds ${CB_MAX_BYTES} bytes (got ${byteLength}): ${encoded}`);
+	}
+
+	return encoded;
+}
+
+export function decodeCb(data: string): string[] {
+	const parts: string[] = [];
+	let current = '';
+
+	for (let i = 0; i < data.length; i++) {
+		const char = data[i];
+		if (char === '\\' && i + 1 < data.length) {
+			current += data[i + 1];
+			i++;
+		} else if (char === ':') {
+			parts.push(current);
+			current = '';
+		} else {
+			current += char;
+		}
+	}
+	parts.push(current);
+
+	return parts;
+}
+
+async function callTelegramApi(botToken: string, method: string, body: Record<string, unknown>): Promise<Response> {
+	return fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify(body),
+	});
+}
+
+export async function sendMessage(
+	botToken: string,
+	chatId: number,
+	text: string,
+	extra?: { reply_markup?: InlineKeyboardMarkup },
+): Promise<Response> {
+	return callTelegramApi(botToken, 'sendMessage', { chat_id: chatId, text, ...extra });
+}
+
+export async function editMessageText(
+	botToken: string,
+	chatId: number,
+	messageId: number,
+	text: string,
+	extra?: { reply_markup?: InlineKeyboardMarkup },
+): Promise<Response> {
+	return callTelegramApi(botToken, 'editMessageText', { chat_id: chatId, message_id: messageId, text, ...extra });
+}
+
+export async function answerCallbackQuery(
+	botToken: string,
+	callbackQueryId: string,
+	options?: { text?: string; show_alert?: boolean },
+): Promise<Response> {
+	return callTelegramApi(botToken, 'answerCallbackQuery', { callback_query_id: callbackQueryId, ...options });
+}

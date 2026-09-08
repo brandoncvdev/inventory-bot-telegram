@@ -1,5 +1,5 @@
 import { getGoogleAccessToken } from './google-auth';
-import { fetchRows, findRowByKey, findRowsByField, updateCells, type CellUpdate, type FoundRow } from './sheets';
+import { ensureHeader, fetchRows, findRowByKey, findRowsByField, updateCells, type CellUpdate, type FoundRow } from './sheets';
 import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
 import {
 	answerCallbackQuery,
@@ -386,7 +386,19 @@ export default {
 		const command = parts[0];
 
 		try {
-			if (command === '/menu') {
+			if (command === '/admin_fix_servidor_header') {
+				// TEMPORARY: confirms/creates the real "ULTIMA ACTUALIZACION" header
+				// in Servidores. Remove this branch once confirmed (see ensureHeader).
+				const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+				const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS.servidor, 'ultima-actualizacion');
+				await sendMessage(
+					env.TELEGRAM_BOT_TOKEN,
+					chatId,
+					result.wrote
+						? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en D1 de Servidores.`
+						: `Ya existía: "${result.before}". No toqué nada.`,
+				);
+			} else if (command === '/menu') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 			} else if (command === '/consultar' || command === '/editar') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, DEPRECATION_NOTICE);

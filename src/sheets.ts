@@ -50,6 +50,46 @@ export async function findRowsByField(
 		.filter(({ row }) => (row[fieldIndex] ?? '').toLowerCase().includes(needle));
 }
 
+/**
+ * Temporary admin utility: confirms the live header cell for a field matches
+ * the configured schema and writes it if missing/different. Read-only when it
+ * already matches. TODO: remove once the real Servidores header is confirmed.
+ */
+export async function ensureHeader(
+	accessToken: string,
+	sheetId: string,
+	domain: DomainConfig,
+	fieldId: string,
+): Promise<{ before: string | undefined; wrote: boolean }> {
+	const fieldIndex = domain.fields.findIndex((f) => f.id === fieldId);
+	if (fieldIndex === -1) throw new Error(`Unknown field "${fieldId}" for domain "${domain.id}"`);
+
+	const { header } = await fetchRows(accessToken, sheetId, domain);
+	const expected = domain.fields[fieldIndex].sheetHeader;
+	const current = header[fieldIndex];
+	const normalize = (text: string) => text.trim().toUpperCase();
+
+	if (normalize(current ?? '') === normalize(expected)) {
+		return { before: current, wrote: false };
+	}
+
+	const range = `${quoteSheetName(domain.tab)}!${columnLetter(fieldIndex)}1`;
+	const res = await fetch(
+		`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`,
+		{
+			method: 'PUT',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				'Content-Type': 'application/json',
+			},
+			body: JSON.stringify({ range, values: [[expected]] }),
+		},
+	);
+	if (!res.ok) throw new Error(`Failed to write header: ${await res.text()}`);
+
+	return { before: current, wrote: true };
+}
+
 export async function updateCells(
 	accessToken: string,
 	sheetId: string,

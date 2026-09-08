@@ -2,7 +2,7 @@ import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker, { type Env } from '../src/index';
 import { getGoogleAccessToken } from '../src/google-auth';
-import { fetchRows, findRowByKey, findRowsByField, updateCells } from '../src/sheets';
+import { ensureHeader, fetchRows, findRowByKey, findRowsByField, updateCells } from '../src/sheets';
 import { DOMAINS, type DomainId } from '../src/domains';
 import { encodeCb } from '../src/telegram';
 import { clearFlow, getFlow, putFlow, type FlowState } from '../src/state';
@@ -16,6 +16,7 @@ vi.mock('../src/sheets', () => ({
 	findRowByKey: vi.fn(),
 	findRowsByField: vi.fn(),
 	updateCells: vi.fn(),
+	ensureHeader: vi.fn(),
 }));
 
 vi.mock('../src/state', () => ({
@@ -98,6 +99,7 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(findRowByKey).mockReset();
 		vi.mocked(findRowsByField).mockReset().mockResolvedValue([]);
 		vi.mocked(updateCells).mockReset();
+		vi.mocked(ensureHeader).mockReset();
 		vi.mocked(getFlow).mockReset().mockResolvedValue(null);
 		vi.mocked(putFlow).mockReset();
 		vi.mocked(clearFlow).mockReset();
@@ -486,6 +488,33 @@ describe('telegram inventory bot webhook', () => {
 
 			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
 			expect(bodyOf(0).text).toContain('página 1 de 2');
+		});
+	});
+
+	describe('/admin_fix_servidor_header (temporary, to be removed once confirmed)', () => {
+		it('reports and does not write when the header already matches', async () => {
+			vi.mocked(ensureHeader).mockResolvedValue({ before: 'ULTIMA ACTUALIZACION', wrote: false });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_servidor_header'));
+
+			expect(ensureHeader).toHaveBeenCalledWith(
+				'fake-access-token',
+				testEnv.SHEET_ID,
+				expect.objectContaining({ id: 'servidor' }),
+				'ultima-actualizacion',
+			);
+			expect(calledMethods()).toEqual(['sendMessage']);
+			expect(bodyOf(0).text).toContain('Ya existía');
+		});
+
+		it('writes the header when missing and reports what it did', async () => {
+			vi.mocked(ensureHeader).mockResolvedValue({ before: '', wrote: true });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_servidor_header'));
+
+			expect(calledMethods()).toEqual(['sendMessage']);
+			expect(bodyOf(0).text).toContain('No existía');
+			expect(bodyOf(0).text).toContain('la creé');
 		});
 	});
 

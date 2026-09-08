@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DOMAINS } from '../src/domains';
-import { fetchRows, findRowByKey, findRowsByField, updateCells } from '../src/sheets';
+import { ensureHeader, fetchRows, findRowByKey, findRowsByField, updateCells } from '../src/sheets';
 
 const TOKEN = 'fake-access-token';
 const SHEET_ID = 'test-sheet-id';
@@ -129,6 +129,35 @@ describe('sheets.ts', () => {
 			fetchSpy.mockResolvedValue(jsonResponse({ values: [['header'], ['EQ-01', 'Ana']] }));
 
 			expect(await findRowsByField(TOKEN, SHEET_ID, DOMAINS.equipo, 'not-a-field', 'ana')).toEqual([]);
+		});
+	});
+
+	describe('ensureHeader', () => {
+		it('does nothing and reports the current value when the header already matches (tolerant of case/whitespace)', async () => {
+			fetchSpy.mockResolvedValue(
+				jsonResponse({ values: [['IP', 'NOMBRE', 'SISTEMA', ' ultima actualizacion ', 'ESTADO', 'DIRECCION', 'NOTAS']] }),
+			);
+
+			const result = await ensureHeader(TOKEN, SHEET_ID, DOMAINS.servidor, 'ultima-actualizacion');
+
+			expect(result).toEqual({ before: ' ultima actualizacion ', wrote: false });
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('writes the expected header text into the derived cell when missing/different, and reports what it did', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(jsonResponse({ values: [['IP', 'NOMBRE', 'SISTEMA', '', 'ESTADO', 'DIRECCION', 'NOTAS']] }))
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			const result = await ensureHeader(TOKEN, SHEET_ID, DOMAINS.servidor, 'ultima-actualizacion');
+
+			expect(result).toEqual({ before: '', wrote: true });
+			const [url, init] = fetchSpy.mock.calls[1];
+			expect(url).toBe(
+				`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent("'Servidores'!D1")}?valueInputOption=USER_ENTERED`,
+			);
+			const body = JSON.parse((init as RequestInit).body as string);
+			expect(body).toEqual({ range: "'Servidores'!D1", values: [['ULTIMA ACTUALIZACION']] });
 		});
 	});
 

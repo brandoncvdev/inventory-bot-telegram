@@ -7,9 +7,10 @@
     "dev": "wrangler dev",
     "start": "wrangler dev",
     "test": "vitest",
-    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
-    "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\"",
-    "cf-typegen": "wrangler types"
+    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\" \"scripts/**/*.mts\"",
+    "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\" \"scripts/**/*.mts\"",
+    "cf-typegen": "wrangler types",
+    "set-commands": "node --experimental-strip-types scripts/set-commands.mts"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.0.0",

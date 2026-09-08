@@ -387,14 +387,70 @@ describe('telegram inventory bot webhook', () => {
 		});
 	});
 
-	it('/menu replies with a text-based domain selector and fetches no Google access token', async () => {
-		await runWebhook(telegramUpdate(111111111, 1, '/menu'));
+	describe('/menu', () => {
+		it('replies with a 2-column domain-selector keyboard and fetches no Google access token', async () => {
+			await runWebhook(telegramUpdate(111111111, 1, '/menu'));
 
-		const text = sentTexts()[0];
-		expect(text).toContain('Equipo');
-		expect(text).toContain('Servidor');
-		expect(text).toContain('Impresora');
-		expect(getGoogleAccessToken).not.toHaveBeenCalled();
+			expect(calledMethods()).toEqual(['sendMessage']);
+			const rows = bodyOf(0).reply_markup.inline_keyboard;
+			expect(rows).toEqual([
+				[
+					{ text: 'Equipo', callback_data: encodeCb(['d', 'e']) },
+					{ text: 'Servidor', callback_data: encodeCb(['d', 's']) },
+				],
+				[{ text: 'Impresora', callback_data: encodeCb(['d', 'i']) }],
+			]);
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
+		});
+
+		it('a domain button opens a 2-column action selector for that domain, via editMessageText, fetching no token', async () => {
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['d', 's'])));
+
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			const body = bodyOf(0);
+			expect(body.message_id).toBe(77);
+			expect(body.reply_markup.inline_keyboard).toEqual([
+				[
+					{ text: 'Consultar', callback_data: encodeCb(['a', '/cs']) },
+					{ text: 'Editar', callback_data: encodeCb(['a', '/es']) },
+				],
+				[{ text: 'Listar', callback_data: encodeCb(['a', '/ls']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
+		});
+
+		it('the back button returns to the domain selector, via editMessageText', async () => {
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['m'])));
+
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({ text: 'Equipo', callback_data: encodeCb(['d', 'e']) });
+		});
+
+		it('tapping "Listar" in the action selector executes the listing directly', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', '/le'])));
+
+			expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }));
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+		});
+
+		it.each(['/ce', '/ee'])('tapping "%s" in the action selector shows the usage syntax, fetching no token', async (alias) => {
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', alias])));
+
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			expect(bodyOf(0).text).toBe(`Uso: ${alias} <clave>.`);
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
+		});
+
+		it('an unrecognized action-selector alias answers with an alert and no message edit', async () => {
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', '/zz'])));
+
+			expect(calledMethods()).toEqual(['answerCallbackQuery']);
+			expect(bodyOf(0).text).toBe('Acción no reconocida.');
+			expect(bodyOf(0).show_alert).toBe(true);
+		});
 	});
 
 	describe('removed-command cutover', () => {

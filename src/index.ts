@@ -1,6 +1,6 @@
 import { getGoogleAccessToken } from './google-auth';
 import { fetchRows, findRowByKey, updateCells, type CellUpdate } from './sheets';
-import { ALIASES, aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
+import { ACTIONS, ALIASES, aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
 import {
 	answerCallbackQuery,
 	button,
@@ -48,14 +48,22 @@ function helpText(): string {
 	return lines.join('\n');
 }
 
-function menuText(): string {
-	const lines = ['Elige un tipo de registro:'];
-	for (const domain of Object.values(DOMAINS)) {
-		lines.push(
-			`${domain.label}: consultar ${aliasFor('consultar', domain.id)} · editar ${aliasFor('editar', domain.id)} · listar ${aliasFor('listar', domain.id)}`,
-		);
-	}
-	return lines.join('\n');
+const MENU_PROMPT = 'Elige un tipo de registro:';
+
+function chunk<T>(items: T[], size: number): T[][] {
+	const rows: T[][] = [];
+	for (let i = 0; i < items.length; i += size) rows.push(items.slice(i, i + size));
+	return rows;
+}
+
+function domainMenuKeyboard(): InlineKeyboardMarkup {
+	const buttons = Object.values(DOMAINS).map((d) => button(d.label, encodeCb(['d', d.letter])));
+	return keyboard(chunk(buttons, 2));
+}
+
+function actionMenuKeyboard(domain: DomainConfig): InlineKeyboardMarkup {
+	const buttons = ACTIONS.map((action) => button(ACTION_LABELS[action], encodeCb(['a', aliasFor(action, domain.id)])));
+	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
 }
 
 function notFoundText(domain: DomainConfig, key: string): string {
@@ -262,6 +270,22 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 		} else if (kind === 'f' && domain && rest[0] && domain.fields.some((f) => f.id === rest[1] && f.editable)) {
 			await handleFieldPick(env, callbackQuery, domain, rest[0], rest[1]);
+		} else if (kind === 'd' && domain) {
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué quieres hacer con ${domain.label.toLowerCase()}?`, {
+				reply_markup: actionMenuKeyboard(domain),
+			});
+		} else if (kind === 'm') {
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
+		} else if (kind === 'a') {
+			const route = resolveAlias(letter ?? '');
+			if (!route) {
+				alert = { text: 'Acción no reconocida.', show_alert: true };
+			} else if (route.action === 'listar') {
+				const { text, markup } = await buildListarPage(env, route.domain, 1);
+				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
+			} else {
+				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `Uso: ${aliasFor(route.action, route.domain.id)} <clave>.`);
+			}
 		} else if (kind === 'y') {
 			alert = await handleConfirmEdit(env, callbackQuery);
 		} else if (kind === 'x') {
@@ -317,7 +341,7 @@ export default {
 
 		try {
 			if (command === '/menu') {
-				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, menuText());
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 			} else if (command === '/consultar' || command === '/editar') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, DEPRECATION_NOTICE);
 			} else {

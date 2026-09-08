@@ -82,7 +82,7 @@ export function rangeOf(d: DomainConfig): string {
 	return `${quoteSheetName(d.tab)}!A:${lastColumn}`;
 }
 
-const ACTIONS = ['consultar', 'editar', 'listar'] as const;
+export const ACTIONS = ['consultar', 'editar', 'listar'] as const;
 export type ActionId = (typeof ACTIONS)[number];
 
 const ACTION_LETTERS: Record<ActionId, string> = {

@@ -56,10 +56,7 @@ describe('sheets.ts', () => {
 		it('builds a safe encoded URL for the Impresoras domain whose header contains "#"', async () => {
 			fetchSpy.mockResolvedValue(
 				jsonResponse({
-					// TIPO is appended last: the live "Impresoras" tab doesn't have it yet
-					// (see /admin_fix_impresora_tipo_header), so every field before it keeps
-					// its original column.
-					values: [['IP', 'UBICACION', 'SERIE', 'MARCA', 'MODELO', '# CONTROL', 'DIRECCION', 'TIPO']],
+					values: [['IP', 'UBICACION', 'SERIE', 'MARCA', 'MODELO', 'TIPO', '# CONTROL', 'DIRECCION']],
 				}),
 			);
 
@@ -323,7 +320,7 @@ describe('sheets.ts', () => {
 			fetchSpy
 				.mockResolvedValueOnce(
 					jsonResponse({
-						values: [['IP', 'UBICACION', 'SERIE', 'MARCA', 'MODELO', '# CONTROL', 'DIRECCION', 'TIPO']],
+						values: [['IP', 'UBICACION', 'SERIE', 'MARCA', 'MODELO', 'TIPO', '# CONTROL', 'DIRECCION']],
 					}),
 				)
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
@@ -332,15 +329,15 @@ describe('sheets.ts', () => {
 
 			const [, init] = fetchSpy.mock.calls[1];
 			const body = JSON.parse((init as RequestInit).body as string);
-			expect(body.data[0].range).toBe("'Impresoras'!F12");
+			expect(body.data[0].range).toBe("'Impresoras'!G12");
 			expect(body.data[0].range).not.toContain('#');
 		});
 
-		it('regression: writes the TIPO field (Impresoras) appended as the last column, never shifting the fields before it', async () => {
+		it('writes the TIPO field (Impresoras) at its real column, between MODELO and # CONTROL', async () => {
 			fetchSpy
 				.mockResolvedValueOnce(
 					jsonResponse({
-						values: [['IP', 'UBICACION', 'SERIE', 'MARCA', 'MODELO', '# CONTROL', 'DIRECCION', 'TIPO']],
+						values: [['IP', 'UBICACION', 'SERIE', 'MARCA', 'MODELO', 'TIPO', '# CONTROL', 'DIRECCION']],
 					}),
 				)
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
@@ -349,7 +346,7 @@ describe('sheets.ts', () => {
 
 			const [, init] = fetchSpy.mock.calls[1];
 			const body = JSON.parse((init as RequestInit).body as string);
-			expect(body.data[0].range).toBe("'Impresoras'!H12");
+			expect(body.data[0].range).toBe("'Impresoras'!F12");
 		});
 	});
 });

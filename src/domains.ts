@@ -71,14 +71,9 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 			{ id: 'serie', label: 'SERIE', sheetHeader: 'SERIE', editable: true },
 			{ id: 'marca', label: 'MARCA', sheetHeader: 'MARCA', editable: true },
 			{ id: 'modelo', label: 'MODELO', sheetHeader: 'MODELO', editable: true },
+			{ id: 'tipo', label: 'Tipo', sheetHeader: 'TIPO', editable: true },
 			{ id: 'no-control', label: 'No. Control', sheetHeader: '# CONTROL', editable: true },
 			{ id: 'direccion', label: 'DIRECCION', sheetHeader: 'DIRECCION', editable: true },
-			// Appended last (not inserted among the fields above) on purpose: the
-			// live "Impresoras" tab does not have this column yet (see
-			// /admin_fix_impresora_tipo_header), and every field before it already
-			// has real production data at its current column -- inserting TIPO
-			// anywhere but the end would shift those columns out from under it.
-			{ id: 'tipo', label: 'Tipo', sheetHeader: 'TIPO', editable: true },
 		],
 		actions: ['consultar', 'editar', 'listar'],
 		listLabel: (row) => `${row[0]} — ${row[1]}`,

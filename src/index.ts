@@ -36,6 +36,7 @@ const ACTION_LABELS: Record<ActionId, string> = {
 	consultar: 'Consultar',
 	editar: 'Editar',
 	listar: 'Listar',
+	crear: 'Crear',
 };
 
 const MENU_PROMPT = 'Elige un tipo de registro:';
@@ -63,10 +64,8 @@ function isCancelWord(text: string): boolean {
 	return text.trim().toLowerCase() === CANCEL_WORD;
 }
 
-const MENU_ACTIONS: ActionId[] = ['consultar', 'editar', 'listar'];
-
 function actionMenuKeyboard(domain: DomainConfig): InlineKeyboardMarkup {
-	const buttons = MENU_ACTIONS.map((action) => button(ACTION_LABELS[action], encodeCb(['a', aliasFor(action, domain.id)])));
+	const buttons = domain.actions.map((action) => button(ACTION_LABELS[action], encodeCb(['a', aliasFor(action, domain.id)])));
 	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
 }
 
@@ -419,6 +418,19 @@ export default {
 					chatId,
 					result.wrote
 						? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en D1 de Servidores.`
+						: `Ya existía: "${result.before}". No toqué nada.`,
+				);
+			} else if (command === '/admin_fix_ip_libres_header') {
+				// TEMPORARY: confirms/creates the real "ULTIMA ACTUALIZACION" header
+				// in IPs Libres (column B does not exist there yet). Remove this
+				// branch once confirmed (see ensureHeader and /admin_fix_servidor_header above).
+				const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+				const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS['ip-libre'], 'ultima-actualizacion');
+				await sendMessage(
+					env.TELEGRAM_BOT_TOKEN,
+					chatId,
+					result.wrote
+						? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en B1 de IPs Libres.`
 						: `Ya existía: "${result.before}". No toqué nada.`,
 				);
 			} else if (command === '/menu') {

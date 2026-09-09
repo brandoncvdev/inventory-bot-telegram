@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { ALIASES, columnLetter, DOMAINS, domainByLetter, rangeOf, resolveAlias, type DomainConfig } from '../src/domains';
+import { ALIASES, aliasFor, columnLetter, DOMAINS, domainByLetter, rangeOf, resolveAlias, type DomainConfig } from '../src/domains';
 
 describe('domains registry', () => {
-	it('generates exactly 9 unique aliases (3 actions x 3 domains)', () => {
-		expect(ALIASES).toHaveLength(9);
-		expect(new Set(ALIASES).size).toBe(9);
-		expect(new Set(ALIASES)).toEqual(new Set(['/ce', '/cs', '/ci', '/ee', '/es', '/ei', '/le', '/ls', '/li']));
+	it('generates exactly 11 unique aliases (3 actions x 3 domains, plus listar+crear for ip-libre)', () => {
+		expect(ALIASES).toHaveLength(11);
+		expect(new Set(ALIASES).size).toBe(11);
+		expect(new Set(ALIASES)).toEqual(new Set(['/ce', '/cs', '/ci', '/ee', '/es', '/ei', '/le', '/ls', '/li', '/lf', '/nf']));
 	});
 
 	it.each([
@@ -34,6 +34,7 @@ describe('domains registry', () => {
 			label: 'Fake',
 			tab: "O'Brien's Sheet",
 			fields: [{ id: 'k', label: 'K', sheetHeader: 'K', editable: false }],
+			actions: ['listar'],
 			listLabel: (row) => row[0],
 		};
 
@@ -57,30 +58,66 @@ describe('domains registry', () => {
 		expect(field?.label).toBe('No. Control');
 	});
 
-	it('only servidor declares autoStamp', () => {
+	it('only servidor and ip-libre declare autoStamp', () => {
 		expect(DOMAINS.equipo.autoStamp).toBeUndefined();
 		expect(DOMAINS.servidor.autoStamp).toEqual({ fieldId: 'ultima-actualizacion' });
 		expect(DOMAINS.impresora.autoStamp).toBeUndefined();
+		expect(DOMAINS['ip-libre'].autoStamp).toEqual({ fieldId: 'ultima-actualizacion' });
 	});
 
 	it('resolveAlias maps each generated alias back to its (action, domain) pair', () => {
 		expect(resolveAlias('/cs')).toEqual({ action: 'consultar', domain: DOMAINS.servidor });
 		expect(resolveAlias('/ee')).toEqual({ action: 'editar', domain: DOMAINS.equipo });
 		expect(resolveAlias('/li')).toEqual({ action: 'listar', domain: DOMAINS.impresora });
+		expect(resolveAlias('/lf')).toEqual({ action: 'listar', domain: DOMAINS['ip-libre'] });
+		expect(resolveAlias('/nf')).toEqual({ action: 'crear', domain: DOMAINS['ip-libre'] });
 	});
 
-	it('resolveAlias returns null for a command that is not one of the 9 generated aliases', () => {
+	it('resolveAlias returns null for a command that is not one of the 11 generated aliases', () => {
 		expect(resolveAlias('/foo')).toBeNull();
 		expect(resolveAlias('/consultar')).toBeNull();
+		// ip-libre has no consultar/editar action, so these must not resolve.
+		expect(resolveAlias('/cf')).toBeNull();
+		expect(resolveAlias('/ef')).toBeNull();
 	});
 
-	it('domainByLetter resolves each of the 3 domain letters used in callback_data', () => {
+	it('domainByLetter resolves each of the 4 domain letters used in callback_data', () => {
 		expect(domainByLetter('e')).toBe(DOMAINS.equipo);
 		expect(domainByLetter('s')).toBe(DOMAINS.servidor);
 		expect(domainByLetter('i')).toBe(DOMAINS.impresora);
+		expect(domainByLetter('f')).toBe(DOMAINS['ip-libre']);
 	});
 
 	it('domainByLetter returns undefined for an unknown letter', () => {
 		expect(domainByLetter('x')).toBeUndefined();
+	});
+
+	describe('ip-libre domain', () => {
+		it('registers the "IPs Libres" tab with the IP LIBRE key column and an auto-stamped ULTIMA ACTUALIZACION column', () => {
+			const domain = DOMAINS['ip-libre'];
+			expect(domain.tab).toBe('IPs Libres');
+			expect(domain.letter).toBe('f');
+			expect(domain.fields.map((f) => f.sheetHeader)).toEqual(['IP LIBRE', 'ULTIMA ACTUALIZACION']);
+			expect(domain.fields[0]).toMatchObject({ id: 'ip', editable: true });
+			expect(domain.fields[1]).toMatchObject({ id: 'ultima-actualizacion', editable: false });
+		});
+
+		it('only supports listar and crear (no consultar/editar)', () => {
+			expect(DOMAINS['ip-libre'].actions).toEqual(['listar', 'crear']);
+		});
+
+		it('lists the IP itself as the row label', () => {
+			expect(DOMAINS['ip-libre'].listLabel(['10.0.0.5', '2026-01-01'])).toBe('10.0.0.5');
+		});
+	});
+
+	it('equipo/servidor/impresora keep their original 3-action set unchanged', () => {
+		expect(DOMAINS.equipo.actions).toEqual(['consultar', 'editar', 'listar']);
+		expect(DOMAINS.servidor.actions).toEqual(['consultar', 'editar', 'listar']);
+		expect(DOMAINS.impresora.actions).toEqual(['consultar', 'editar', 'listar']);
+	});
+
+	it('aliasFor derives the crear alias from the action letter "n" (nuevo) and the ip-libre domain letter "f" (free)', () => {
+		expect(aliasFor('crear', 'ip-libre')).toBe('/nf');
 	});
 });

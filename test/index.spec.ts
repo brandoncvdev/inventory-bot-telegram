@@ -472,6 +472,7 @@ describe('telegram inventory bot webhook', () => {
 		['/le', 'equipo'],
 		['/ls', 'servidor'],
 		['/li', 'impresora'],
+		['/lf', 'ip-libre'],
 	])('%s listar pagination', (alias, domainId) => {
 		const domain = DOMAINS[domainId];
 
@@ -550,8 +551,35 @@ describe('telegram inventory bot webhook', () => {
 		});
 	});
 
+	describe('/admin_fix_ip_libres_header (temporary, to be removed once confirmed)', () => {
+		it('reports and does not write when the header already matches', async () => {
+			vi.mocked(ensureHeader).mockResolvedValue({ before: 'ULTIMA ACTUALIZACION', wrote: false });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_ip_libres_header'));
+
+			expect(ensureHeader).toHaveBeenCalledWith(
+				'fake-access-token',
+				testEnv.SHEET_ID,
+				expect.objectContaining({ id: 'ip-libre' }),
+				'ultima-actualizacion',
+			);
+			expect(calledMethods()).toEqual(['sendMessage']);
+			expect(bodyOf(0).text).toContain('Ya existía');
+		});
+
+		it('writes the header when missing and reports what it did', async () => {
+			vi.mocked(ensureHeader).mockResolvedValue({ before: '', wrote: true });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_ip_libres_header'));
+
+			expect(calledMethods()).toEqual(['sendMessage']);
+			expect(bodyOf(0).text).toContain('No existía');
+			expect(bodyOf(0).text).toContain('la creé');
+		});
+	});
+
 	describe('/menu', () => {
-		it('replies with a 2-column domain-selector keyboard and fetches no Google access token', async () => {
+		it('replies with a 2-column domain-selector keyboard (including IP Libre) and fetches no Google access token', async () => {
 			await runWebhook(telegramUpdate(111111111, 1, '/menu'));
 
 			expect(calledMethods()).toEqual(['sendMessage']);
@@ -561,7 +589,10 @@ describe('telegram inventory bot webhook', () => {
 					{ text: 'Equipo', callback_data: encodeCb(['d', 'e']) },
 					{ text: 'Servidor', callback_data: encodeCb(['d', 's']) },
 				],
-				[{ text: 'Impresora', callback_data: encodeCb(['d', 'i']) }],
+				[
+					{ text: 'Impresora', callback_data: encodeCb(['d', 'i']) },
+					{ text: 'IP Libre', callback_data: encodeCb(['d', 'f']) },
+				],
 			]);
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});
@@ -578,6 +609,22 @@ describe('telegram inventory bot webhook', () => {
 					{ text: 'Editar', callback_data: encodeCb(['a', '/es']) },
 				],
 				[{ text: 'Listar', callback_data: encodeCb(['a', '/ls']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
+		});
+
+		it('the ip-libre domain button opens a 2-action selector (Listar/Crear only, no Consultar/Editar), fetching no token', async () => {
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['d', 'f'])));
+
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			const body = bodyOf(0);
+			expect(body.message_id).toBe(77);
+			expect(body.reply_markup.inline_keyboard).toEqual([
+				[
+					{ text: 'Listar', callback_data: encodeCb(['a', '/lf']) },
+					{ text: 'Crear', callback_data: encodeCb(['a', '/nf']) },
+				],
 				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 			]);
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();

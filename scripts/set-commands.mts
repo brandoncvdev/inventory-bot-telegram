@@ -11,6 +11,7 @@ const ACTION_LABELS: Record<ActionId, string> = {
 	consultar: 'Consulta',
 	editar: 'Edita',
 	listar: 'Lista',
+	crear: 'Crea',
 };
 
 interface BotCommand {

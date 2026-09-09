@@ -1,6 +1,7 @@
 import { getGoogleAccessToken } from './google-auth';
-import { ensureHeader, fetchRows, findRowByKey, findRowsByField, updateCells, type CellUpdate, type FoundRow } from './sheets';
+import { ensureHeader, fetchRows, findRowByKey, findRowsByField, insertRow, updateCells, type CellUpdate, type FoundRow } from './sheets';
 import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
+import { findInsertionIndex, isValidIpv4 } from './ip';
 import {
 	answerCallbackQuery,
 	button,
@@ -11,7 +12,7 @@ import {
 	sendMessage,
 	type InlineKeyboardMarkup,
 } from './telegram';
-import { clearFlow, getFlow, putFlow, type FlowState } from './state';
+import { clearFlow, getFlow, putFlow, type FlowKind, type FlowState } from './state';
 
 export interface Env {
 	GOOGLE_CLIENT_EMAIL: string;
@@ -189,6 +190,7 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 	const now = Date.now();
 	const flow: FlowState = {
 		v: 1,
+		kind: 'edit',
 		domain: domain.id,
 		key,
 		fieldId,
@@ -198,6 +200,61 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 		expiresAt: now + FLOW_TTL_MS,
 	};
 	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+function cancelMessageFor(kind: FlowKind | undefined): string {
+	if (kind === 'create') return 'Creación cancelada.';
+	if (kind === 'delete') return 'Eliminación cancelada.';
+	return 'Edición cancelada.';
+}
+
+// Tapping "Crear" (button or /nf) sends a force_reply prompt, same shape as
+// the guided-edit value prompt: the bot asks for the new IP, the reply is
+// validated (duplicate + IPv4 shape) and then confirmed before any write.
+async function handleCrearPrompt(env: Env, userId: string, chatId: number, domain: DomainConfig): Promise<void> {
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe la nueva IP libre:', {
+		reply_markup: { force_reply: true },
+	});
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'create',
+		domain: domain.id,
+		key: '',
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+// The candidate IP is stored in flow.value once validated (mirroring what
+// flow.value means for an edit flow: "the captured input awaiting confirm").
+async function handleCrearReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const candidate = text.trim();
+	const domain = DOMAINS['ip-libre'];
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { rows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+
+	if (rows.some((row) => row[0] === candidate)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `La IP "${candidate}" ya existe en IPs libres.`);
+		return;
+	}
+
+	if (!isValidIpv4(candidate)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `"${candidate}" no es una IP válida. Escribe una IP en formato IPv4 (ej. 10.0.0.5).`);
+		return;
+	}
+
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: candidate });
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Agregar "${candidate}" a IPs libres?`, {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+	});
 }
 
 async function handleFlowReply(env: Env, userId: string, chatId: number, message: any): Promise<void> {
@@ -213,7 +270,12 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 
 	if (isCancelWord(message.text as string)) {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Edición cancelada.');
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow.kind));
+		return;
+	}
+
+	if (flow.kind === 'create') {
+		await handleCrearReply(env, userId, chatId, flow, message.text as string);
 		return;
 	}
 
@@ -232,13 +294,37 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 	});
 }
 
-async function handleConfirmEdit(env: Env, callbackQuery: any): Promise<Alert> {
+async function handleConfirmCreate(env: Env, userId: string, chatId: number, flow: FlowState): Promise<Alert> {
+	const domain = DOMAINS['ip-libre'];
+	const newIp = flow.value!;
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { rows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+	const insertionIndex = findInsertionIndex(
+		rows.map((row) => row[0]),
+		newIp,
+	);
+	const rowNumber = insertionIndex + 2; // +1 for the header row, +1 for 1-indexing.
+
+	await insertRow(accessToken, env.SHEET_ID, domain, rowNumber, [newIp, todayInMexicoCity()]);
+	await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué "${newIp}" a IPs libres.`);
+	return undefined;
+}
+
+async function handleConfirmFlow(env: Env, callbackQuery: any): Promise<Alert> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
 
 	const flow = await getFlow(env.FLOW_KV, userId);
-	if (!flow || flow.value === undefined) {
+	// A delete flow has no value-capture step -- Confirmar is offered right
+	// after the Borrar tap -- so only edit/create require flow.value to be set.
+	if (!flow || (flow.kind !== 'delete' && flow.value === undefined)) {
 		return { text: EDIT_EXPIRED, show_alert: true };
+	}
+
+	if (flow.kind === 'create') {
+		return handleConfirmCreate(env, userId, chatId, flow);
 	}
 
 	const domain = DOMAINS[flow.domain];
@@ -252,7 +338,7 @@ async function handleConfirmEdit(env: Env, callbackQuery: any): Promise<Alert> {
 	}
 
 	const field = domain.fields.find((f) => f.id === flow.fieldId)!;
-	const updates: CellUpdate[] = [{ fieldId: flow.fieldId, value: flow.value }];
+	const updates: CellUpdate[] = [{ fieldId: flow.fieldId!, value: flow.value! }];
 	if (domain.autoStamp && domain.autoStamp.fieldId !== flow.fieldId) {
 		updates.push({ fieldId: domain.autoStamp.fieldId, value: todayInMexicoCity() });
 	}
@@ -263,11 +349,12 @@ async function handleConfirmEdit(env: Env, callbackQuery: any): Promise<Alert> {
 	return undefined;
 }
 
-async function handleCancelEdit(env: Env, callbackQuery: any): Promise<void> {
+async function handleCancelFlow(env: Env, callbackQuery: any): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
+	const flow = await getFlow(env.FLOW_KV, userId);
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Edición cancelada.');
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow?.kind));
 }
 
 async function buildListarPage(env: Env, domain: DomainConfig, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
@@ -342,13 +429,15 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 			} else if (route.action === 'consultar') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, consultarPromptText(route.domain), { reply_markup: { force_reply: true } });
+			} else if (route.action === 'crear') {
+				await handleCrearPrompt(env, userId, chatId, route.domain);
 			} else {
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `Uso: ${aliasFor(route.action, route.domain.id)} <clave>.`);
 			}
 		} else if (kind === 'y') {
-			alert = await handleConfirmEdit(env, callbackQuery);
+			alert = await handleConfirmFlow(env, callbackQuery);
 		} else if (kind === 'x') {
-			await handleCancelEdit(env, callbackQuery);
+			await handleCancelFlow(env, callbackQuery);
 		} else {
 			alert = { text: 'Acción no reconocida.', show_alert: true };
 		}
@@ -449,8 +538,10 @@ export default {
 					await handleConsultar(env, chatId, route.domain, parts[1]);
 				} else if (route.action === 'editar') {
 					await handleEditar(env, chatId, route.domain, parts);
-				} else {
+				} else if (route.action === 'listar') {
 					await handleListar(env, chatId, route.domain);
+				} else {
+					await handleCrearPrompt(env, userId, chatId, route.domain);
 				}
 			}
 		} catch (err) {

@@ -1,7 +1,10 @@
 import type { DomainId } from './domains';
 
+/** Which guided flow is in flight: editing a field, creating a new ip-libre row, or deleting one. */
+export type FlowKind = 'edit' | 'create' | 'delete';
+
 /**
- * KV-backed guided-edit flow state, one active flow per user.
+ * KV-backed guided flow state (edit/create/delete), one active flow per user.
  *
  * Never stores `rowNumber` — the target row is always re-resolved by `key`
  * at write time (design decision D5), so a row insertion/deletion between
@@ -9,11 +12,15 @@ import type { DomainId } from './domains';
  */
 export interface FlowState {
 	v: 1;
+	kind: FlowKind;
 	domain: DomainId;
+	/** 'edit'/'delete': the existing row's key. 'create': unused until the new value is captured. */
 	key: string;
-	fieldId: string;
+	/** 'edit' only. */
+	fieldId?: string;
 	chatId: number;
 	promptMessageId: number;
+	/** 'edit': the new field value. 'create': the new IP, once validated. */
 	value?: string;
 	createdAt: number;
 	expiresAt: number;

@@ -2,7 +2,7 @@ import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker, { type Env } from '../src/index';
 import { getGoogleAccessToken } from '../src/google-auth';
-import { ensureHeader, fetchRows, findRowByKey, findRowsByField, updateCells } from '../src/sheets';
+import { ensureHeader, fetchRows, findRowByKey, findRowsByField, insertRow, updateCells } from '../src/sheets';
 import { DOMAINS, type DomainId } from '../src/domains';
 import { encodeCb } from '../src/telegram';
 import { clearFlow, getFlow, putFlow, type FlowState } from '../src/state';
@@ -17,6 +17,7 @@ vi.mock('../src/sheets', () => ({
 	findRowsByField: vi.fn(),
 	updateCells: vi.fn(),
 	ensureHeader: vi.fn(),
+	insertRow: vi.fn(),
 }));
 
 vi.mock('../src/state', () => ({
@@ -64,9 +65,25 @@ function pendingFlow(overrides: Partial<FlowState> = {}): FlowState {
 	const now = Date.now();
 	return {
 		v: 1,
+		kind: 'edit',
 		domain: 'equipo',
 		key: 'EQ-01',
 		fieldId: 'usuario',
+		chatId: 1,
+		promptMessageId: 501,
+		createdAt: now,
+		expiresAt: now + 300_000,
+		...overrides,
+	};
+}
+
+function pendingCreateFlow(overrides: Partial<FlowState> = {}): FlowState {
+	const now = Date.now();
+	return {
+		v: 1,
+		kind: 'create',
+		domain: 'ip-libre',
+		key: '',
 		chatId: 1,
 		promptMessageId: 501,
 		createdAt: now,
@@ -100,6 +117,7 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(findRowsByField).mockReset().mockResolvedValue([]);
 		vi.mocked(updateCells).mockReset();
 		vi.mocked(ensureHeader).mockReset();
+		vi.mocked(insertRow).mockReset();
 		vi.mocked(getFlow).mockReset().mockResolvedValue(null);
 		vi.mocked(putFlow).mockReset();
 		vi.mocked(clearFlow).mockReset();
@@ -548,6 +566,126 @@ describe('telegram inventory bot webhook', () => {
 			expect(calledMethods()).toEqual(['sendMessage']);
 			expect(bodyOf(0).text).toContain('No existía');
 			expect(bodyOf(0).text).toContain('la creé');
+		});
+	});
+
+	describe('Crear ip-libre', () => {
+		it('/nf sends a force_reply prompt and stores a create-kind flow', async () => {
+			fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 501 } }));
+
+			await runWebhook(telegramUpdate(111111111, 1, '/nf'));
+
+			expect(calledMethods()).toEqual(['sendMessage']);
+			expect(bodyOf(0).text).toBe('Escribe la nueva IP libre:');
+			expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+			expect(putFlow).toHaveBeenCalledWith(
+				testEnv.FLOW_KV,
+				'111111111',
+				expect.objectContaining({ kind: 'create', domain: 'ip-libre', promptMessageId: 501 }),
+			);
+		});
+
+		it('tapping "Crear" in the ip-libre action selector sends the same force_reply prompt, fetching no token', async () => {
+			fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 501 } }));
+
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', '/nf'])));
+
+			expect(calledMethods()).toEqual(['sendMessage', 'answerCallbackQuery']);
+			expect(bodyOf(0).text).toBe('Escribe la nueva IP libre:');
+			expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ kind: 'create' }));
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
+		});
+
+		it('replying "cancelar" to the prompt clears the flow and cancels, without checking for duplicates', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow());
+
+			await runWebhook(telegramReply(111111111, 1, 'cancelar', 501));
+
+			expect(fetchRows).not.toHaveBeenCalled();
+			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+			expect(sentTexts()).toEqual(['Creación cancelada.']);
+		});
+
+		it('rejects a duplicate IP (exact match against column A) with an error, no confirm step, no write', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow());
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['10.0.0.5', '2026-01-01']] });
+
+			await runWebhook(telegramReply(111111111, 1, '10.0.0.5', 501));
+
+			expect(sentTexts()[0]).toContain('10.0.0.5');
+			expect(sentTexts()[0]).toContain('ya existe');
+			expect(putFlow).not.toHaveBeenCalled();
+			expect(insertRow).not.toHaveBeenCalled();
+		});
+
+		it('rejects a value that is not a valid IPv4 address with a clear error, no confirm step, no write', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow());
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+
+			await runWebhook(telegramReply(111111111, 1, 'not-an-ip', 501));
+
+			expect(sentTexts()[0]).toContain('not-an-ip');
+			expect(putFlow).not.toHaveBeenCalled();
+			expect(insertRow).not.toHaveBeenCalled();
+		});
+
+		it('a valid, non-duplicate IP shows a Confirmar/Cancelar prompt and does not write yet', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow());
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['10.0.0.5', '2026-01-01']] });
+
+			await runWebhook(telegramReply(111111111, 1, '10.0.0.12', 501));
+
+			expect(insertRow).not.toHaveBeenCalled();
+			expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ value: '10.0.0.12' }));
+			expect(bodyOf(0).text).toBe('¿Agregar "10.0.0.12" a IPs libres?');
+			const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
+			expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
+		});
+
+		it('Confirmar inserts the new row at the correct ascending-sorted numeric position and auto-stamps the date', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow({ value: '10.0.0.10' }));
+			vi.mocked(fetchRows).mockResolvedValue({
+				header: [],
+				rows: [
+					['10.0.0.5', '2026-01-01'],
+					['10.0.0.9', '2026-01-01'],
+					['10.0.0.20', '2026-01-01'],
+				],
+			});
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+			expect(insertRow).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'ip-libre' }), 4, [
+				'10.0.0.10',
+				expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+			]);
+			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+			expect(sentTexts()[0]).toContain('10.0.0.10');
+		});
+
+		it('Confirmar inserts at index 0 (row 2) when the new IP is the new minimum', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow({ value: '10.0.0.1' }));
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['10.0.0.5', '2026-01-01']] });
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+			expect(insertRow).toHaveBeenCalledWith(
+				'fake-access-token',
+				testEnv.SHEET_ID,
+				expect.objectContaining({ id: 'ip-libre' }),
+				2,
+				expect.arrayContaining(['10.0.0.1']),
+			);
+		});
+
+		it('Cancelar clears the flow, writes nothing, and confirms cancellation', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow({ value: '10.0.0.12' }));
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['x'])));
+
+			expect(insertRow).not.toHaveBeenCalled();
+			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+			expect(sentTexts()[0]).toBe('Creación cancelada.');
 		});
 	});
 

@@ -557,6 +557,71 @@ describe('telegram inventory bot webhook', () => {
 			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
 			expect(bodyOf(0).text).toContain('página 1 de 2');
 		});
+
+		describe(`${domainId} with many pages (55 records, 6 pages)`, () => {
+			it('hides ⏮ on page 1 (nothing before it) but still shows ⏭ (▶ alone would take 5 taps to reach page 6)', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: rowsFor(55) });
+
+				await runWebhook(telegramUpdate(111111111, 1, alias));
+
+				const navRow = bodyOf(0).reply_markup.inline_keyboard.at(-2);
+				expect(navRow.some((b: { text: string }) => b.text === '⏮')).toBe(false);
+				expect(navRow.some((b: { text: string }) => b.text === '⏭')).toBe(true);
+			});
+
+			it('shows both ⏮ and ⏭ on a middle page, jumping straight to page 1/6', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: rowsFor(55) });
+
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', domain.letter, '3'])));
+
+				const navRow = bodyOf(0).reply_markup.inline_keyboard.at(-2);
+				expect(navRow.find((b: { text: string }) => b.text === '⏮')).toEqual({
+					text: '⏮',
+					callback_data: encodeCb(['l', domain.letter, '1']),
+				});
+				expect(navRow.find((b: { text: string }) => b.text === '⏭')).toEqual({
+					text: '⏭',
+					callback_data: encodeCb(['l', domain.letter, '6']),
+				});
+			});
+
+			it('hides ⏮ on page 2 (◀ alone already reaches page 1) and ⏭ on page 5 (▶ alone already reaches page 6)', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: rowsFor(55) });
+
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', domain.letter, '2'])));
+				expect(
+					bodyOf(0)
+						.reply_markup.inline_keyboard.at(-2)
+						.some((b: { text: string }) => b.text === '⏮'),
+				).toBe(false);
+
+				fetchSpy.mockClear();
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', domain.letter, '5'])));
+				expect(
+					bodyOf(0)
+						.reply_markup.inline_keyboard.at(-2)
+						.some((b: { text: string }) => b.text === '⏭'),
+				).toBe(false);
+			});
+
+			it('the ⏮ callback jumps straight to page 1, via editMessageText', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: rowsFor(55) });
+
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', domain.letter, '1'])));
+
+				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+				expect(bodyOf(0).text).toContain('página 1 de 6');
+			});
+
+			it('the ⏭ callback jumps straight to the last page, via editMessageText', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: rowsFor(55) });
+
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', domain.letter, '6'])));
+
+				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+				expect(bodyOf(0).text).toContain('página 6 de 6');
+			});
+		});
 	});
 
 	describe('/admin_fix_servidor_header (temporary, to be removed once confirmed)', () => {

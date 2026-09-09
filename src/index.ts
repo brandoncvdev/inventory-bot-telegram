@@ -401,9 +401,13 @@ async function buildListarPage(env: Env, domain: DomainConfig, page: number): Pr
 	const rowButtons = pageRows.map((row) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, row[0]]))]);
 
 	const navRow = [];
+	// ⏮/⏭ only add value once ◀/▶ alone would take more than one tap to reach
+	// the first/last page — otherwise they'd just duplicate ◀/▶.
+	if (currentPage > 2) navRow.push(button('⏮', encodeCb(['l', domain.letter, '1'])));
 	if (currentPage > 1) navRow.push(button('◀', encodeCb(['l', domain.letter, String(currentPage - 1)])));
 	navRow.push(button(`página ${currentPage} de ${totalPages}`, encodeCb(['n'])));
 	if (currentPage < totalPages) navRow.push(button('▶', encodeCb(['l', domain.letter, String(currentPage + 1)])));
+	if (currentPage < totalPages - 1) navRow.push(button('⏭', encodeCb(['l', domain.letter, String(totalPages)])));
 
 	return { text, markup: keyboard([...rowButtons, navRow, menuButtonRow()]) };
 }

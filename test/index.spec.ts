@@ -532,6 +532,9 @@ describe('telegram inventory bot webhook', () => {
 			const navRow = keyboardRows.at(-2);
 			expect(navRow.some((b: { text: string }) => b.text === '◀')).toBe(false);
 			expect(navRow.some((b: { text: string }) => b.text === '▶')).toBe(true);
+			// The page-indicator button is gone — "página 1 de 2" already lives in
+			// the message text above, so it no longer crowds the nav row.
+			expect(navRow.some((b: { text: string }) => b.text.includes('página'))).toBe(false);
 			expect(keyboardRows.at(-1)).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
 		});
 
@@ -556,6 +559,16 @@ describe('telegram inventory bot webhook', () => {
 
 			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
 			expect(bodyOf(0).text).toContain('página 1 de 2');
+		});
+
+		it(`regression: with a single page (${domainId}, 3 records) the nav row is omitted entirely, not sent as an empty row`, async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: rowsFor(3) });
+
+			await runWebhook(telegramUpdate(111111111, 1, alias));
+
+			const rows = bodyOf(0).reply_markup.inline_keyboard;
+			expect(rows.every((row: unknown[]) => row.length > 0)).toBe(true);
+			expect(rows.at(-1)).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
 		});
 
 		describe(`${domainId} with many pages (55 records, 6 pages)`, () => {

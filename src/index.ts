@@ -400,16 +400,18 @@ async function buildListarPage(env: Env, domain: DomainConfig, page: number): Pr
 
 	const rowButtons = pageRows.map((row) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, row[0]]))]);
 
+	// No page-indicator button here: "página X de Y" already lives in the
+	// message text above, so the nav row is icon-only and never gets crowded
+	// even with all 4 buttons showing.
 	const navRow = [];
 	// ⏮/⏭ only add value once ◀/▶ alone would take more than one tap to reach
 	// the first/last page — otherwise they'd just duplicate ◀/▶.
 	if (currentPage > 2) navRow.push(button('⏮', encodeCb(['l', domain.letter, '1'])));
 	if (currentPage > 1) navRow.push(button('◀', encodeCb(['l', domain.letter, String(currentPage - 1)])));
-	navRow.push(button(`página ${currentPage} de ${totalPages}`, encodeCb(['n'])));
 	if (currentPage < totalPages) navRow.push(button('▶', encodeCb(['l', domain.letter, String(currentPage + 1)])));
 	if (currentPage < totalPages - 1) navRow.push(button('⏭', encodeCb(['l', domain.letter, String(totalPages)])));
 
-	return { text, markup: keyboard([...rowButtons, navRow, menuButtonRow()]) };
+	return { text, markup: keyboard([...rowButtons, ...(navRow.length > 0 ? [navRow] : []), menuButtonRow()]) };
 }
 
 async function handleListar(env: Env, chatId: number, domain: DomainConfig) {

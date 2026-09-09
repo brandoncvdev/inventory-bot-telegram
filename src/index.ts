@@ -12,6 +12,7 @@ import {
 } from './sheets';
 import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
 import { findInsertionIndex, isValidIpv4 } from './ip';
+import { hasRole, parseUserRoles, type Role } from './roles';
 import {
 	answerCallbackQuery,
 	button,
@@ -35,7 +36,12 @@ export interface Env {
 }
 
 const DEPRECATION_NOTICE = 'Ese comando ya no existe. Usa /ce <no-control> o abre /menu.';
+// Two distinct denial messages, never conflated: NOT_ALLOWED is for a user id
+// that isn't in ALLOWED_USER_IDS at all (or was dropped for an unrecognized
+// role -- same fail-closed outcome, see roles.ts); INSUFFICIENT_ROLE is for a
+// registered user whose role is too low for the specific action attempted.
 const NOT_ALLOWED = 'No tienes permiso para usar este bot.';
+const INSUFFICIENT_ROLE = 'No tenés permiso para esa acción.';
 const GENERIC_ERROR = 'Ocurrió un error procesando tu solicitud.';
 const EDIT_EXPIRED = 'La edición expiró, vuelve a empezar.';
 const PAGE_SIZE = 10;
@@ -43,11 +49,26 @@ const FLOW_TTL_MS = 5 * 60 * 1000;
 
 type Alert = { text: string; show_alert: true } | undefined;
 
+function insufficientRoleAlert(): Alert {
+	return { text: INSUFFICIENT_ROLE, show_alert: true };
+}
+
 const ACTION_LABELS: Record<ActionId, string> = {
 	consultar: 'Consultar',
 	editar: 'Editar',
 	listar: 'Listar',
 	crear: 'Crear',
+};
+
+// Permission matrix (single source of truth, referenced everywhere a gated
+// action is dispatched): viewer can consultar/listar; editor additionally
+// gets editar/crear. Borrar has no ActionId (it's never a top-level menu
+// action) and is gated directly against 'admin' at its two call sites below.
+const ACTION_ROLE: Record<ActionId, Role> = {
+	consultar: 'viewer',
+	listar: 'viewer',
+	editar: 'editor',
+	crear: 'editor',
 };
 
 const MENU_PROMPT = 'Elige un tipo de registro:';
@@ -75,8 +96,13 @@ function isCancelWord(text: string): boolean {
 	return text.trim().toLowerCase() === CANCEL_WORD;
 }
 
-function actionMenuKeyboard(domain: DomainConfig): InlineKeyboardMarkup {
-	const buttons = domain.actions.map((action) => button(ACTION_LABELS[action], encodeCb(['a', aliasFor(action, domain.id)])));
+// Hide what the caller's role can't use rather than showing then erroring:
+// only render a button for an action this role is allowed to perform. Borrar
+// is never a top-level menu action for any domain (unchanged), so it never
+// appears here regardless of role.
+function actionMenuKeyboard(domain: DomainConfig, role: Role): InlineKeyboardMarkup {
+	const visibleActions = domain.actions.filter((action) => hasRole(role, ACTION_ROLE[action]));
+	const buttons = visibleActions.map((action) => button(ACTION_LABELS[action], encodeCb(['a', aliasFor(action, domain.id)])));
 	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
 }
 
@@ -104,15 +130,17 @@ function notFoundText(domain: DomainConfig, key: string): string {
 	return `No encontré ${domain.label.toLowerCase()} con clave "${key}".`;
 }
 
-async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig, found: FoundRow) {
+async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig, found: FoundRow, role: Role) {
 	const key = found.row[0];
 	const text = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, {
-		reply_markup: keyboard([[button('✏️ Editar', encodeCb(['v', domain.letter, key]))], menuButtonRow()]),
-	});
+	// Only offer the Editar shortcut to a role that could actually use it.
+	const rows = hasRole(role, ACTION_ROLE.editar)
+		? [[button('✏️ Editar', encodeCb(['v', domain.letter, key]))], menuButtonRow()]
+		: [menuButtonRow()];
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: keyboard(rows) });
 }
 
-async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, key: string | undefined) {
+async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, key: string | undefined, role: Role) {
 	if (!key) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Uso: ${aliasFor('consultar', domain.id)} <clave>.`);
 		return;
@@ -122,7 +150,7 @@ async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, k
 	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, key);
 
 	if (found) {
-		await sendConsultarCard(env, chatId, domain, found);
+		await sendConsultarCard(env, chatId, domain, found, role);
 		return;
 	}
 
@@ -130,7 +158,7 @@ async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, k
 		const matches = await findRowsByField(accessToken, env.SHEET_ID, domain, domain.searchField, key);
 
 		if (matches.length === 1) {
-			await sendConsultarCard(env, chatId, domain, matches[0]);
+			await sendConsultarCard(env, chatId, domain, matches[0], role);
 			return;
 		}
 
@@ -146,7 +174,12 @@ async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, k
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
 }
 
-async function handleEditar(env: Env, chatId: number, domain: DomainConfig, parts: string[]) {
+async function handleEditar(env: Env, chatId: number, domain: DomainConfig, parts: string[], role: Role) {
+	if (!hasRole(role, ACTION_ROLE.editar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
 	const key = parts[1];
 
 	if (!key) {
@@ -221,7 +254,12 @@ function cancelMessageFor(kind: FlowKind | undefined): string {
 // Tapping "Crear" (button or /nf) sends a force_reply prompt, same shape as
 // the guided-edit value prompt: the bot asks for the new IP, the reply is
 // validated (duplicate + IPv4 shape) and then confirmed before any write.
-async function handleCrearPrompt(env: Env, userId: string, chatId: number, domain: DomainConfig): Promise<void> {
+async function handleCrearPrompt(env: Env, userId: string, chatId: number, domain: DomainConfig, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
 	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe la nueva IP libre:', {
 		reply_markup: { force_reply: true },
 	});
@@ -267,7 +305,7 @@ async function handleCrearReply(env: Env, userId: string, chatId: number, flow: 
 	});
 }
 
-async function handleFlowReply(env: Env, userId: string, chatId: number, message: any): Promise<void> {
+async function handleFlowReply(env: Env, userId: string, chatId: number, message: any, role: Role): Promise<void> {
 	const flow = await getFlow(env.FLOW_KV, userId);
 	if (!flow) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED);
@@ -285,6 +323,14 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 	}
 
 	if (flow.kind === 'create') {
+		// Defense in depth (same reasoning as the confirm-step re-check below):
+		// a create-kind flow can only normally exist because handleCrearPrompt
+		// already checked editor+ at entry, but re-derive and re-check here too
+		// rather than trusting that entry check still holds.
+		if (!hasRole(role, ACTION_ROLE.crear)) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+			return;
+		}
 		await handleCrearReply(env, userId, chatId, flow, message.text as string);
 		return;
 	}
@@ -339,7 +385,7 @@ async function handleConfirmDelete(env: Env, userId: string, chatId: number, flo
 	return undefined;
 }
 
-async function handleConfirmFlow(env: Env, callbackQuery: any): Promise<Alert> {
+async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Promise<Alert> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
 
@@ -348,6 +394,17 @@ async function handleConfirmFlow(env: Env, callbackQuery: any): Promise<Alert> {
 	// after the Borrar tap -- so only edit/create require flow.value to be set.
 	if (!flow || (flow.kind !== 'delete' && flow.value === undefined)) {
 		return { text: EDIT_EXPIRED, show_alert: true };
+	}
+
+	// Defense in depth: 'y'/'x' serve edit/create/delete alike via this one
+	// shared confirm handler, reached from several entry points that already
+	// checked role on the way in (kind f/v for edit, the Crear prompt for
+	// create, kind b for delete). Never trust that the entry point checked
+	// correctly -- re-derive the required role from flow.kind here too, right
+	// before the real Sheets write happens.
+	const requiredRole: Role = flow.kind === 'delete' ? 'admin' : ACTION_ROLE[flow.kind === 'create' ? 'crear' : 'editar'];
+	if (!hasRole(role, requiredRole)) {
+		return insufficientRoleAlert();
 	}
 
 	if (flow.kind === 'create') {
@@ -422,11 +479,12 @@ async function handleListar(env: Env, chatId: number, domain: DomainConfig) {
 // ip-libre has no Consultar: tapping a row in Listar shows this minimal
 // detail screen (the IP itself, plus a Borrar button) instead of a full
 // field card. Sent as a new message, same as the consultar row-tap card.
-async function handleIpDetail(env: Env, chatId: number, domain: DomainConfig, key: string | undefined): Promise<void> {
+async function handleIpDetail(env: Env, chatId: number, domain: DomainConfig, key: string | undefined, role: Role): Promise<void> {
 	if (!key) return;
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, key, {
-		reply_markup: keyboard([[button('🗑️ Borrar', encodeCb(['b', domain.letter, key]))], menuButtonRow()]),
-	});
+	// A non-admin sees just the IP text with the Menú row: no Borrar option,
+	// no error -- it simply isn't offered.
+	const rows = hasRole(role, 'admin') ? [[button('🗑️ Borrar', encodeCb(['b', domain.letter, key]))], menuButtonRow()] : [menuButtonRow()];
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, key, { reply_markup: keyboard(rows) });
 }
 
 // Tapping "🗑️ Borrar" transforms the detail card in place (editMessageText,
@@ -459,12 +517,13 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message?.chat?.id;
 	const messageId = callbackQuery.message?.message_id;
-	const allowedIds = env.ALLOWED_USER_IDS.split(',');
+	const roles = parseUserRoles(env.ALLOWED_USER_IDS);
+	const role = roles.get(userId);
 
 	let alert: Alert;
 
 	try {
-		if (!allowedIds.includes(userId)) {
+		if (!role) {
 			alert = { text: NOT_ALLOWED, show_alert: true };
 			return;
 		}
@@ -476,44 +535,58 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			// no-op page-indicator button — acknowledge only, nothing to do.
 		} else if (kind === 'c' && domain) {
 			if (domain.actions.includes('consultar')) {
-				await handleConsultar(env, chatId, domain, rest[0]);
+				await handleConsultar(env, chatId, domain, rest[0], role);
 			} else {
-				await handleIpDetail(env, chatId, domain, rest[0]);
+				await handleIpDetail(env, chatId, domain, rest[0], role);
 			}
 		} else if (kind === 'b' && domain && rest[0]) {
-			await handleBorrarPrompt(env, callbackQuery, domain, rest[0]);
+			if (!hasRole(role, 'admin')) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleBorrarPrompt(env, callbackQuery, domain, rest[0]);
+			}
 		} else if (kind === 'l' && domain) {
 			const page = Number(rest[0]) || 1;
 			const { text, markup } = await buildListarPage(env, domain, page);
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 		} else if (kind === 'f' && domain && rest[0] && domain.fields.some((f) => f.id === rest[1] && f.editable)) {
-			await handleFieldPick(env, callbackQuery, domain, rest[0], rest[1]);
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleFieldPick(env, callbackQuery, domain, rest[0], rest[1]);
+			}
 		} else if (kind === 'd' && domain) {
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué quieres hacer con ${domain.label.toLowerCase()}?`, {
-				reply_markup: actionMenuKeyboard(domain),
+				reply_markup: actionMenuKeyboard(domain, role),
 			});
 		} else if (kind === 'm') {
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 		} else if (kind === 'v' && domain && rest[0]) {
-			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué campo de ${rest[0]} quieres editar?`, {
-				reply_markup: fieldPickKeyboard(domain, rest[0]),
-			});
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué campo de ${rest[0]} quieres editar?`, {
+					reply_markup: fieldPickKeyboard(domain, rest[0]),
+				});
+			}
 		} else if (kind === 'a') {
 			const route = resolveAlias(letter ?? '');
 			if (!route) {
 				alert = { text: 'Acción no reconocida.', show_alert: true };
+			} else if (!hasRole(role, ACTION_ROLE[route.action])) {
+				alert = insufficientRoleAlert();
 			} else if (route.action === 'listar') {
 				const { text, markup } = await buildListarPage(env, route.domain, 1);
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 			} else if (route.action === 'consultar') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, consultarPromptText(route.domain), { reply_markup: { force_reply: true } });
 			} else if (route.action === 'crear') {
-				await handleCrearPrompt(env, userId, chatId, route.domain);
+				await handleCrearPrompt(env, userId, chatId, route.domain, role);
 			} else {
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `Uso: ${aliasFor(route.action, route.domain.id)} <clave>.`);
 			}
 		} else if (kind === 'y') {
-			alert = await handleConfirmFlow(env, callbackQuery);
+			alert = await handleConfirmFlow(env, callbackQuery, role);
 		} else if (kind === 'x') {
 			await handleCancelFlow(env, callbackQuery);
 		} else {
@@ -545,9 +618,10 @@ export default {
 
 		const userId = String(message.from.id);
 		const chatId = message.chat.id;
-		const allowedIds = env.ALLOWED_USER_IDS.split(',');
+		const roles = parseUserRoles(env.ALLOWED_USER_IDS);
+		const role = roles.get(userId);
 
-		if (!allowedIds.includes(userId)) {
+		if (!role) {
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, NOT_ALLOWED);
 			return new Response('ok');
 		}
@@ -559,10 +633,10 @@ export default {
 					if (isCancelWord(message.text)) {
 						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.');
 					} else {
-						await handleConsultar(env, chatId, consultarDomain, message.text.trim());
+						await handleConsultar(env, chatId, consultarDomain, message.text.trim(), role);
 					}
 				} else {
-					await handleFlowReply(env, userId, chatId, message);
+					await handleFlowReply(env, userId, chatId, message, role);
 				}
 			} catch (err) {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR);
@@ -578,28 +652,39 @@ export default {
 			if (command === '/admin_fix_servidor_header') {
 				// TEMPORARY: confirms/creates the real "ULTIMA ACTUALIZACION" header
 				// in Servidores. Remove this branch once confirmed (see ensureHeader).
-				const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-				const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS.servidor, 'ultima-actualizacion');
-				await sendMessage(
-					env.TELEGRAM_BOT_TOKEN,
-					chatId,
-					result.wrote
-						? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en D1 de Servidores.`
-						: `Ya existía: "${result.before}". No toqué nada.`,
-				);
+				// Gated behind admin now that roles exist -- previously anyone in
+				// ALLOWED_USER_IDS at all could run it.
+				if (!hasRole(role, 'admin')) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				} else {
+					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+					const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS.servidor, 'ultima-actualizacion');
+					await sendMessage(
+						env.TELEGRAM_BOT_TOKEN,
+						chatId,
+						result.wrote
+							? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en D1 de Servidores.`
+							: `Ya existía: "${result.before}". No toqué nada.`,
+					);
+				}
 			} else if (command === '/admin_fix_ip_libres_header') {
 				// TEMPORARY: confirms/creates the real "ULTIMA ACTUALIZACION" header
 				// in IPs Libres (column B does not exist there yet). Remove this
 				// branch once confirmed (see ensureHeader and /admin_fix_servidor_header above).
-				const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-				const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS['ip-libre'], 'ultima-actualizacion');
-				await sendMessage(
-					env.TELEGRAM_BOT_TOKEN,
-					chatId,
-					result.wrote
-						? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en B1 de IPs Libres.`
-						: `Ya existía: "${result.before}". No toqué nada.`,
-				);
+				// Gated behind admin now that roles exist, same as above.
+				if (!hasRole(role, 'admin')) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				} else {
+					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+					const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS['ip-libre'], 'ultima-actualizacion');
+					await sendMessage(
+						env.TELEGRAM_BOT_TOKEN,
+						chatId,
+						result.wrote
+							? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en B1 de IPs Libres.`
+							: `Ya existía: "${result.before}". No toqué nada.`,
+					);
+				}
 			} else if (command === '/menu') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 			} else if (command === '/consultar' || command === '/editar') {
@@ -607,19 +692,19 @@ export default {
 			} else if (!command.startsWith('/')) {
 				// No leading slash: treat the whole message as an equipo control
 				// number and consult it directly, no /ce needed.
-				await handleConsultar(env, chatId, DOMAINS.equipo, message.text.trim());
+				await handleConsultar(env, chatId, DOMAINS.equipo, message.text.trim(), role);
 			} else {
 				const route = resolveAlias(command);
 				if (!route) {
 					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 				} else if (route.action === 'consultar') {
-					await handleConsultar(env, chatId, route.domain, parts[1]);
+					await handleConsultar(env, chatId, route.domain, parts[1], role);
 				} else if (route.action === 'editar') {
-					await handleEditar(env, chatId, route.domain, parts);
+					await handleEditar(env, chatId, route.domain, parts, role);
 				} else if (route.action === 'listar') {
 					await handleListar(env, chatId, route.domain);
 				} else {
-					await handleCrearPrompt(env, userId, chatId, route.domain);
+					await handleCrearPrompt(env, userId, chatId, route.domain, role);
 				}
 			}
 		} catch (err) {

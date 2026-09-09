@@ -108,7 +108,7 @@ function pendingDeleteFlow(overrides: Partial<FlowState> = {}): FlowState {
 	};
 }
 
-async function runWebhook(body: unknown, secret: string | undefined = testEnv.WEBHOOK_SECRET) {
+async function runWebhook(body: unknown, secret: string | undefined = testEnv.WEBHOOK_SECRET, env: Env = testEnv) {
 	const request = new IncomingRequest('https://example.com/webhook', {
 		method: 'POST',
 		headers: {
@@ -118,9 +118,13 @@ async function runWebhook(body: unknown, secret: string | undefined = testEnv.WE
 		body: JSON.stringify(body),
 	});
 	const ctx = createExecutionContext();
-	const response = await worker.fetch(request, testEnv, ctx);
+	const response = await worker.fetch(request, env, ctx);
 	await waitOnExecutionContext(ctx);
 	return response;
+}
+
+function envWithRoles(allowedUserIds: string): Env {
+	return { ...testEnv, ALLOWED_USER_IDS: allowedUserIds };
 }
 
 describe('telegram inventory bot webhook', () => {
@@ -1105,6 +1109,237 @@ describe('telegram inventory bot webhook', () => {
 				await runWebhook(telegramCallback(111111111, 1, 50, encodeCb(['c', letter, 'NOPE'])));
 
 				expect(sentTexts()[0]).toContain('NOPE');
+			});
+		});
+	});
+
+	describe('role-based permissions', () => {
+		const INSUFFICIENT_ROLE = 'No tenés permiso para esa acción.';
+
+		it('a legacy bare user id (no ":role" suffix) is treated as admin and can use the admin-only /admin_fix_servidor_header command', async () => {
+			vi.mocked(ensureHeader).mockResolvedValue({ before: 'ULTIMA ACTUALIZACION', wrote: false });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_servidor_header'), undefined, envWithRoles('111111111'));
+
+			expect(ensureHeader).toHaveBeenCalled();
+			expect(sentTexts()[0]).toContain('Ya existía');
+		});
+
+		it('a user listed with an unrecognized role string gets the same NOT_ALLOWED message as an unlisted user', async () => {
+			await runWebhook(telegramUpdate(444444444, 1, '/menu'), undefined, envWithRoles('444444444:bogus'));
+
+			expect(sentTexts()).toEqual(['No tienes permiso para usar este bot.']);
+		});
+
+		describe('editar requires editor+', () => {
+			it('a viewer typing /ee gets the insufficient-role message and no lookup is attempted', async () => {
+				await runWebhook(telegramUpdate(333333333, 1, '/ee EQ-01'), undefined, envWithRoles('333333333:viewer'));
+
+				expect(sentTexts()).toEqual([INSUFFICIENT_ROLE]);
+				expect(getGoogleAccessToken).not.toHaveBeenCalled();
+			});
+
+			it('a viewer tapping a field-pick button (kind f) gets an insufficient-role alert and no flow is stored', async () => {
+				await runWebhook(
+					telegramCallback(333333333, 1, 50, encodeCb(['f', 'e', 'EQ-01', 'usuario'])),
+					undefined,
+					envWithRoles('333333333:viewer'),
+				);
+
+				expect(calledMethods()).toEqual(['answerCallbackQuery']);
+				expect(bodyOf(0)).toMatchObject({ show_alert: true, text: INSUFFICIENT_ROLE });
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('a viewer tapping the Editar shortcut on a consultar card (kind v) gets an insufficient-role alert', async () => {
+				await runWebhook(telegramCallback(333333333, 1, 90, encodeCb(['v', 'e', 'EQ-01'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(calledMethods()).toEqual(['answerCallbackQuery']);
+				expect(bodyOf(0)).toMatchObject({ show_alert: true, text: INSUFFICIENT_ROLE });
+			});
+
+			it('a viewer tapping "Editar" in the action selector (kind a resolving to editar) gets an insufficient-role alert', async () => {
+				await runWebhook(telegramCallback(333333333, 1, 77, encodeCb(['a', '/ee'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(calledMethods()).toEqual(['answerCallbackQuery']);
+				expect(bodyOf(0)).toMatchObject({ show_alert: true, text: INSUFFICIENT_ROLE });
+			});
+
+			it('an editor typing /ee still successfully opens the field-pick keyboard (regression)', async () => {
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: DOMAINS.equipo.fields.map((_, i) => `value-${i}`) });
+
+				await runWebhook(telegramUpdate(222222222, 1, '/ee EQ-01'), undefined, envWithRoles('222222222:editor'));
+
+				expect(updateCells).not.toHaveBeenCalled();
+				expect(bodyOf(0).reply_markup.inline_keyboard.at(-1)).toEqual([{ text: '❌ Cancelar', callback_data: encodeCb(['x']) }]);
+			});
+		});
+
+		describe('crear requires editor+', () => {
+			it('a viewer typing /nf gets the insufficient-role message and no flow is stored', async () => {
+				await runWebhook(telegramUpdate(333333333, 1, '/nf'), undefined, envWithRoles('333333333:viewer'));
+
+				expect(sentTexts()).toEqual([INSUFFICIENT_ROLE]);
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('a viewer tapping "Crear" in the action selector (kind a resolving to crear) gets an insufficient-role alert', async () => {
+				await runWebhook(telegramCallback(333333333, 1, 77, encodeCb(['a', '/nf'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(calledMethods()).toEqual(['answerCallbackQuery']);
+				expect(bodyOf(0)).toMatchObject({ show_alert: true, text: INSUFFICIENT_ROLE });
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('defense in depth: a viewer whose pending flow is somehow create-kind is still refused at the force-reply capture step', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow());
+
+				await runWebhook(telegramReply(333333333, 1, '10.0.0.12', 501), undefined, envWithRoles('333333333:viewer'));
+
+				expect(fetchRows).not.toHaveBeenCalled();
+				expect(insertRow).not.toHaveBeenCalled();
+				expect(sentTexts()).toEqual([INSUFFICIENT_ROLE]);
+			});
+
+			it('an editor typing /nf still successfully triggers the crear prompt (regression)', async () => {
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 501 } }));
+
+				await runWebhook(telegramUpdate(222222222, 1, '/nf'), undefined, envWithRoles('222222222:editor'));
+
+				expect(bodyOf(0).text).toBe('Escribe la nueva IP libre:');
+				expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '222222222', expect.objectContaining({ kind: 'create' }));
+			});
+		});
+
+		describe('borrar requires admin+', () => {
+			it('an editor tapping Borrar (kind b) gets an insufficient-role alert and no flow is stored', async () => {
+				await runWebhook(telegramCallback(222222222, 1, 50, encodeCb(['b', 'f', '10.0.0.5'])), undefined, envWithRoles('222222222:editor'));
+
+				expect(calledMethods()).toEqual(['answerCallbackQuery']);
+				expect(bodyOf(0)).toMatchObject({ show_alert: true, text: INSUFFICIENT_ROLE });
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('an admin tapping Borrar still successfully opens the confirm prompt (regression)', async () => {
+				await runWebhook(telegramCallback(111111111, 1, 50, encodeCb(['b', 'f', '10.0.0.5'])), undefined, envWithRoles('111111111:admin'));
+
+				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+				expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ kind: 'delete' }));
+			});
+		});
+
+		describe('confirm step (kind y) re-derives the required role from FlowState.kind, defense in depth', () => {
+			it('an editor confirming a delete-kind flow is refused; deleteRow is never called', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingDeleteFlow());
+
+				await runWebhook(telegramCallback(222222222, 1, 60, encodeCb(['y'])), undefined, envWithRoles('222222222:editor'));
+
+				expect(deleteRow).not.toHaveBeenCalled();
+				expect(bodyOf(0)).toMatchObject({ show_alert: true, text: INSUFFICIENT_ROLE });
+			});
+
+			it('a viewer confirming a create-kind flow is refused; insertRow is never called', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow({ value: '10.0.0.12' }));
+
+				await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['y'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(insertRow).not.toHaveBeenCalled();
+				expect(bodyOf(0)).toMatchObject({ show_alert: true, text: INSUFFICIENT_ROLE });
+			});
+
+			it('a viewer confirming an edit-kind flow is refused; updateCells is never called', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingFlow({ value: 'nuevo valor' }));
+
+				await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['y'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(updateCells).not.toHaveBeenCalled();
+				expect(bodyOf(0)).toMatchObject({ show_alert: true, text: INSUFFICIENT_ROLE });
+			});
+
+			it('an admin confirming a delete-kind flow still succeeds (regression)', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingDeleteFlow({ key: '10.0.0.5' }));
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 6, row: ['10.0.0.5', '2026-01-01'] });
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])), undefined, envWithRoles('111111111:admin'));
+
+				expect(deleteRow).toHaveBeenCalled();
+			});
+		});
+
+		describe('menu-level filtering: hide what a role cannot use, rather than show-then-error', () => {
+			it('a viewer opening the equipo action selector sees Consultar and Listar but not Editar', async () => {
+				await runWebhook(telegramCallback(333333333, 1, 77, encodeCb(['d', 'e'])), undefined, envWithRoles('333333333:viewer'));
+
+				const buttons = bodyOf(0).reply_markup.inline_keyboard.slice(0, -1).flat();
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Consultar', 'Listar']);
+			});
+
+			it('an editor opening the equipo action selector sees Consultar, Editar and Listar', async () => {
+				await runWebhook(telegramCallback(222222222, 1, 77, encodeCb(['d', 'e'])), undefined, envWithRoles('222222222:editor'));
+
+				const buttons = bodyOf(0).reply_markup.inline_keyboard.slice(0, -1).flat();
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Consultar', 'Editar', 'Listar']);
+			});
+
+			it('a viewer opening the ip-libre action selector sees only Listar, not Crear', async () => {
+				await runWebhook(telegramCallback(333333333, 1, 77, encodeCb(['d', 'f'])), undefined, envWithRoles('333333333:viewer'));
+
+				const buttons = bodyOf(0).reply_markup.inline_keyboard.slice(0, -1).flat();
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Listar']);
+			});
+
+			it('an editor opening the ip-libre action selector sees Listar and Crear', async () => {
+				await runWebhook(telegramCallback(222222222, 1, 77, encodeCb(['d', 'f'])), undefined, envWithRoles('222222222:editor'));
+
+				const buttons = bodyOf(0).reply_markup.inline_keyboard.slice(0, -1).flat();
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Listar', 'Crear']);
+			});
+
+			it("a viewer's consultar card has no Editar shortcut, only the Menú row", async () => {
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: DOMAINS.equipo.fields.map((_, i) => `value-${i}`) });
+
+				await runWebhook(telegramUpdate(333333333, 1, '/ce KEY1'), undefined, envWithRoles('333333333:viewer'));
+
+				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
+			});
+
+			it("an editor's consultar card still has the Editar shortcut (regression)", async () => {
+				vi.mocked(findRowByKey).mockResolvedValue({
+					rowNumber: 5,
+					row: DOMAINS.equipo.fields.map((_, i) => (i === 0 ? 'KEY1' : `value-${i}`)),
+				});
+
+				await runWebhook(telegramUpdate(222222222, 1, '/ce KEY1'), undefined, envWithRoles('222222222:editor'));
+
+				expect(bodyOf(0).reply_markup.inline_keyboard[0]).toEqual([{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'KEY1']) }]);
+			});
+
+			it('an editor tapping a listed ip-libre row sees just the IP and Menú row, no Borrar button', async () => {
+				await runWebhook(telegramCallback(222222222, 1, 50, encodeCb(['c', 'f', '10.0.0.5'])), undefined, envWithRoles('222222222:editor'));
+
+				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
+			});
+
+			it('an admin tapping a listed ip-libre row still sees the Borrar button (regression)', async () => {
+				await runWebhook(telegramCallback(111111111, 1, 50, encodeCb(['c', 'f', '10.0.0.5'])), undefined, envWithRoles('111111111:admin'));
+
+				expect(bodyOf(0).reply_markup.inline_keyboard[0]).toEqual([{ text: '🗑️ Borrar', callback_data: encodeCb(['b', 'f', '10.0.0.5']) }]);
+			});
+		});
+
+		describe('/admin_fix_* temporary commands require admin', () => {
+			it('an editor gets the insufficient-role message for /admin_fix_servidor_header; ensureHeader is never called', async () => {
+				await runWebhook(telegramUpdate(222222222, 1, '/admin_fix_servidor_header'), undefined, envWithRoles('222222222:editor'));
+
+				expect(ensureHeader).not.toHaveBeenCalled();
+				expect(sentTexts()).toEqual([INSUFFICIENT_ROLE]);
+			});
+
+			it('a viewer gets the insufficient-role message for /admin_fix_ip_libres_header; ensureHeader is never called', async () => {
+				await runWebhook(telegramUpdate(333333333, 1, '/admin_fix_ip_libres_header'), undefined, envWithRoles('333333333:viewer'));
+
+				expect(ensureHeader).not.toHaveBeenCalled();
+				expect(sentTexts()).toEqual([INSUFFICIENT_ROLE]);
 			});
 		});
 	});

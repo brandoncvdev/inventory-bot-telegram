@@ -74,6 +74,42 @@ const ACTION_ROLE: Record<ActionId, Role> = {
 
 const MENU_PROMPT = 'Elige un tipo de registro:';
 
+// TEMPORARY: real production data from the user's legacy spreadsheet
+// (reviewed and approved for this one-time migration), consumed only by
+// /admin_seed_impresora_tipo. Remove alongside that command once the
+// migration is confirmed done.
+const IMPRESORA_TIPO_SEED: Record<string, 'B/N' | 'COLOR'> = {
+	'172.16.1.099': 'B/N',
+	'172.16.1.077': 'B/N',
+	'172.16.1.060': 'B/N',
+	'172.16.1.020': 'B/N',
+	'172.16.1.072': 'B/N',
+	'172.16.1.176': 'B/N',
+	'172.16.1.161': 'B/N',
+	'172.16.1.219': 'B/N',
+	'172.16.1.186': 'B/N',
+	'172.16.1.061': 'B/N',
+	'172.16.1.095': 'B/N',
+	'172.16.1.169': 'B/N',
+	'172.16.1.088': 'B/N',
+	'172.16.1.098': 'B/N',
+	'172.16.1.200': 'B/N',
+	'172.16.1.210': 'B/N',
+	'172.16.1.201': 'B/N',
+	'172.16.1.215': 'B/N',
+	'172.16.1.222': 'B/N',
+	'172.16.1.202': 'B/N',
+	'172.16.1.223': 'B/N',
+	'172.16.1.243': 'B/N',
+	'172.16.1.028': 'COLOR',
+	'172.16.1.086': 'COLOR',
+	'172.16.1.218': 'COLOR',
+	'172.16.1.203': 'COLOR',
+	'172.16.1.044': 'COLOR',
+	'172.16.1.220': 'COLOR',
+	'172.16.1.170': 'COLOR',
+};
+
 function chunk<T>(items: T[], size: number): T[][] {
 	const rows: T[][] = [];
 	for (let i = 0; i < items.length; i += size) rows.push(items.slice(i, i + size));
@@ -723,6 +759,34 @@ export default {
 							? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "TIPO" en H1 de Impresoras.`
 							: `Ya existía: "${result.before}". No toqué nada.`,
 					);
+				}
+			} else if (command === '/admin_seed_impresora_tipo') {
+				// TEMPORARY: one-time data migration. Sets TIPO on each printer below
+				// (matched by IP, extracted from the user's legacy spreadsheet) via
+				// findRowByKey + updateCells, exactly like any other guided-edit
+				// write. Safe to re-run: each write just sets the same value again.
+				// Remove this branch once the migration is confirmed done.
+				if (!hasRole(role, 'admin')) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				} else {
+					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+					let setCount = 0;
+					const notFound: string[] = [];
+
+					for (const [ip, tipo] of Object.entries(IMPRESORA_TIPO_SEED)) {
+						const found = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+						if (!found) {
+							notFound.push(ip);
+							continue;
+						}
+						await updateCells(accessToken, env.SHEET_ID, DOMAINS.impresora, found.rowNumber, [{ fieldId: 'tipo', value: tipo }]);
+						setCount++;
+					}
+
+					const summary = `Actualicé TIPO en ${setCount} impresora(s).`;
+					const notFoundText =
+						notFound.length > 0 ? `\nNo encontré ${notFound.length} IP(s), revísalas manualmente:\n${notFound.join('\n')}` : '';
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${summary}${notFoundText}`);
 				}
 			} else if (command === '/menu') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });

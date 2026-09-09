@@ -6,6 +6,7 @@ import { deleteRow, ensureHeader, fetchRows, findRowByKey, findRowsByField, inse
 import { DOMAINS, type DomainId } from '../src/domains';
 import { encodeCb } from '../src/telegram';
 import { clearFlow, getFlow, putFlow, type FlowState } from '../src/state';
+import { logAction } from '../src/audit';
 
 vi.mock('../src/google-auth', () => ({
 	getGoogleAccessToken: vi.fn(),
@@ -19,6 +20,10 @@ vi.mock('../src/sheets', () => ({
 	ensureHeader: vi.fn(),
 	insertRow: vi.fn(),
 	deleteRow: vi.fn(),
+}));
+
+vi.mock('../src/audit', () => ({
+	logAction: vi.fn(),
 }));
 
 vi.mock('../src/state', () => ({
@@ -58,8 +63,10 @@ function consultarPromptTextFor(domain: { label: string }): string {
 	return `Escribe el número de control de ${domain.label.toLowerCase()}:`;
 }
 
-function telegramCallback(userId: number, chatId: number, messageId: number, data: string) {
-	return { callback_query: { id: 'cbq-1', from: { id: userId }, message: { chat: { id: chatId }, message_id: messageId }, data } };
+function telegramCallback(userId: number, chatId: number, messageId: number, data: string, fromExtra: Record<string, unknown> = {}) {
+	return {
+		callback_query: { id: 'cbq-1', from: { id: userId, ...fromExtra }, message: { chat: { id: chatId }, message_id: messageId }, data },
+	};
 }
 
 function pendingFlow(overrides: Partial<FlowState> = {}): FlowState {
@@ -142,6 +149,7 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(getFlow).mockReset().mockResolvedValue(null);
 		vi.mocked(putFlow).mockReset();
 		vi.mocked(clearFlow).mockReset();
+		vi.mocked(logAction).mockReset().mockResolvedValue(undefined);
 		fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ok: true }));
 	});
 
@@ -1341,6 +1349,92 @@ describe('telegram inventory bot webhook', () => {
 				expect(ensureHeader).not.toHaveBeenCalled();
 				expect(sentTexts()).toEqual([INSUFFICIENT_ROLE]);
 			});
+		});
+	});
+
+	describe('audit log', () => {
+		it('a confirmed edit logs an audit entry with the "campo: anterior → nuevo" detail and a human-readable user label', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingFlow({ domain: 'equipo', key: 'EQ-01', fieldId: 'usuario', value: 'Juan Nuevo' }));
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 9, row: ['EQ-01', 'Juan Actual', 'x', 'x', 'x', 'x'] });
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y']), { first_name: 'Juan', username: 'jperez' }));
+
+			expect(logAction).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
+				userId: '111111111',
+				userLabel: 'Juan (id:111111111)',
+				action: 'editar',
+				domain: 'equipo',
+				key: 'EQ-01',
+				detail: 'Usuario: Juan Actual → Juan Nuevo',
+			});
+		});
+
+		it('a confirmed crear logs an audit entry with the created IP as both key and detail', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow({ value: '10.0.0.10' }));
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+
+			await runWebhook(telegramCallback(222222222, 1, 60, encodeCb(['y']), { first_name: 'Ana' }));
+
+			expect(logAction).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
+				userId: '222222222',
+				userLabel: 'Ana (id:222222222)',
+				action: 'crear',
+				domain: 'ip-libre',
+				key: '10.0.0.10',
+				detail: '10.0.0.10',
+			});
+		});
+
+		it('a confirmed borrar logs an audit entry with the deleted IP as both key and detail', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingDeleteFlow({ key: '10.0.0.5' }));
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 6, row: ['10.0.0.5', '2026-01-01'] });
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y']), { first_name: 'Admin' }));
+
+			expect(logAction).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
+				userId: '111111111',
+				userLabel: 'Admin (id:111111111)',
+				action: 'borrar',
+				domain: 'ip-libre',
+				key: '10.0.0.5',
+				detail: '10.0.0.5',
+			});
+		});
+
+		it('falls back to "@username (id:...)" for the user label when first_name is absent', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingFlow({ value: 'nuevo valor' }));
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 9, row: DOMAINS.equipo.fields.map(() => 'x') });
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y']), { username: 'jperez' }));
+
+			expect(logAction).toHaveBeenCalledWith(
+				expect.anything(),
+				expect.anything(),
+				expect.objectContaining({ userLabel: '@jperez (id:111111111)' }),
+			);
+		});
+
+		it('falls back to just "(id:...)" for the user label when neither first_name nor username is present', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingFlow({ value: 'nuevo valor' }));
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 9, row: DOMAINS.equipo.fields.map(() => 'x') });
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+			expect(logAction).toHaveBeenCalledWith(
+				expect.anything(),
+				expect.anything(),
+				expect.objectContaining({ userLabel: '(id:111111111)' }),
+			);
+		});
+
+		it('consultar and listar never log an audit entry', async () => {
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: DOMAINS.equipo.fields.map((_, i) => `value-${i}`) });
+			await runWebhook(telegramUpdate(111111111, 1, '/ce KEY1'));
+
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+			await runWebhook(telegramUpdate(111111111, 1, '/le'));
+
+			expect(logAction).not.toHaveBeenCalled();
 		});
 	});
 });

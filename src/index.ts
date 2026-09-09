@@ -13,6 +13,7 @@ import {
 import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
 import { findInsertionIndex, isValidIpv4 } from './ip';
 import { hasRole, parseUserRoles, type Role } from './roles';
+import { logAction } from './audit';
 import {
 	answerCallbackQuery,
 	button,
@@ -209,6 +210,15 @@ async function extractSentMessageId(response: Response): Promise<number> {
 	return body.result?.message_id ?? 0;
 }
 
+// Telegram's callback_query.from already carries first_name and optionally
+// username -- no extra API call needed to get a human-readable USUARIO for
+// the audit log. Falls back to @username, then to just the id, if first_name
+// is absent.
+function userLabelFor(from: { id: number; first_name?: string; username?: string }): string {
+	const name = from.first_name ?? (from.username ? `@${from.username}` : undefined);
+	return name ? `${name} (id:${from.id})` : `(id:${from.id})`;
+}
+
 async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfig, key: string, fieldId: string): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
@@ -350,7 +360,7 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 	});
 }
 
-async function handleConfirmCreate(env: Env, userId: string, chatId: number, flow: FlowState): Promise<Alert> {
+async function handleConfirmCreate(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
 	const domain = DOMAINS['ip-libre'];
 	const newIp = flow.value!;
 
@@ -363,12 +373,13 @@ async function handleConfirmCreate(env: Env, userId: string, chatId: number, flo
 	const rowNumber = insertionIndex + 2; // +1 for the header row, +1 for 1-indexing.
 
 	await insertRow(accessToken, env.SHEET_ID, domain, rowNumber, [newIp, todayInMexicoCity()]);
+	await logAction(accessToken, env.SHEET_ID, { userId, userLabel, action: 'crear', domain: domain.id, key: newIp, detail: newIp });
 	await clearFlow(env.FLOW_KV, userId);
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué "${newIp}" a IPs libres.`);
 	return undefined;
 }
 
-async function handleConfirmDelete(env: Env, userId: string, chatId: number, flow: FlowState): Promise<Alert> {
+async function handleConfirmDelete(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
 	const domain = DOMAINS[flow.domain];
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	// Never trust a rowNumber cached from the Borrar tap: re-resolve the row by
@@ -380,6 +391,7 @@ async function handleConfirmDelete(env: Env, userId: string, chatId: number, flo
 	}
 
 	await deleteRow(accessToken, env.SHEET_ID, domain, found.rowNumber);
+	await logAction(accessToken, env.SHEET_ID, { userId, userLabel, action: 'borrar', domain: domain.id, key: flow.key, detail: flow.key });
 	await clearFlow(env.FLOW_KV, userId);
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Borré "${flow.key}" de IPs libres.`);
 	return undefined;
@@ -388,6 +400,7 @@ async function handleConfirmDelete(env: Env, userId: string, chatId: number, flo
 async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Promise<Alert> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
+	const userLabel = userLabelFor(callbackQuery.from);
 
 	const flow = await getFlow(env.FLOW_KV, userId);
 	// A delete flow has no value-capture step -- Confirmar is offered right
@@ -408,10 +421,10 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	}
 
 	if (flow.kind === 'create') {
-		return handleConfirmCreate(env, userId, chatId, flow);
+		return handleConfirmCreate(env, userId, chatId, flow, userLabel);
 	}
 	if (flow.kind === 'delete') {
-		return handleConfirmDelete(env, userId, chatId, flow);
+		return handleConfirmDelete(env, userId, chatId, flow, userLabel);
 	}
 
 	const domain = DOMAINS[flow.domain];
@@ -425,12 +438,21 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	}
 
 	const field = domain.fields.find((f) => f.id === flow.fieldId)!;
+	const currentValue = found.row[domain.fields.indexOf(field)] ?? '';
 	const updates: CellUpdate[] = [{ fieldId: flow.fieldId!, value: flow.value! }];
 	if (domain.autoStamp && domain.autoStamp.fieldId !== flow.fieldId) {
 		updates.push({ fieldId: domain.autoStamp.fieldId, value: todayInMexicoCity() });
 	}
 
 	await updateCells(accessToken, env.SHEET_ID, domain, found.rowNumber, updates);
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'editar',
+		domain: domain.id,
+		key: flow.key,
+		detail: `${field.label}: ${currentValue || '(vacío)'} → ${flow.value}`,
+	});
 	await clearFlow(env.FLOW_KV, userId);
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Actualicé ${field.label} de ${flow.key} a "${flow.value}".`);
 	return undefined;

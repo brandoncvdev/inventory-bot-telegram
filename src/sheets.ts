@@ -90,6 +90,101 @@ export async function ensureHeader(
 	return { before: current, wrote: true };
 }
 
+/**
+ * Resolves a tab's numeric sheetId (distinct from the spreadsheet id), needed
+ * for structural batchUpdate requests (insertDimension/deleteDimension),
+ * which address sheets by numeric id rather than title.
+ */
+export async function getSheetNumericId(accessToken: string, sheetId: string, tabName: string): Promise<number> {
+	const fields = encodeURIComponent('sheets.properties(sheetId,title)');
+	const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}?fields=${fields}`, {
+		headers: { Authorization: `Bearer ${accessToken}` },
+	});
+	const data = (await res.json()) as { sheets?: { properties: { sheetId: number; title: string } }[] };
+	const sheet = data.sheets?.find((s) => s.properties.title === tabName);
+	if (!sheet) throw new Error(`Sheet tab "${tabName}" not found in spreadsheet ${sheetId}`);
+
+	return sheet.properties.sheetId;
+}
+
+/**
+ * Inserts a blank row at `rowNumber` (1-indexed, header is row 1) via the
+ * Sheets API's structural batchUpdate insertDimension request -- shifting
+ * every row at/after it down by one -- then writes `values` into it.
+ */
+export async function insertRow(
+	accessToken: string,
+	sheetId: string,
+	domain: DomainConfig,
+	rowNumber: number,
+	values: string[],
+): Promise<void> {
+	const numericSheetId = await getSheetNumericId(accessToken, sheetId, domain.tab);
+	const startIndex = rowNumber - 1;
+
+	const batchRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}:batchUpdate`, {
+		method: 'POST',
+		headers: {
+			Authorization: `Bearer ${accessToken}`,
+			'Content-Type': 'application/json',
+		},
+		body: JSON.stringify({
+			requests: [
+				{
+					insertDimension: {
+						range: { sheetId: numericSheetId, dimension: 'ROWS', startIndex, endIndex: startIndex + 1 },
+						inheritFromBefore: false,
+					},
+				},
+			],
+		}),
+	});
+	if (!batchRes.ok) throw new Error(`Failed to insert row: ${await batchRes.text()}`);
+
+	const lastColumn = columnLetter(domain.fields.length - 1);
+	const range = `${quoteSheetName(domain.tab)}!A${rowNumber}:${lastColumn}${rowNumber}`;
+	const valuesRes = await fetch(
+		`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`,
+		{
+			method: 'PUT',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				'Content-Type': 'application/json',
+			},
+			body: JSON.stringify({ range, values: [values] }),
+		},
+	);
+	if (!valuesRes.ok) throw new Error(`Failed to write inserted row: ${await valuesRes.text()}`);
+}
+
+/**
+ * Deletes the row at `rowNumber` (1-indexed, header is row 1) via the Sheets
+ * API's structural batchUpdate deleteDimension request -- shifting every row
+ * below it up by one.
+ */
+export async function deleteRow(accessToken: string, sheetId: string, domain: DomainConfig, rowNumber: number): Promise<void> {
+	const numericSheetId = await getSheetNumericId(accessToken, sheetId, domain.tab);
+	const startIndex = rowNumber - 1;
+
+	const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}:batchUpdate`, {
+		method: 'POST',
+		headers: {
+			Authorization: `Bearer ${accessToken}`,
+			'Content-Type': 'application/json',
+		},
+		body: JSON.stringify({
+			requests: [
+				{
+					deleteDimension: {
+						range: { sheetId: numericSheetId, dimension: 'ROWS', startIndex, endIndex: startIndex + 1 },
+					},
+				},
+			],
+		}),
+	});
+	if (!res.ok) throw new Error(`Failed to delete row: ${await res.text()}`);
+}
+
 export async function updateCells(
 	accessToken: string,
 	sheetId: string,

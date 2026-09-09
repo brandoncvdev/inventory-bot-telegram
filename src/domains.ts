@@ -1,4 +1,4 @@
-export type DomainId = 'equipo' | 'servidor' | 'impresora';
+export type DomainId = 'equipo' | 'servidor' | 'impresora' | 'ip-libre';
 
 export interface FieldDef {
 	id: string;
@@ -7,12 +7,17 @@ export interface FieldDef {
 	editable: boolean;
 }
 
+export const ACTIONS = ['consultar', 'editar', 'listar', 'crear'] as const;
+export type ActionId = (typeof ACTIONS)[number];
+
 export interface DomainConfig {
 	id: DomainId;
-	letter: 'e' | 's' | 'i';
+	letter: 'e' | 's' | 'i' | 'f';
 	label: string;
 	tab: string;
 	fields: FieldDef[];
+	/** Which of the ACTIONS this domain exposes at the top level (menu buttons + generated aliases). */
+	actions: ActionId[];
 	listLabel: (row: string[]) => string;
 	autoStamp?: { fieldId: string };
 	/** fieldId consultar falls back to searching (case-insensitive substring) when the exact key lookup misses. */
@@ -33,6 +38,7 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 			{ id: 'direccion', label: 'Dirección', sheetHeader: 'DIRECCION', editable: true },
 			{ id: 'subdireccion', label: 'Subdirección', sheetHeader: 'SUBDIRECCION', editable: true },
 		],
+		actions: ['consultar', 'editar', 'listar'],
 		listLabel: (row) => `${row[0]} — ${row[1]}`,
 		searchField: 'usuario',
 	},
@@ -50,6 +56,7 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 			{ id: 'direccion', label: 'DIRECCION', sheetHeader: 'DIRECCION', editable: true },
 			{ id: 'notas', label: 'NOTAS', sheetHeader: 'NOTAS', editable: true },
 		],
+		actions: ['consultar', 'editar', 'listar'],
 		listLabel: (row) => `${row[0]} — ${row[1]}`,
 		autoStamp: { fieldId: 'ultima-actualizacion' },
 	},
@@ -68,7 +75,23 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 			{ id: 'no-control', label: 'No. Control', sheetHeader: '# CONTROL', editable: true },
 			{ id: 'direccion', label: 'DIRECCION', sheetHeader: 'DIRECCION', editable: true },
 		],
+		actions: ['consultar', 'editar', 'listar'],
 		listLabel: (row) => `${row[0]} — ${row[1]}`,
+	},
+	'ip-libre': {
+		id: 'ip-libre',
+		letter: 'f',
+		label: 'IP Libre',
+		tab: 'IPs Libres',
+		fields: [
+			{ id: 'ip', label: 'IP libre', sheetHeader: 'IP LIBRE', editable: true },
+			{ id: 'ultima-actualizacion', label: 'Última actualización', sheetHeader: 'ULTIMA ACTUALIZACION', editable: false },
+		],
+		// No consultar/editar: ip-libre is browsed via Listar and created via Crear;
+		// deleting one (Borrar) is reached by tapping a row in Listar, not a top-level action.
+		actions: ['listar', 'crear'],
+		listLabel: (row) => row[0],
+		autoStamp: { fieldId: 'ultima-actualizacion' },
 	},
 };
 
@@ -85,22 +108,22 @@ export function rangeOf(d: DomainConfig): string {
 	return `${quoteSheetName(d.tab)}!A:${lastColumn}`;
 }
 
-export const ACTIONS = ['consultar', 'editar', 'listar'] as const;
-export type ActionId = (typeof ACTIONS)[number];
-
 const ACTION_LETTERS: Record<ActionId, string> = {
 	consultar: 'c',
 	editar: 'e',
 	listar: 'l',
+	crear: 'n',
 };
 
 export function aliasFor(action: ActionId, domain: DomainId): string {
 	return `/${ACTION_LETTERS[action]}${DOMAINS[domain].letter}`;
 }
 
-export const ALIASES: string[] = ACTIONS.flatMap((action) =>
-	(Object.keys(DOMAINS) as DomainId[]).map((domain) => aliasFor(action, domain)),
-);
+function domainsSupporting(action: ActionId): DomainId[] {
+	return (Object.keys(DOMAINS) as DomainId[]).filter((id) => DOMAINS[id].actions.includes(action));
+}
+
+export const ALIASES: string[] = ACTIONS.flatMap((action) => domainsSupporting(action).map((domain) => aliasFor(action, domain)));
 
 export interface AliasRoute {
 	action: ActionId;
@@ -108,9 +131,7 @@ export interface AliasRoute {
 }
 
 const ALIAS_ROUTES: Record<string, AliasRoute> = Object.fromEntries(
-	ACTIONS.flatMap((action) =>
-		(Object.keys(DOMAINS) as DomainId[]).map((domain) => [aliasFor(action, domain), { action, domain: DOMAINS[domain] }]),
-	),
+	ACTIONS.flatMap((action) => domainsSupporting(action).map((domain) => [aliasFor(action, domain), { action, domain: DOMAINS[domain] }])),
 );
 
 export function resolveAlias(command: string): AliasRoute | null {

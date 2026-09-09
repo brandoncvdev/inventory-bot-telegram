@@ -1,6 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DOMAINS } from '../src/domains';
-import { ensureHeader, fetchRows, findRowByKey, findRowsByField, updateCells } from '../src/sheets';
+import {
+	deleteRow,
+	ensureHeader,
+	fetchRows,
+	findRowByKey,
+	findRowsByField,
+	getSheetNumericId,
+	insertRow,
+	updateCells,
+} from '../src/sheets';
 
 const TOKEN = 'fake-access-token';
 const SHEET_ID = 'test-sheet-id';
@@ -158,6 +167,108 @@ describe('sheets.ts', () => {
 			);
 			const body = JSON.parse((init as RequestInit).body as string);
 			expect(body).toEqual({ range: "'Servidores'!D1", values: [['ULTIMA ACTUALIZACION']] });
+		});
+	});
+
+	describe('getSheetNumericId', () => {
+		it('resolves the numeric sheetId for the tab matching by title', async () => {
+			fetchSpy.mockResolvedValue(
+				jsonResponse({
+					sheets: [{ properties: { sheetId: 0, title: 'Control QR' } }, { properties: { sheetId: 987654, title: 'IPs Libres' } }],
+				}),
+			);
+
+			const numericId = await getSheetNumericId(TOKEN, SHEET_ID, 'IPs Libres');
+
+			expect(numericId).toBe(987654);
+			const [url, init] = fetchSpy.mock.calls[0];
+			expect(url).toBe(
+				`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}?fields=${encodeURIComponent('sheets.properties(sheetId,title)')}`,
+			);
+			expect((init as RequestInit).headers).toMatchObject({ Authorization: `Bearer ${TOKEN}` });
+		});
+
+		it('throws when no sheet tab matches the given title', async () => {
+			fetchSpy.mockResolvedValue(jsonResponse({ sheets: [{ properties: { sheetId: 0, title: 'Control QR' } }] }));
+
+			await expect(getSheetNumericId(TOKEN, SHEET_ID, 'IPs Libres')).rejects.toThrow(/IPs Libres/);
+		});
+	});
+
+	describe('insertRow', () => {
+		it('resolves the numeric sheetId, inserts a blank row via batchUpdate insertDimension, then writes the row values', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(jsonResponse({ sheets: [{ properties: { sheetId: 42, title: 'IPs Libres' } }] }))
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }))
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			await insertRow(TOKEN, SHEET_ID, DOMAINS['ip-libre'], 3, ['10.0.0.9', '2026-01-01']);
+
+			const [batchUrl, batchInit] = fetchSpy.mock.calls[1];
+			expect(batchUrl).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}:batchUpdate`);
+			expect((batchInit as RequestInit).method).toBe('POST');
+			const batchBody = JSON.parse((batchInit as RequestInit).body as string);
+			expect(batchBody).toEqual({
+				requests: [
+					{
+						insertDimension: {
+							range: { sheetId: 42, dimension: 'ROWS', startIndex: 2, endIndex: 3 },
+							inheritFromBefore: false,
+						},
+					},
+				],
+			});
+
+			const [valuesUrl, valuesInit] = fetchSpy.mock.calls[2];
+			expect(valuesUrl).toBe(
+				`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent("'IPs Libres'!A3:B3")}?valueInputOption=USER_ENTERED`,
+			);
+			expect((valuesInit as RequestInit).method).toBe('PUT');
+			const valuesBody = JSON.parse((valuesInit as RequestInit).body as string);
+			expect(valuesBody).toEqual({ range: "'IPs Libres'!A3:B3", values: [['10.0.0.9', '2026-01-01']] });
+		});
+
+		it('throws and does not attempt the values write when the structural insert fails', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(jsonResponse({ sheets: [{ properties: { sheetId: 42, title: 'IPs Libres' } }] }))
+				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
+
+			await expect(insertRow(TOKEN, SHEET_ID, DOMAINS['ip-libre'], 3, ['10.0.0.9', '2026-01-01'])).rejects.toThrow();
+
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+		});
+	});
+
+	describe('deleteRow', () => {
+		it('resolves the numeric sheetId and deletes the row via batchUpdate deleteDimension', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(jsonResponse({ sheets: [{ properties: { sheetId: 42, title: 'IPs Libres' } }] }))
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			await deleteRow(TOKEN, SHEET_ID, DOMAINS['ip-libre'], 5);
+
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			const [batchUrl, batchInit] = fetchSpy.mock.calls[1];
+			expect(batchUrl).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}:batchUpdate`);
+			expect((batchInit as RequestInit).method).toBe('POST');
+			const body = JSON.parse((batchInit as RequestInit).body as string);
+			expect(body).toEqual({
+				requests: [
+					{
+						deleteDimension: {
+							range: { sheetId: 42, dimension: 'ROWS', startIndex: 4, endIndex: 5 },
+						},
+					},
+				],
+			});
+		});
+
+		it('throws when the structural delete fails', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(jsonResponse({ sheets: [{ properties: { sheetId: 42, title: 'IPs Libres' } }] }))
+				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
+
+			await expect(deleteRow(TOKEN, SHEET_ID, DOMAINS['ip-libre'], 5)).rejects.toThrow();
 		});
 	});
 

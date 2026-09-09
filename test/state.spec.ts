@@ -6,6 +6,7 @@ function makeFlow(overrides: Partial<FlowState> = {}): FlowState {
 	const now = Date.now();
 	return {
 		v: 1,
+		kind: 'edit',
 		domain: 'equipo',
 		key: 'EQ-01',
 		fieldId: 'usuario',

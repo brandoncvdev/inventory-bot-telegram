@@ -1,5 +1,15 @@
 import { getGoogleAccessToken } from './google-auth';
-import { ensureHeader, fetchRows, findRowByKey, findRowsByField, insertRow, updateCells, type CellUpdate, type FoundRow } from './sheets';
+import {
+	deleteRow,
+	ensureHeader,
+	fetchRows,
+	findRowByKey,
+	findRowsByField,
+	insertRow,
+	updateCells,
+	type CellUpdate,
+	type FoundRow,
+} from './sheets';
 import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
 import { findInsertionIndex, isValidIpv4 } from './ip';
 import {
@@ -312,6 +322,23 @@ async function handleConfirmCreate(env: Env, userId: string, chatId: number, flo
 	return undefined;
 }
 
+async function handleConfirmDelete(env: Env, userId: string, chatId: number, flow: FlowState): Promise<Alert> {
+	const domain = DOMAINS[flow.domain];
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	// Never trust a rowNumber cached from the Borrar tap: re-resolve the row by
+	// key here, right before deleting (same D5 principle as edit's confirm).
+	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, flow.key);
+	if (!found) {
+		await clearFlow(env.FLOW_KV, userId);
+		return { text: notFoundText(domain, flow.key), show_alert: true };
+	}
+
+	await deleteRow(accessToken, env.SHEET_ID, domain, found.rowNumber);
+	await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Borré "${flow.key}" de IPs libres.`);
+	return undefined;
+}
+
 async function handleConfirmFlow(env: Env, callbackQuery: any): Promise<Alert> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
@@ -325,6 +352,9 @@ async function handleConfirmFlow(env: Env, callbackQuery: any): Promise<Alert> {
 
 	if (flow.kind === 'create') {
 		return handleConfirmCreate(env, userId, chatId, flow);
+	}
+	if (flow.kind === 'delete') {
+		return handleConfirmDelete(env, userId, chatId, flow);
 	}
 
 	const domain = DOMAINS[flow.domain];
@@ -383,6 +413,42 @@ async function handleListar(env: Env, chatId: number, domain: DomainConfig) {
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
 }
 
+// ip-libre has no Consultar: tapping a row in Listar shows this minimal
+// detail screen (the IP itself, plus a Borrar button) instead of a full
+// field card. Sent as a new message, same as the consultar row-tap card.
+async function handleIpDetail(env: Env, chatId: number, domain: DomainConfig, key: string | undefined): Promise<void> {
+	if (!key) return;
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, key, {
+		reply_markup: keyboard([[button('🗑️ Borrar', encodeCb(['b', domain.letter, key]))], menuButtonRow()]),
+	});
+}
+
+// Tapping "🗑️ Borrar" transforms the detail card in place (editMessageText,
+// since it's a callback on an already-inline message) into a Confirmar/
+// Cancelar prompt, and stores a delete-kind flow so 'y'/'x' knows what to do.
+async function handleBorrarPrompt(env: Env, callbackQuery: any, domain: DomainConfig, key: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const messageId = callbackQuery.message.message_id;
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'delete',
+		domain: domain.id,
+		key,
+		chatId,
+		promptMessageId: messageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+
+	await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Borrar "${key}" de IPs libres? Esta acción no se puede deshacer.`, {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+	});
+}
+
 async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message?.chat?.id;
@@ -403,7 +469,13 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 		if (kind === 'n') {
 			// no-op page-indicator button — acknowledge only, nothing to do.
 		} else if (kind === 'c' && domain) {
-			await handleConsultar(env, chatId, domain, rest[0]);
+			if (domain.actions.includes('consultar')) {
+				await handleConsultar(env, chatId, domain, rest[0]);
+			} else {
+				await handleIpDetail(env, chatId, domain, rest[0]);
+			}
+		} else if (kind === 'b' && domain && rest[0]) {
+			await handleBorrarPrompt(env, callbackQuery, domain, rest[0]);
 		} else if (kind === 'l' && domain) {
 			const page = Number(rest[0]) || 1;
 			const { text, markup } = await buildListarPage(env, domain, page);

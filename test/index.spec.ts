@@ -2,7 +2,7 @@ import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker, { type Env } from '../src/index';
 import { getGoogleAccessToken } from '../src/google-auth';
-import { ensureHeader, fetchRows, findRowByKey, findRowsByField, insertRow, updateCells } from '../src/sheets';
+import { deleteRow, ensureHeader, fetchRows, findRowByKey, findRowsByField, insertRow, updateCells } from '../src/sheets';
 import { DOMAINS, type DomainId } from '../src/domains';
 import { encodeCb } from '../src/telegram';
 import { clearFlow, getFlow, putFlow, type FlowState } from '../src/state';
@@ -18,6 +18,7 @@ vi.mock('../src/sheets', () => ({
 	updateCells: vi.fn(),
 	ensureHeader: vi.fn(),
 	insertRow: vi.fn(),
+	deleteRow: vi.fn(),
 }));
 
 vi.mock('../src/state', () => ({
@@ -92,6 +93,21 @@ function pendingCreateFlow(overrides: Partial<FlowState> = {}): FlowState {
 	};
 }
 
+function pendingDeleteFlow(overrides: Partial<FlowState> = {}): FlowState {
+	const now = Date.now();
+	return {
+		v: 1,
+		kind: 'delete',
+		domain: 'ip-libre',
+		key: '10.0.0.5',
+		chatId: 1,
+		promptMessageId: 77,
+		createdAt: now,
+		expiresAt: now + 300_000,
+		...overrides,
+	};
+}
+
 async function runWebhook(body: unknown, secret: string | undefined = testEnv.WEBHOOK_SECRET) {
 	const request = new IncomingRequest('https://example.com/webhook', {
 		method: 'POST',
@@ -118,6 +134,7 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(updateCells).mockReset();
 		vi.mocked(ensureHeader).mockReset();
 		vi.mocked(insertRow).mockReset();
+		vi.mocked(deleteRow).mockReset();
 		vi.mocked(getFlow).mockReset().mockResolvedValue(null);
 		vi.mocked(putFlow).mockReset();
 		vi.mocked(clearFlow).mockReset();
@@ -686,6 +703,78 @@ describe('telegram inventory bot webhook', () => {
 			expect(insertRow).not.toHaveBeenCalled();
 			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
 			expect(sentTexts()[0]).toBe('Creación cancelada.');
+		});
+	});
+
+	describe('Borrar ip-libre (reached by tapping a row in Listar, no separate Consultar)', () => {
+		it('tapping a listed IP shows the IP itself as text with a Borrar button and Menú row, sending no Google request', async () => {
+			await runWebhook(telegramCallback(111111111, 1, 50, encodeCb(['c', 'f', '10.0.0.5'])));
+
+			expect(calledMethods()).toEqual(['sendMessage', 'answerCallbackQuery']);
+			const body = bodyOf(0);
+			expect(body.text).toBe('10.0.0.5');
+			expect(body.reply_markup.inline_keyboard).toEqual([
+				[{ text: '🗑️ Borrar', callback_data: encodeCb(['b', 'f', '10.0.0.5']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
+			expect(findRowByKey).not.toHaveBeenCalled();
+		});
+
+		it('tapping Borrar edits the message in place into a Confirmar/Cancelar prompt and stores a delete-kind flow, with no deletion yet', async () => {
+			await runWebhook(telegramCallback(111111111, 1, 50, encodeCb(['b', 'f', '10.0.0.5'])));
+
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			const body = bodyOf(0);
+			expect(body.message_id).toBe(50);
+			expect(body.text).toBe('¿Borrar "10.0.0.5" de IPs libres? Esta acción no se puede deshacer.');
+			const buttons = body.reply_markup.inline_keyboard[0];
+			expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
+			expect(putFlow).toHaveBeenCalledWith(
+				testEnv.FLOW_KV,
+				'111111111',
+				expect.objectContaining({ kind: 'delete', domain: 'ip-libre', key: '10.0.0.5' }),
+			);
+			expect(deleteRow).not.toHaveBeenCalled();
+		});
+
+		it('Confirmar re-resolves the row fresh by key and deletes it via deleteRow, never a cached rowNumber', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingDeleteFlow({ key: '10.0.0.5' }));
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 6, row: ['10.0.0.5', '2026-01-01'] });
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+			expect(findRowByKey).toHaveBeenCalledWith(
+				'fake-access-token',
+				testEnv.SHEET_ID,
+				expect.objectContaining({ id: 'ip-libre' }),
+				'10.0.0.5',
+			);
+			expect(deleteRow).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'ip-libre' }), 6);
+			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+			expect(sentTexts()[0]).toContain('10.0.0.5');
+		});
+
+		it('Confirmar reports not-found and does not delete when the row is already gone', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingDeleteFlow({ key: '10.0.0.5' }));
+			vi.mocked(findRowByKey).mockResolvedValue(null);
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+			expect(deleteRow).not.toHaveBeenCalled();
+			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+			expect(bodyOf(0)).toMatchObject({ show_alert: true });
+			expect(bodyOf(0).text).toContain('10.0.0.5');
+		});
+
+		it('Cancelar deletes nothing, clears the flow, and confirms cancellation', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingDeleteFlow());
+
+			await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['x'])));
+
+			expect(deleteRow).not.toHaveBeenCalled();
+			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+			expect(sentTexts()[0]).toBe('Eliminación cancelada.');
 		});
 	});
 

@@ -157,6 +157,34 @@ export async function insertRow(
 	if (!valuesRes.ok) throw new Error(`Failed to write inserted row: ${await valuesRes.text()}`);
 }
 
+/**
+ * Deletes the row at `rowNumber` (1-indexed, header is row 1) via the Sheets
+ * API's structural batchUpdate deleteDimension request -- shifting every row
+ * below it up by one.
+ */
+export async function deleteRow(accessToken: string, sheetId: string, domain: DomainConfig, rowNumber: number): Promise<void> {
+	const numericSheetId = await getSheetNumericId(accessToken, sheetId, domain.tab);
+	const startIndex = rowNumber - 1;
+
+	const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}:batchUpdate`, {
+		method: 'POST',
+		headers: {
+			Authorization: `Bearer ${accessToken}`,
+			'Content-Type': 'application/json',
+		},
+		body: JSON.stringify({
+			requests: [
+				{
+					deleteDimension: {
+						range: { sheetId: numericSheetId, dimension: 'ROWS', startIndex, endIndex: startIndex + 1 },
+					},
+				},
+			],
+		}),
+	});
+	if (!res.ok) throw new Error(`Failed to delete row: ${await res.text()}`);
+}
+
 export async function updateCells(
 	accessToken: string,
 	sheetId: string,

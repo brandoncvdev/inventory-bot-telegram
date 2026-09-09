@@ -1,6 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DOMAINS } from '../src/domains';
-import { ensureHeader, fetchRows, findRowByKey, findRowsByField, getSheetNumericId, insertRow, updateCells } from '../src/sheets';
+import {
+	deleteRow,
+	ensureHeader,
+	fetchRows,
+	findRowByKey,
+	findRowsByField,
+	getSheetNumericId,
+	insertRow,
+	updateCells,
+} from '../src/sheets';
 
 const TOKEN = 'fake-access-token';
 const SHEET_ID = 'test-sheet-id';
@@ -227,6 +236,39 @@ describe('sheets.ts', () => {
 			await expect(insertRow(TOKEN, SHEET_ID, DOMAINS['ip-libre'], 3, ['10.0.0.9', '2026-01-01'])).rejects.toThrow();
 
 			expect(fetchSpy).toHaveBeenCalledTimes(2);
+		});
+	});
+
+	describe('deleteRow', () => {
+		it('resolves the numeric sheetId and deletes the row via batchUpdate deleteDimension', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(jsonResponse({ sheets: [{ properties: { sheetId: 42, title: 'IPs Libres' } }] }))
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			await deleteRow(TOKEN, SHEET_ID, DOMAINS['ip-libre'], 5);
+
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			const [batchUrl, batchInit] = fetchSpy.mock.calls[1];
+			expect(batchUrl).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}:batchUpdate`);
+			expect((batchInit as RequestInit).method).toBe('POST');
+			const body = JSON.parse((batchInit as RequestInit).body as string);
+			expect(body).toEqual({
+				requests: [
+					{
+						deleteDimension: {
+							range: { sheetId: 42, dimension: 'ROWS', startIndex: 4, endIndex: 5 },
+						},
+					},
+				],
+			});
+		});
+
+		it('throws when the structural delete fails', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(jsonResponse({ sheets: [{ properties: { sheetId: 42, title: 'IPs Libres' } }] }))
+				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
+
+			await expect(deleteRow(TOKEN, SHEET_ID, DOMAINS['ip-libre'], 5)).rejects.toThrow();
 		});
 	});
 

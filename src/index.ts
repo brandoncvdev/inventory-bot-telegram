@@ -85,6 +85,41 @@ const TONER_CREAR_IP_PROMPT = 'Escribe la IP de la impresora para registrar una 
 const TONER_LISTAR_PROMPT = 'Escribe la IP de la impresora para ver su historial de tóner:';
 const TONER_INVALID_VALUE = 'Valor inválido. Escribe';
 const LOW_TONER_THRESHOLD = 20;
+const TONER_SEED_CAPTURADO_POR = 'Migración inicial';
+
+// TEMPORARY: real historical readings from the user's legacy spreadsheet
+// (reviewed and approved for this one-time migration), consumed only by
+// /admin_seed_lecturas_toner. Remove alongside that command once the
+// migration is confirmed done. Already correctly split negro-only vs
+// full-color by construction -- no TIPO re-derivation needed here.
+const LECTURAS_TONER_SEED: { ip: string; negro: number; azul?: number; rosa?: number; amarillo?: number; fecha: string }[] = [
+	{ ip: '172.16.1.099', negro: 80, fecha: '2026-09-01' },
+	{ ip: '172.16.1.077', negro: 20, fecha: '2026-09-01' },
+	{ ip: '172.16.1.072', negro: 10, fecha: '2026-09-01' },
+	{ ip: '172.16.1.176', negro: 90, fecha: '2026-09-01' },
+	{ ip: '172.16.1.186', negro: 20, fecha: '2026-09-01' },
+	{ ip: '172.16.1.161', negro: 100, fecha: '2026-09-01' },
+	{ ip: '172.16.1.219', negro: 90, fecha: '2026-09-01' },
+	{ ip: '172.16.1.095', negro: 50, fecha: '2026-09-01' },
+	{ ip: '172.16.1.088', negro: 60, fecha: '2026-09-01' },
+	{ ip: '172.16.1.200', negro: 60, fecha: '2026-09-01' },
+	{ ip: '172.16.1.210', negro: 70, fecha: '2026-09-01' },
+	{ ip: '172.16.1.215', negro: 10, fecha: '2026-09-01' },
+	{ ip: '172.16.1.222', negro: 70, fecha: '2026-09-01' },
+	{ ip: '172.16.1.060', negro: 80, fecha: '2026-09-01' },
+	{ ip: '172.16.1.061', negro: 100, fecha: '2026-09-01' },
+	{ ip: '172.16.1.169', negro: 20, fecha: '2026-09-01' },
+	{ ip: '172.16.1.201', negro: 70, fecha: '2026-09-01' },
+	{ ip: '172.16.1.202', negro: 20, fecha: '2026-09-07' },
+	{ ip: '172.16.1.223', negro: 100, fecha: '2026-09-01' },
+	{ ip: '172.16.1.028', negro: 92, azul: 32, rosa: 27, amarillo: 93, fecha: '2026-08-10' },
+	{ ip: '172.16.1.086', negro: 96, azul: 37, rosa: 87, amarillo: 91, fecha: '2026-08-10' },
+	{ ip: '172.16.1.218', negro: 90, azul: 30, rosa: 30, amarillo: 75, fecha: '2026-08-10' },
+	{ ip: '172.16.1.203', negro: 47, azul: 79, rosa: 1, amarillo: 83, fecha: '2026-08-10' },
+	{ ip: '172.16.1.044', negro: 91, azul: 91, rosa: 99, amarillo: 93, fecha: '2026-08-10' },
+	{ ip: '172.16.1.170', negro: 10, azul: 90, rosa: 80, amarillo: 75, fecha: '2026-08-10' },
+	{ ip: '172.16.1.220', negro: 15, azul: 80, rosa: 99, amarillo: 55, fecha: '2026-08-10' },
+];
 
 // TEMPORARY: real production data from the user's legacy spreadsheet
 // (reviewed and approved for this one-time migration), consumed only by
@@ -1080,6 +1115,36 @@ export default {
 					const notFoundText =
 						notFound.length > 0 ? `\nNo encontré ${notFound.length} IP(s), revísalas manualmente:\n${notFound.join('\n')}` : '';
 					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${summary}${notFoundText}`);
+				}
+			} else if (command === '/admin_seed_lecturas_toner') {
+				// TEMPORARY: one-time data migration. Writes each historical reading
+				// below (extracted from the user's legacy spreadsheet, already
+				// correctly split negro-only vs full-color) via logTonerReading,
+				// tagged as "Migración inicial" rather than a real user. Does not
+				// re-derive or validate TIPO -- the rows are written as given.
+				// Remove this branch once the migration is confirmed done.
+				if (!hasRole(role, 'admin')) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				} else {
+					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+					let writtenCount = 0;
+					let failedCount = 0;
+
+					for (const reading of LECTURAS_TONER_SEED) {
+						try {
+							await logTonerReading(accessToken, env.SHEET_ID, { ...reading, capturadoPor: TONER_SEED_CAPTURADO_POR });
+							writtenCount++;
+						} catch (err) {
+							console.error('Failed to seed toner reading:', reading.ip, err);
+							failedCount++;
+						}
+					}
+
+					await sendMessage(
+						env.TELEGRAM_BOT_TOKEN,
+						chatId,
+						`Escribí ${writtenCount} lectura(s) de tóner.${failedCount > 0 ? ` Fallaron ${failedCount}.` : ''}`,
+					);
 				}
 			} else if (command === '/nt') {
 				await handleTonerCrearPrompt(env, userId, chatId, role);

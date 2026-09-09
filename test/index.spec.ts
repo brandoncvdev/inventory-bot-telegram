@@ -1014,6 +1014,51 @@ describe('telegram inventory bot webhook', () => {
 		});
 	});
 
+	describe('/admin_seed_lecturas_toner (temporary, one-time data migration)', () => {
+		it('writes every historical reading via logTonerReading, tagged "Migración inicial", and reports the count', async () => {
+			await runWebhook(telegramUpdate(111111111, 1, '/admin_seed_lecturas_toner'));
+
+			// 19 negro-only + 7 color readings from the brief.
+			expect(logTonerReading).toHaveBeenCalledTimes(26);
+			expect(logTonerReading).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
+				ip: '172.16.1.099',
+				negro: 80,
+				fecha: '2026-09-01',
+				capturadoPor: 'Migración inicial',
+			});
+			expect(logTonerReading).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
+				ip: '172.16.1.028',
+				negro: 92,
+				azul: 32,
+				rosa: 27,
+				amarillo: 93,
+				fecha: '2026-08-10',
+				capturadoPor: 'Migración inicial',
+			});
+			expect(sentTexts()[0]).toContain('26');
+		});
+
+		it('reports failures instead of throwing when one row fails to write', async () => {
+			vi.mocked(logTonerReading)
+				.mockResolvedValueOnce(undefined)
+				.mockRejectedValueOnce(new Error('append failed'))
+				.mockResolvedValue(undefined);
+			vi.spyOn(console, 'error').mockImplementation(() => {});
+
+			await runWebhook(telegramUpdate(111111111, 1, '/admin_seed_lecturas_toner'));
+
+			expect(sentTexts()[0]).toContain('25');
+			expect(sentTexts()[0]).toContain('1');
+		});
+
+		it('requires admin', async () => {
+			await runWebhook(telegramUpdate(222222222, 1, '/admin_seed_lecturas_toner'), undefined, envWithRoles('222222222:editor'));
+
+			expect(logTonerReading).not.toHaveBeenCalled();
+			expect(sentTexts()).toEqual(['No tenés permiso para esa acción.']);
+		});
+	});
+
 	// Lecturas de Tóner ("t" for "tóner") is deliberately NOT a DomainConfig:
 	// it's an append-only history log (multiple rows per printer, no single-key
 	// row to edit/delete), so it doesn't fit the equipo/servidor/ip-libre

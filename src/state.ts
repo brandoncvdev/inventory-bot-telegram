@@ -1,7 +1,14 @@
 import type { DomainId } from './domains';
 
-/** Which guided flow is in flight: editing a field, creating a new ip-libre row, or deleting one. */
-export type FlowKind = 'edit' | 'create' | 'delete';
+/**
+ * Which guided flow is in flight: editing a field, creating a new ip-libre
+ * row, deleting one, or capturing a new toner reading ('toner' -- see
+ * tonerStage/tonerTipo below).
+ */
+export type FlowKind = 'edit' | 'create' | 'delete' | 'toner';
+
+/** Which step of the toner Crear flow is in progress (kind 'toner' only). */
+export type TonerStage = 'ip' | 'values';
 
 /**
  * KV-backed guided flow state (edit/create/delete), one active flow per user.
@@ -20,8 +27,17 @@ export interface FlowState {
 	fieldId?: string;
 	chatId: number;
 	promptMessageId: number;
-	/** 'edit': the new field value. 'create': the new IP, once validated. */
+	/**
+	 * 'edit': the new field value. 'create': the new IP, once validated.
+	 * 'toner' (stage 'values' only): the raw, already-validated reply text
+	 * (e.g. "80" or "80 30 20 90"), re-parsed at confirm time.
+	 */
 	value?: string;
+	/** 'toner' only: which step of the Crear flow is in progress. */
+	tonerStage?: TonerStage;
+	/** 'toner' only: the printer's TIPO, resolved once at the 'ip' step and
+	 * carried forward so 'values' knows how many numbers to expect. */
+	tonerTipo?: 'B/N' | 'COLOR';
 	createdAt: number;
 	expiresAt: number;
 }

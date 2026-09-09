@@ -14,6 +14,7 @@ import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type Do
 import { findInsertionIndex, isValidIpv4 } from './ip';
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
+import { findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
 import {
 	answerCallbackQuery,
 	button,
@@ -22,6 +23,7 @@ import {
 	encodeCb,
 	keyboard,
 	sendMessage,
+	type InlineKeyboardButton,
 	type InlineKeyboardMarkup,
 } from './telegram';
 import { clearFlow, getFlow, putFlow, type FlowKind, type FlowState } from './state';
@@ -74,6 +76,16 @@ const ACTION_ROLE: Record<ActionId, Role> = {
 
 const MENU_PROMPT = 'Elige un tipo de registro:';
 
+// Lecturas de Tóner is deliberately NOT a DomainConfig (see the big comment
+// on the handlers below) -- 't' ("tóner") is its callback-data/alias letter,
+// chosen and wired by hand alongside DOMAINS rather than inside it.
+const TONER_LETTER = 't';
+const TONER_LABEL = 'Lecturas de Tóner';
+const TONER_CREAR_IP_PROMPT = 'Escribe la IP de la impresora para registrar una lectura de tóner:';
+const TONER_LISTAR_PROMPT = 'Escribe la IP de la impresora para ver su historial de tóner:';
+const TONER_INVALID_VALUE = 'Valor inválido. Escribe';
+const LOW_TONER_THRESHOLD = 20;
+
 // TEMPORARY: real production data from the user's legacy spreadsheet
 // (reviewed and approved for this one-time migration), consumed only by
 // /admin_seed_impresora_tipo. Remove alongside that command once the
@@ -117,8 +129,21 @@ function chunk<T>(items: T[], size: number): T[][] {
 }
 
 function domainMenuKeyboard(): InlineKeyboardMarkup {
-	const buttons = Object.values(DOMAINS).map((d) => button(d.label, encodeCb(['d', d.letter])));
+	const buttons = [
+		...Object.values(DOMAINS).map((d) => button(d.label, encodeCb(['d', d.letter]))),
+		button(TONER_LABEL, encodeCb(['d', TONER_LETTER])),
+	];
 	return keyboard(chunk(buttons, 2));
+}
+
+// Lecturas de Tóner's own action selector, hand-rolled the same way
+// actionMenuKeyboard is for a real DomainConfig (role-filtered Listar/Crear,
+// chunked 2 per row, Menú row appended) since it isn't one.
+function tonerActionMenuKeyboard(role: Role): InlineKeyboardMarkup {
+	const buttons: InlineKeyboardButton[] = [];
+	if (hasRole(role, ACTION_ROLE.listar)) buttons.push(button('Listar', encodeCb(['tl'])));
+	if (hasRole(role, ACTION_ROLE.crear)) buttons.push(button('Crear', encodeCb(['tc'])));
+	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
 }
 
 // Appended to end states (a card, a list, a not-found reply) so the user can
@@ -292,7 +317,7 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 }
 
 function cancelMessageFor(kind: FlowKind | undefined): string {
-	if (kind === 'create') return 'Creación cancelada.';
+	if (kind === 'create' || kind === 'toner') return 'Creación cancelada.';
 	if (kind === 'delete') return 'Eliminación cancelada.';
 	return 'Edición cancelada.';
 }
@@ -351,6 +376,120 @@ async function handleCrearReply(env: Env, userId: string, chatId: number, flow: 
 	});
 }
 
+// Lecturas de Tóner's Crear is a 3-step guided flow (kind 'toner'):
+//   1. force_reply for the printer's IP (tonerStage 'ip')
+//   2. found in Impresora -> force_reply for its value(s) (tonerStage 'values') --
+//      one NEGRO-only prompt for B/N (or unset, treated the same as B/N since
+//      the TIPO seed may not have reached every printer yet), or one
+//      space-separated NEGRO AZUL ROSA AMARILLO prompt for COLOR. A single
+//      combined prompt (rather than 4 sequential ones) keeps this flow the
+//      same shape (one FlowState, one 'value' string) as edit/create.
+//   3. Confirmar/Cancelar, same as every other guided flow.
+async function handleTonerCrearPrompt(env: Env, userId: string, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, TONER_CREAR_IP_PROMPT, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'toner',
+		// The flow concerns a specific Impresora row (key = its IP) -- 'impresora'
+		// is the correct domain here, same semantics as an edit/delete flow's key.
+		domain: 'impresora',
+		key: '',
+		tonerStage: 'ip',
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string, role: Role): Promise<void> {
+	// Defense in depth, same reasoning as the create-kind re-check above.
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const ip = text.trim();
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const found = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+
+	if (!found) {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré una impresora con IP "${ip}".`);
+		return;
+	}
+
+	const tipoIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
+	// Unset/anything but "COLOR" is treated as B/N -- the TIPO seed may not
+	// have reached every printer yet, and defaulting to the smaller prompt
+	// (NEGRO only) is the safe fallback.
+	const tonerTipo: 'B/N' | 'COLOR' = (found.row[tipoIndex] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
+
+	const promptText =
+		tonerTipo === 'COLOR' ? 'Escribe NEGRO AZUL ROSA AMARILLO (0-100, separados por espacio):' : 'Escribe el valor de NEGRO (0-100):';
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, promptText, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const nextFlow: FlowState = {
+		v: 1,
+		kind: 'toner',
+		domain: 'impresora',
+		key: ip,
+		tonerStage: 'values',
+		tonerTipo,
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, nextFlow);
+}
+
+/** Parses+validates the values reply: 1 integer (B/N) or 4 space-separated
+ * integers (COLOR), each 0-100. Returns null (reject, no write, no flow
+ * change) on any shape or range violation. */
+function parseTonerValues(text: string, tonerTipo: 'B/N' | 'COLOR'): number[] | null {
+	const parts = text.trim().split(/\s+/);
+	const expectedCount = tonerTipo === 'COLOR' ? 4 : 1;
+	if (parts.length !== expectedCount) return null;
+
+	const numbers = parts.map(Number);
+	if (numbers.some((n) => !Number.isInteger(n) || n < 0 || n > 100)) return null;
+
+	return numbers;
+}
+
+async function handleTonerValuesReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const tonerTipo = flow.tonerTipo!;
+	const numbers = parseTonerValues(text, tonerTipo);
+
+	if (!numbers) {
+		const expectedLabel = tonerTipo === 'COLOR' ? 'NEGRO AZUL ROSA AMARILLO' : 'NEGRO';
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${TONER_INVALID_VALUE} ${expectedLabel} como entero(s) entre 0 y 100.`);
+		return;
+	}
+
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: text.trim() });
+
+	const [negro, azul, rosa, amarillo] = numbers;
+	const lines = [`NEGRO: ${negro}%`];
+	if (tonerTipo === 'COLOR') lines.push(`AZUL: ${azul}%`, `ROSA: ${rosa}%`, `AMARILLO: ${amarillo}%`);
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Registrar esta lectura para ${flow.key}?\n${lines.join('\n')}`, {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+	});
+}
+
 async function handleFlowReply(env: Env, userId: string, chatId: number, message: any, role: Role): Promise<void> {
 	const flow = await getFlow(env.FLOW_KV, userId);
 	if (!flow) {
@@ -378,6 +517,20 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 			return;
 		}
 		await handleCrearReply(env, userId, chatId, flow, message.text as string);
+		return;
+	}
+
+	if (flow.kind === 'toner') {
+		if (flow.tonerStage === 'ip') {
+			await handleTonerIpReply(env, userId, chatId, flow, message.text as string, role);
+		} else {
+			// Defense in depth, same reasoning as the create-kind re-check above.
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				return;
+			}
+			await handleTonerValuesReply(env, userId, chatId, flow, message.text as string);
+		}
 		return;
 	}
 
@@ -415,6 +568,53 @@ async function handleConfirmCreate(env: Env, userId: string, chatId: number, flo
 	return undefined;
 }
 
+async function handleConfirmToner(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
+	const ip = flow.key;
+	const tonerTipo = flow.tonerTipo!;
+	const [negro, azul, rosa, amarillo] = flow.value!.trim().split(/\s+/).map(Number);
+	const isColor = tonerTipo === 'COLOR';
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	// This append IS the primary write (see toner.ts's logTonerReading doc
+	// comment) -- unlike logAction, it's never wrapped/swallowed: a failure
+	// here throws and is reported to the user via the caller's GENERIC_ERROR
+	// alert, same as any other failed write in this file.
+	await logTonerReading(accessToken, env.SHEET_ID, {
+		ip,
+		negro,
+		azul: isColor ? azul : undefined,
+		rosa: isColor ? rosa : undefined,
+		amarillo: isColor ? amarillo : undefined,
+		capturadoPor: userLabel,
+	});
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'crear',
+		domain: 'lectura-toner',
+		key: ip,
+		detail: flow.value!,
+	});
+	await clearFlow(env.FLOW_KV, userId);
+
+	const warnings: string[] = [];
+	const maybeWarn = (label: string, value: number | undefined) => {
+		if (value !== undefined && isLowToner(value, LOW_TONER_THRESHOLD)) {
+			warnings.push(`⚠️ ${label} está en ${value}%, por debajo del umbral.`);
+		}
+	};
+	maybeWarn('Negro', negro);
+	if (isColor) {
+		maybeWarn('Azul', azul);
+		maybeWarn('Rosa', rosa);
+		maybeWarn('Amarillo', amarillo);
+	}
+
+	const base = `Registré la lectura de tóner de ${ip}.`;
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, warnings.length > 0 ? `${base}\n${warnings.join('\n')}` : base);
+	return undefined;
+}
+
 async function handleConfirmDelete(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
 	const domain = DOMAINS[flow.domain];
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
@@ -445,13 +645,16 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 		return { text: EDIT_EXPIRED, show_alert: true };
 	}
 
-	// Defense in depth: 'y'/'x' serve edit/create/delete alike via this one
-	// shared confirm handler, reached from several entry points that already
-	// checked role on the way in (kind f/v for edit, the Crear prompt for
-	// create, kind b for delete). Never trust that the entry point checked
-	// correctly -- re-derive the required role from flow.kind here too, right
-	// before the real Sheets write happens.
-	const requiredRole: Role = flow.kind === 'delete' ? 'admin' : ACTION_ROLE[flow.kind === 'create' ? 'crear' : 'editar'];
+	// Defense in depth: 'y'/'x' serve edit/create/delete/toner alike via this
+	// one shared confirm handler, reached from several entry points that
+	// already checked role on the way in (kind f/v for edit, the Crear prompt
+	// for create/toner, kind b for delete). Never trust that the entry point
+	// checked correctly -- re-derive the required role from flow.kind here
+	// too, right before the real Sheets write happens.
+	let requiredRole: Role;
+	if (flow.kind === 'delete') requiredRole = 'admin';
+	else if (flow.kind === 'create' || flow.kind === 'toner') requiredRole = ACTION_ROLE.crear;
+	else requiredRole = ACTION_ROLE.editar;
 	if (!hasRole(role, requiredRole)) {
 		return insufficientRoleAlert();
 	}
@@ -461,6 +664,9 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	}
 	if (flow.kind === 'delete') {
 		return handleConfirmDelete(env, userId, chatId, flow, userLabel);
+	}
+	if (flow.kind === 'toner') {
+		return handleConfirmToner(env, userId, chatId, flow, userLabel);
 	}
 
 	const domain = DOMAINS[flow.domain];
@@ -527,6 +733,64 @@ async function buildListarPage(env: Env, domain: DomainConfig, page: number): Pr
 	if (currentPage < totalPages - 1) navRow.push(button('⏭', encodeCb(['l', domain.letter, String(totalPages)])));
 
 	return { text, markup: keyboard([...rowButtons, ...(navRow.length > 0 ? [navRow] : []), menuButtonRow()]) };
+}
+
+function tonerLineLabel(row: string[]): string {
+	const [fecha, , negro, azul, rosa, amarillo] = row;
+	const parts = [`NEGRO ${negro}%`];
+	if (azul) parts.push(`AZUL ${azul}%`);
+	if (rosa) parts.push(`ROSA ${rosa}%`);
+	if (amarillo) parts.push(`AMARILLO ${amarillo}%`);
+	return `${fecha} — ${parts.join(', ')}`;
+}
+
+// Lecturas de Tóner's Listar is per-printer (filtered by IP), not a listing
+// of every row in the tab -- so it can't reuse buildListarPage's generic
+// fetchRows(domain) as-is. Same 10/page + ⏮◀▶⏭ + menuButtonRow() shape,
+// but each entry renders as a plain text line (there's no per-reading detail
+// screen to tap into -- it's a history log, not an editable row) and the
+// page/nav callback carries the IP alongside the page number (kind 'tp').
+async function buildTonerListarPage(env: Env, ip: string, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const chronological = await findTonerReadingsByIp(accessToken, env.SHEET_ID, ip);
+	const mostRecentFirst = [...chronological].reverse();
+
+	const totalPages = Math.max(1, Math.ceil(mostRecentFirst.length / PAGE_SIZE));
+	const currentPage = Math.min(Math.max(page, 1), totalPages);
+	const start = (currentPage - 1) * PAGE_SIZE;
+	const pageRows = mostRecentFirst.slice(start, start + PAGE_SIZE);
+
+	const header =
+		pageRows.length > 0 ? `Lecturas de tóner de ${ip} — página ${currentPage} de ${totalPages}` : `No hay lecturas de tóner para "${ip}".`;
+	const text = [header, ...pageRows.map(tonerLineLabel)].join('\n');
+
+	const navRow = [];
+	if (currentPage > 2) navRow.push(button('⏮', encodeCb(['tp', ip, '1'])));
+	if (currentPage > 1) navRow.push(button('◀', encodeCb(['tp', ip, String(currentPage - 1)])));
+	if (currentPage < totalPages) navRow.push(button('▶', encodeCb(['tp', ip, String(currentPage + 1)])));
+	if (currentPage < totalPages - 1) navRow.push(button('⏭', encodeCb(['tp', ip, String(totalPages)])));
+
+	return { text, markup: keyboard([...(navRow.length > 0 ? [navRow] : []), menuButtonRow()]) };
+}
+
+async function handleTonerListarPrompt(env: Env, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.listar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, TONER_LISTAR_PROMPT, { reply_markup: { force_reply: true } });
+}
+
+// No FlowState here, on purpose: like consultar's reply-to-prompt handling,
+// this is a read-only query answered by matching the literal prompt text on
+// message.reply_to_message -- it never needs KV state or a Confirmar step.
+async function handleTonerListarReply(env: Env, chatId: number, ip: string, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.listar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+	const { text, markup } = await buildTonerListarPage(env, ip, 1);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
 }
 
 async function handleListar(env: Env, chatId: number, domain: DomainConfig) {
@@ -617,6 +881,28 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué quieres hacer con ${domain.label.toLowerCase()}?`, {
 				reply_markup: actionMenuKeyboard(domain, role),
 			});
+		} else if (kind === 'd' && letter === TONER_LETTER) {
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué quieres hacer con ${TONER_LABEL.toLowerCase()}?`, {
+				reply_markup: tonerActionMenuKeyboard(role),
+			});
+		} else if (kind === 'tc') {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleTonerCrearPrompt(env, userId, chatId, role);
+			}
+		} else if (kind === 'tl') {
+			if (!hasRole(role, ACTION_ROLE.listar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleTonerListarPrompt(env, chatId, role);
+			}
+		} else if (kind === 'tp' && rest[0]) {
+			// rest here is [ip, page] -- 'tp' has no domain letter, so `letter`
+			// itself holds the ip and rest[0] the page (decodeCb's 2nd part).
+			const page = Number(rest[0]) || 1;
+			const { text, markup } = await buildTonerListarPage(env, letter!, page);
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 		} else if (kind === 'm') {
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 		} else if (kind === 'v' && domain && rest[0]) {
@@ -686,12 +972,19 @@ export default {
 
 		if (message.reply_to_message) {
 			const consultarDomain = CONSULTAR_PROMPT_DOMAIN[message.reply_to_message.text ?? ''];
+			const isTonerListarPrompt = message.reply_to_message.text === TONER_LISTAR_PROMPT;
 			try {
 				if (consultarDomain) {
 					if (isCancelWord(message.text)) {
 						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.');
 					} else {
 						await handleConsultar(env, chatId, consultarDomain, message.text.trim(), role);
+					}
+				} else if (isTonerListarPrompt) {
+					if (isCancelWord(message.text)) {
+						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.');
+					} else {
+						await handleTonerListarReply(env, chatId, message.text.trim(), role);
 					}
 				} else {
 					await handleFlowReply(env, userId, chatId, message, role);
@@ -788,6 +1081,10 @@ export default {
 						notFound.length > 0 ? `\nNo encontré ${notFound.length} IP(s), revísalas manualmente:\n${notFound.join('\n')}` : '';
 					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${summary}${notFoundText}`);
 				}
+			} else if (command === '/nt') {
+				await handleTonerCrearPrompt(env, userId, chatId, role);
+			} else if (command === '/lt') {
+				await handleTonerListarPrompt(env, chatId, role);
 			} else if (command === '/menu') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 			} else if (command === '/consultar' || command === '/editar') {

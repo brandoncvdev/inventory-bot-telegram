@@ -895,6 +895,40 @@ describe('telegram inventory bot webhook', () => {
 		});
 	});
 
+	describe('/admin_fix_impresora_tipo_header (temporary, to be removed once confirmed)', () => {
+		it('reports and does not write when the header already matches', async () => {
+			vi.mocked(ensureHeader).mockResolvedValue({ before: 'TIPO', wrote: false });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_impresora_tipo_header'));
+
+			expect(ensureHeader).toHaveBeenCalledWith(
+				'fake-access-token',
+				testEnv.SHEET_ID,
+				expect.objectContaining({ id: 'impresora' }),
+				'tipo',
+			);
+			expect(calledMethods()).toEqual(['sendMessage']);
+			expect(bodyOf(0).text).toContain('Ya existía');
+		});
+
+		it('writes the header when missing and reports what it did', async () => {
+			vi.mocked(ensureHeader).mockResolvedValue({ before: '', wrote: true });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_impresora_tipo_header'));
+
+			expect(calledMethods()).toEqual(['sendMessage']);
+			expect(bodyOf(0).text).toContain('No existía');
+			expect(bodyOf(0).text).toContain('la creé');
+		});
+
+		it('requires admin, same as the other /admin_fix_* commands', async () => {
+			await runWebhook(telegramUpdate(222222222, 1, '/admin_fix_impresora_tipo_header'), undefined, envWithRoles('222222222:editor'));
+
+			expect(ensureHeader).not.toHaveBeenCalled();
+			expect(sentTexts()).toEqual(['No tenés permiso para esa acción.']);
+		});
+	});
+
 	describe('/menu', () => {
 		it('replies with a 2-column domain-selector keyboard (including IP Libre) and fetches no Google access token', async () => {
 			await runWebhook(telegramUpdate(111111111, 1, '/menu'));

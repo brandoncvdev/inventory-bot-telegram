@@ -707,6 +707,23 @@ export default {
 							: `Ya existía: "${result.before}". No toqué nada.`,
 					);
 				}
+			} else if (command === '/admin_fix_impresora_tipo_header') {
+				// TEMPORARY: confirms/creates the new "TIPO" header in Impresoras
+				// (does not exist in the live sheet yet). Remove this branch once
+				// confirmed (see ensureHeader and /admin_fix_servidor_header above).
+				if (!hasRole(role, 'admin')) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				} else {
+					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+					const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS.impresora, 'tipo');
+					await sendMessage(
+						env.TELEGRAM_BOT_TOKEN,
+						chatId,
+						result.wrote
+							? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "TIPO" en H1 de Impresoras.`
+							: `Ya existía: "${result.before}". No toqué nada.`,
+					);
+				}
 			} else if (command === '/menu') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 			} else if (command === '/consultar' || command === '/editar') {

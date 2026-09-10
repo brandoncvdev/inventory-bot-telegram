@@ -4,6 +4,7 @@ import {
 	ensureReportesSheet,
 	findAllReports,
 	findOpenTintaReportsByIp,
+	getReporteRow,
 	recordEntrega,
 	recordLevantamiento,
 	type CreateTintaReportEntry,
@@ -281,6 +282,28 @@ describe('reportes.ts', () => {
 				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
 
 			await expect(recordEntrega(TOKEN, SHEET_ID, 2, { fecha: '2026-09-06' })).rejects.toThrow();
+		});
+	});
+
+	describe('getReporteRow', () => {
+		it('returns the row at the given rowNumber', async () => {
+			fetchSpy.mockResolvedValue(
+				valuesResponse([
+					HEADER,
+					['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'esperando entrega', '2026-09-02', 'PROV-1', '', ''],
+				]),
+			);
+
+			const found = await getReporteRow(TOKEN, SHEET_ID, 2);
+
+			expect(found?.rowNumber).toBe(2);
+			expect(found?.row[7]).toBe('PROV-1');
+		});
+
+		it('returns undefined when no row exists at that rowNumber', async () => {
+			fetchSpy.mockResolvedValue(valuesResponse([HEADER]));
+
+			expect(await getReporteRow(TOKEN, SHEET_ID, 5)).toBeUndefined();
 		});
 	});
 

@@ -8,6 +8,15 @@ import { encodeCb } from '../src/telegram';
 import { clearFlow, getFlow, putFlow, type FlowState } from '../src/state';
 import { logAction } from '../src/audit';
 import { findTonerReadingsByIp, logTonerReading } from '../src/toner';
+import { addStockUnit, consumeStockUnit, countAvailable, findAllStockUnits } from '../src/stock';
+import {
+	createTintaReport,
+	findAllReports,
+	findOpenTintaReportsByIp,
+	getReporteRow,
+	recordEntrega,
+	recordLevantamiento,
+} from '../src/reportes';
 
 vi.mock('../src/google-auth', () => ({
 	getGoogleAccessToken: vi.fn(),
@@ -39,6 +48,22 @@ vi.mock('../src/state', () => ({
 	getFlow: vi.fn(),
 	putFlow: vi.fn(),
 	clearFlow: vi.fn(),
+}));
+
+vi.mock('../src/stock', () => ({
+	addStockUnit: vi.fn(),
+	countAvailable: vi.fn(),
+	consumeStockUnit: vi.fn(),
+	findAllStockUnits: vi.fn(),
+}));
+
+vi.mock('../src/reportes', () => ({
+	createTintaReport: vi.fn(),
+	findOpenTintaReportsByIp: vi.fn(),
+	recordLevantamiento: vi.fn(),
+	recordEntrega: vi.fn(),
+	findAllReports: vi.fn(),
+	getReporteRow: vi.fn(),
 }));
 
 const IncomingRequest = Request<unknown, IncomingRequestCfProperties>;
@@ -164,6 +189,39 @@ function pendingDeleteFlow(overrides: Partial<FlowState> = {}): FlowState {
 	};
 }
 
+function pendingStockFlow(overrides: Partial<FlowState> = {}): FlowState {
+	const now = Date.now();
+	return {
+		v: 1,
+		kind: 'stock',
+		domain: 'impresora',
+		key: '',
+		chatId: 1,
+		promptMessageId: 601,
+		createdAt: now,
+		expiresAt: now + 300_000,
+		...overrides,
+	};
+}
+
+function pendingReporteFlow(overrides: Partial<FlowState> = {}): FlowState {
+	const now = Date.now();
+	return {
+		v: 1,
+		kind: 'reporte',
+		domain: 'impresora',
+		key: '172.16.1.028',
+		reporteStage: 'levantamiento',
+		reporteRowNumber: 5,
+		reporteColor: 'negro',
+		chatId: 1,
+		promptMessageId: 701,
+		createdAt: now,
+		expiresAt: now + 300_000,
+		...overrides,
+	};
+}
+
 async function runWebhook(body: unknown, secret: string | undefined = testEnv.WEBHOOK_SECRET, env: Env = testEnv) {
 	const request = new IncomingRequest('https://example.com/webhook', {
 		method: 'POST',
@@ -201,6 +259,16 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(logAction).mockReset().mockResolvedValue(undefined);
 		vi.mocked(logTonerReading).mockReset().mockResolvedValue(undefined);
 		vi.mocked(findTonerReadingsByIp).mockReset().mockResolvedValue([]);
+		vi.mocked(addStockUnit).mockReset().mockResolvedValue(undefined);
+		vi.mocked(countAvailable).mockReset().mockResolvedValue({ total: 0, fromThisIp: undefined, hasAnyRecord: false });
+		vi.mocked(consumeStockUnit).mockReset().mockResolvedValue(true);
+		vi.mocked(findAllStockUnits).mockReset().mockResolvedValue([]);
+		vi.mocked(createTintaReport).mockReset().mockResolvedValue({ rowNumber: 2, row: [] });
+		vi.mocked(findOpenTintaReportsByIp).mockReset().mockResolvedValue([]);
+		vi.mocked(recordLevantamiento).mockReset().mockResolvedValue(undefined);
+		vi.mocked(recordEntrega).mockReset().mockResolvedValue(undefined);
+		vi.mocked(findAllReports).mockReset().mockResolvedValue([]);
+		vi.mocked(getReporteRow).mockReset().mockResolvedValue(undefined);
 		fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ok: true }));
 	});
 
@@ -1393,6 +1461,133 @@ describe('telegram inventory bot webhook', () => {
 				expect(bodyOf(0)).toMatchObject({ show_alert: true });
 				expect(clearFlow).not.toHaveBeenCalled();
 			});
+
+			describe('low-stock follow-up (Stock de Consumibles wiring)', () => {
+				function printerRowWithModelo(modelo: string) {
+					return DOMAINS.impresora.fields.map((f) => (f.id === 'modelo' ? modelo : f.id === 'ip' ? '172.16.1.099' : 'x'));
+				}
+
+				it('sends only the informational warning (no follow-up) when no stock rows exist for the modelo+color at all', async () => {
+					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
+					vi.mocked(countAvailable).mockResolvedValue({ total: 0, fromThisIp: undefined, hasAnyRecord: false });
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+					expect(calledMethods()).toEqual(['sendMessage', 'answerCallbackQuery']);
+					expect(sentTexts()[0]).toContain('⚠️');
+				});
+
+				it("looks up stock keyed by the printer's MODELO and the flagged color", async () => {
+					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+					expect(countAvailable).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, 'HP-2055', 'negro', '172.16.1.099');
+				});
+
+				it('sends a follow-up message with Pedir/Usar buttons when at least one stock row exists, even if total=0', async () => {
+					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
+					vi.mocked(countAvailable).mockResolvedValue({ total: 0, fromThisIp: undefined, hasAnyRecord: true });
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+					expect(calledMethods()).toEqual(['sendMessage', 'sendMessage', 'answerCallbackQuery']);
+					expect(sentTexts()[1]).toContain('0');
+					const buttons = bodyOf(1).reply_markup.inline_keyboard.flat();
+					expect(buttons.map((b: { text: string }) => b.text)).toEqual(
+						expect.arrayContaining(['Pedir al proveedor', 'Ya tengo stock, no hace falta pedir']),
+					);
+				});
+
+				it('the follow-up mentions the available count and calls out when a unit originated for this exact printer', async () => {
+					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
+					vi.mocked(countAvailable).mockResolvedValue({
+						total: 2,
+						fromThisIp: { rowNumber: 4, row: ['2026-09-01', 'HP-2055', 'negro', '172.16.1.099', '', 'disponible', '', ''] },
+						hasAnyRecord: true,
+					});
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+					const followUp = sentTexts()[1];
+					expect(followUp).toContain('2');
+					expect(followUp).toContain('172.16.1.099');
+				});
+
+				it('never sends a follow-up when no value was actually low', async () => {
+					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '80' }));
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
+					vi.mocked(countAvailable).mockResolvedValue({ total: 5, fromThisIp: undefined, hasAnyRecord: true });
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+					expect(calledMethods()).toEqual(['sendMessage', 'answerCallbackQuery']);
+					expect(countAvailable).not.toHaveBeenCalled();
+				});
+
+				it('tapping "Pedir al proveedor" creates a tinta report for this printer/model/color and confirms', async () => {
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['sp', 'negro', '172.16.1.099']), { first_name: 'Ana' }));
+
+					expect(createTintaReport).toHaveBeenCalledWith(
+						'fake-access-token',
+						testEnv.SHEET_ID,
+						expect.objectContaining({ ip: '172.16.1.099', modelo: 'HP-2055', color: 'negro' }),
+					);
+					expect(logAction).toHaveBeenCalledWith(
+						'fake-access-token',
+						testEnv.SHEET_ID,
+						expect.objectContaining({ action: 'crear', domain: 'reportes' }),
+					);
+					expect(sentTexts()[0]).toContain('172.16.1.099');
+				});
+
+				it('a viewer tapping "Pedir al proveedor" gets an insufficient-role alert and no report is created', async () => {
+					await runWebhook(
+						telegramCallback(333333333, 1, 60, encodeCb(['sp', 'negro', '172.16.1.099'])),
+						undefined,
+						envWithRoles('333333333:viewer'),
+					);
+
+					expect(createTintaReport).not.toHaveBeenCalled();
+					expect(bodyOf(0)).toMatchObject({ show_alert: true });
+				});
+
+				it('tapping "Ya tengo stock" consumes one unit for this printer/model/color and confirms', async () => {
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
+					vi.mocked(consumeStockUnit).mockResolvedValue(true);
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['su', 'negro', '172.16.1.099'])));
+
+					expect(consumeStockUnit).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, 'HP-2055', 'negro', '172.16.1.099');
+					expect(sentTexts()[0]).not.toContain('No había');
+				});
+
+				it('tapping "Ya tengo stock" when nothing is actually available (race) tells the user clearly, not a silent success', async () => {
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
+					vi.mocked(consumeStockUnit).mockResolvedValue(false);
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['su', 'negro', '172.16.1.099'])));
+
+					expect(sentTexts()[0]).toContain('No había');
+				});
+
+				it('a viewer tapping "Ya tengo stock" gets an insufficient-role alert and nothing is consumed', async () => {
+					await runWebhook(
+						telegramCallback(333333333, 1, 60, encodeCb(['su', 'negro', '172.16.1.099'])),
+						undefined,
+						envWithRoles('333333333:viewer'),
+					);
+
+					expect(consumeStockUnit).not.toHaveBeenCalled();
+					expect(bodyOf(0)).toMatchObject({ show_alert: true });
+				});
+			});
 		});
 
 		describe('Listar', () => {
@@ -1482,8 +1677,446 @@ describe('telegram inventory bot webhook', () => {
 		});
 	});
 
+	describe('Stock de Consumibles', () => {
+		it('the domain menu includes a "Stock de Consumibles" button', async () => {
+			await runWebhook(telegramUpdate(111111111, 1, '/menu'));
+
+			const rows = bodyOf(0).reply_markup.inline_keyboard;
+			expect(rows.flat()).toContainEqual({ text: 'Stock de Consumibles', callback_data: encodeCb(['d', 'k']) });
+		});
+
+		it('tapping it opens a 2-action selector (Listar/Agregar stock), fetching no token', async () => {
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['d', 'k'])));
+
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
+				[
+					{ text: 'Listar', callback_data: encodeCb(['kl']) },
+					{ text: 'Agregar stock', callback_data: encodeCb(['kg']) },
+				],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
+		});
+
+		it('a viewer only sees Listar, not Agregar stock', async () => {
+			await runWebhook(telegramCallback(333333333, 1, 77, encodeCb(['d', 'k'])), undefined, envWithRoles('333333333:viewer'));
+
+			const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
+			expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Listar']);
+		});
+
+		describe('Listar', () => {
+			it('/lk and the Listar button both show the stock listing, most-recent-first, paginated', async () => {
+				vi.mocked(findAllStockUnits).mockResolvedValue([
+					['2026-09-01', 'HP-2055', 'negro', '10.0.0.1', '', 'disponible', '', ''],
+					['2026-09-02', 'HP-3055', 'azul', '10.0.0.2', '', 'usado', '10.0.0.2', '2026-09-03'],
+				]);
+
+				await runWebhook(telegramUpdate(111111111, 1, '/lk'));
+
+				const text = bodyOf(0).text;
+				expect(text.indexOf('HP-3055')).toBeLessThan(text.indexOf('HP-2055'));
+				expect(bodyOf(0).reply_markup.inline_keyboard.at(-1)).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
+			});
+
+			it('tapping "Listar" from the action selector shows the same listing via editMessageText', async () => {
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['kl'])));
+
+				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			});
+
+			it('reports no stock when there are no rows, without erroring', async () => {
+				await runWebhook(telegramUpdate(111111111, 1, '/lk'));
+
+				expect(bodyOf(0).text).toContain('No hay');
+			});
+
+			it('a viewer can list stock (viewer+)', async () => {
+				await runWebhook(telegramUpdate(333333333, 1, '/lk'), undefined, envWithRoles('333333333:viewer'));
+
+				expect(calledMethods()).toEqual(['sendMessage']);
+			});
+
+			it('paginates 10 per page with prev/next nav', async () => {
+				const rows = Array.from({ length: 15 }, (_, i) => [
+					`2026-08-${String(i + 1).padStart(2, '0')}`,
+					'HP-2055',
+					'negro',
+					'10.0.0.1',
+					'',
+					'disponible',
+					'',
+					'',
+				]);
+				vi.mocked(findAllStockUnits).mockResolvedValue(rows);
+
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['kp', '2'])));
+
+				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+				expect(bodyOf(0).text).toContain('página 2 de 2');
+			});
+		});
+
+		describe('Agregar stock', () => {
+			const STOCK_AGREGAR_PROMPT = 'Escribe MODELO, COLOR y CANTIDAD separados por espacio (ej. HP-2055 negro 5):';
+
+			it('/gk and the Agregar stock button both send the same force_reply prompt and store a stock flow', async () => {
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 601 } }));
+
+				await runWebhook(telegramUpdate(111111111, 1, '/gk'));
+
+				expect(bodyOf(0).text).toBe(STOCK_AGREGAR_PROMPT);
+				expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+				expect(putFlow).toHaveBeenCalledWith(
+					testEnv.FLOW_KV,
+					'111111111',
+					expect.objectContaining({ kind: 'stock', promptMessageId: 601 }),
+				);
+			});
+
+			it('a viewer typing /gk gets the insufficient-role message and no flow is stored', async () => {
+				await runWebhook(telegramUpdate(333333333, 1, '/gk'), undefined, envWithRoles('333333333:viewer'));
+
+				expect(sentTexts()).toEqual(['No tenés permiso para esa acción.']);
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('an invalid reply (wrong shape) is rejected, no confirm step, flow untouched', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingStockFlow());
+
+				await runWebhook(telegramReply(111111111, 1, 'HP-2055 negro', 601));
+
+				expect(sentTexts()[0]).toContain('inválido');
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('a non-positive/non-integer cantidad is rejected', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingStockFlow());
+
+				await runWebhook(telegramReply(111111111, 1, 'HP-2055 negro 0', 601));
+
+				expect(sentTexts()[0]).toContain('inválido');
+			});
+
+			it('a valid reply shows a Confirmar/Cancelar summary and does not write yet', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingStockFlow());
+
+				await runWebhook(telegramReply(111111111, 1, 'HP-2055 negro 3', 601));
+
+				expect(addStockUnit).not.toHaveBeenCalled();
+				expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ value: 'HP-2055 negro 3' }));
+				const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
+			});
+
+			it('replying "cancelar" clears the flow without writing', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingStockFlow());
+
+				await runWebhook(telegramReply(111111111, 1, 'cancelar', 601));
+
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(addStockUnit).not.toHaveBeenCalled();
+				expect(sentTexts()).toEqual(['Creación cancelada.']);
+			});
+
+			it('Confirmar adds one unit per cantidad, blank IP ORIGEN/# REPORTE PROVEEDOR (manual seed), logs audit, clears the flow', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingStockFlow({ value: 'HP-2055 negro 3' }));
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y']), { first_name: 'Ana' }));
+
+				expect(addStockUnit).toHaveBeenCalledTimes(3);
+				expect(addStockUnit).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
+					modelo: 'HP-2055',
+					color: 'negro',
+					fecha: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+				});
+				expect(logAction).toHaveBeenCalledWith(
+					'fake-access-token',
+					testEnv.SHEET_ID,
+					expect.objectContaining({ action: 'crear', domain: 'stock' }),
+				);
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(sentTexts()[0]).toContain('3');
+			});
+
+			it('a viewer cannot confirm (role re-checked at confirm time, defense in depth)', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingStockFlow({ value: 'HP-2055 negro 3' }));
+
+				await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['y'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(addStockUnit).not.toHaveBeenCalled();
+				expect(bodyOf(0)).toMatchObject({ show_alert: true });
+			});
+		});
+	});
+
+	describe('Reportes', () => {
+		const REPORTES_ACTUALIZAR_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora para actualizar su reporte:';
+
+		it('the domain menu includes a "Reportes" button', async () => {
+			await runWebhook(telegramUpdate(111111111, 1, '/menu'));
+
+			const rows = bodyOf(0).reply_markup.inline_keyboard;
+			expect(rows.flat()).toContainEqual({ text: 'Reportes', callback_data: encodeCb(['d', 'r']) });
+		});
+
+		it('tapping it opens a 2-action selector (Listar reportes/Actualizar reporte), fetching no token', async () => {
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['d', 'r'])));
+
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
+				[
+					{ text: 'Listar reportes', callback_data: encodeCb(['rl']) },
+					{ text: 'Actualizar reporte', callback_data: encodeCb(['ru']) },
+				],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
+			expect(getGoogleAccessToken).not.toHaveBeenCalled();
+		});
+
+		it('a viewer only sees Listar reportes, not Actualizar reporte', async () => {
+			await runWebhook(telegramCallback(333333333, 1, 77, encodeCb(['d', 'r'])), undefined, envWithRoles('333333333:viewer'));
+
+			const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
+			expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Listar reportes']);
+		});
+
+		describe('Listar reportes', () => {
+			it('/lr and the button both show the reports listing, most-recent-first, paginated', async () => {
+				vi.mocked(findAllReports).mockResolvedValue([
+					['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'pendiente de pedido', '', '', '', ''],
+					['2026-09-02', '172.16.1.099', 'tinta', 'azul', 'd2', 'entregado', '2026-09-02', 'P1', '2026-09-03', ''],
+				]);
+
+				await runWebhook(telegramUpdate(111111111, 1, '/lr'));
+
+				const text = bodyOf(0).text;
+				expect(text.indexOf('172.16.1.099')).toBeLessThan(text.indexOf('172.16.1.028'));
+			});
+
+			it('tapping "Listar reportes" shows the same listing via editMessageText', async () => {
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rl'])));
+
+				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			});
+
+			it('a viewer can list reportes (viewer+)', async () => {
+				await runWebhook(telegramUpdate(333333333, 1, '/lr'), undefined, envWithRoles('333333333:viewer'));
+
+				expect(calledMethods()).toEqual(['sendMessage']);
+			});
+
+			it('paginates 10 per page with prev/next nav', async () => {
+				const rows = Array.from({ length: 15 }, (_, i) => [
+					`2026-08-${String(i + 1).padStart(2, '0')}`,
+					'172.16.1.028',
+					'tinta',
+					'negro',
+					'd',
+					'pendiente de pedido',
+					'',
+					'',
+					'',
+					'',
+				]);
+				vi.mocked(findAllReports).mockResolvedValue(rows);
+
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '2'])));
+
+				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+				expect(bodyOf(0).text).toContain('página 2 de 2');
+			});
+		});
+
+		describe('Actualizar reporte', () => {
+			it('/ur and the button both send the same force_reply prompt', async () => {
+				await runWebhook(telegramUpdate(111111111, 1, '/ur'));
+
+				expect(bodyOf(0).text).toBe(REPORTES_ACTUALIZAR_PROMPT);
+				expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+			});
+
+			it('a viewer typing /ur gets the insufficient-role message', async () => {
+				await runWebhook(telegramUpdate(333333333, 1, '/ur'), undefined, envWithRoles('333333333:viewer'));
+
+				expect(sentTexts()).toEqual(['No tenés permiso para esa acción.']);
+			});
+
+			it('an unknown printer identifier reports not found, no report lookup attempted', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+
+				await runWebhook(telegramReply(111111111, 1, '10.0.0.99', 501, REPORTES_ACTUALIZAR_PROMPT));
+
+				expect(sentTexts()[0]).toContain('10.0.0.99');
+				expect(findOpenTintaReportsByIp).not.toHaveBeenCalled();
+			});
+
+			it('a printer with zero open reports is told nothing is pending, no flow started', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.028', '', '', '', '', '', '', '']] });
+				vi.mocked(findOpenTintaReportsByIp).mockResolvedValue([]);
+
+				await runWebhook(telegramReply(111111111, 1, '172.16.1.028', 501, REPORTES_ACTUALIZAR_PROMPT));
+
+				expect(sentTexts()[0]).toContain('172.16.1.028');
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('exactly one open report in "pendiente de pedido" prompts for the proveedor report number', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.028', '', '', '', '', '', '', '']] });
+				vi.mocked(findOpenTintaReportsByIp).mockResolvedValue([
+					{ rowNumber: 5, row: ['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'pendiente de pedido', '', '', '', ''] },
+				]);
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 701 } }));
+
+				await runWebhook(telegramReply(111111111, 1, '172.16.1.028', 501, REPORTES_ACTUALIZAR_PROMPT));
+
+				expect(bodyOf(0).text).toBe('Escribe el # de reporte del proveedor:');
+				expect(putFlow).toHaveBeenCalledWith(
+					testEnv.FLOW_KV,
+					'111111111',
+					expect.objectContaining({
+						kind: 'reporte',
+						reporteStage: 'levantamiento',
+						reporteRowNumber: 5,
+						reporteColor: 'negro',
+						key: '172.16.1.028',
+					}),
+				);
+			});
+
+			it('exactly one open report in "esperando entrega" prompts for the entrega date', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.028', '', '', '', '', '', '', '']] });
+				vi.mocked(findOpenTintaReportsByIp).mockResolvedValue([
+					{
+						rowNumber: 5,
+						row: ['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'esperando entrega', '2026-09-02', 'PROV-1', '', ''],
+					},
+				]);
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 701 } }));
+
+				await runWebhook(telegramReply(111111111, 1, '172.16.1.028', 501, REPORTES_ACTUALIZAR_PROMPT));
+
+				expect(bodyOf(0).text).toBe('Escribe la fecha de entrega (YYYY-MM-DD):');
+				expect(putFlow).toHaveBeenCalledWith(
+					testEnv.FLOW_KV,
+					'111111111',
+					expect.objectContaining({ kind: 'reporte', reporteStage: 'entrega', reporteRowNumber: 5 }),
+				);
+			});
+
+			it('2+ open reports show a pick list, one per color, and no flow is started yet', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.028', '', '', '', '', '', '', '']] });
+				vi.mocked(findOpenTintaReportsByIp).mockResolvedValue([
+					{ rowNumber: 5, row: ['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'pendiente de pedido', '', '', '', ''] },
+					{ rowNumber: 6, row: ['2026-09-01', '172.16.1.028', 'tinta', 'azul', 'd2', 'esperando entrega', '2026-09-02', 'P1', '', ''] },
+				]);
+
+				await runWebhook(telegramReply(111111111, 1, '172.16.1.028', 501, REPORTES_ACTUALIZAR_PROMPT));
+
+				const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(
+					expect.arrayContaining([expect.stringContaining('negro'), expect.stringContaining('azul')]),
+				);
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('tapping a report from the pick list continues to the right capture step', async () => {
+				vi.mocked(findOpenTintaReportsByIp).mockResolvedValue([
+					{ rowNumber: 6, row: ['2026-09-01', '172.16.1.028', 'tinta', 'azul', 'd2', 'esperando entrega', '2026-09-02', 'P1', '', ''] },
+				]);
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 701 } }));
+
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rr', '172.16.1.028', '6'])));
+
+				expect(bodyOf(0).text).toBe('Escribe la fecha de entrega (YYYY-MM-DD):');
+			});
+
+			it('replying "cancelar" at either capture step clears the flow', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow());
+
+				await runWebhook(telegramReply(111111111, 1, 'cancelar', 701));
+
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(sentTexts()).toEqual(['Actualización cancelada.']);
+			});
+
+			it('an invalid entrega date is rejected, no confirm step', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'entrega' }));
+
+				await runWebhook(telegramReply(111111111, 1, 'not-a-date', 701));
+
+				expect(sentTexts()[0]).toContain('inválida');
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('a valid levantamiento reply shows a Confirmar/Cancelar summary and does not write yet', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'levantamiento' }));
+
+				await runWebhook(telegramReply(111111111, 1, 'PROV-9', 701));
+
+				expect(recordLevantamiento).not.toHaveBeenCalled();
+				const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
+			});
+
+			it("Confirmar on levantamiento calls recordLevantamiento with today's date, logs audit, clears the flow", async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'levantamiento', value: 'PROV-9' }));
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+				expect(recordLevantamiento).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, 5, {
+					fecha: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+					numeroReporteProveedor: 'PROV-9',
+				});
+				expect(logAction).toHaveBeenCalledWith(
+					'fake-access-token',
+					testEnv.SHEET_ID,
+					expect.objectContaining({ action: 'editar', domain: 'reportes' }),
+				);
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+			});
+
+			it('Confirmar on entrega calls recordEntrega and addStockUnit, and replies with IP, DIRECCIÓN and the entrega date', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'entrega', value: '2026-09-10', reporteColor: 'negro' }));
+				vi.mocked(getReporteRow).mockResolvedValue({
+					rowNumber: 5,
+					row: ['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'esperando entrega', '2026-09-02', 'PROV-9', '', ''],
+				});
+				const printerRow = DOMAINS.impresora.fields.map((f) =>
+					f.id === 'ip' ? '172.16.1.028' : f.id === 'modelo' ? 'HP-2055' : f.id === 'direccion' ? 'Piso 3' : 'x',
+				);
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRow });
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+				expect(recordEntrega).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, 5, { fecha: '2026-09-10' });
+				expect(addStockUnit).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
+					modelo: 'HP-2055',
+					color: 'negro',
+					ipOrigen: '172.16.1.028',
+					numeroReporteProveedor: 'PROV-9',
+					fecha: '2026-09-10',
+				});
+				const text = sentTexts()[0];
+				expect(text).toContain('172.16.1.028');
+				expect(text).toContain('Piso 3');
+				expect(text).toContain('2026-09-10');
+			});
+
+			it('a viewer cannot confirm (role re-checked at confirm time, defense in depth)', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'levantamiento', value: 'PROV-9' }));
+
+				await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['y'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(recordLevantamiento).not.toHaveBeenCalled();
+				expect(bodyOf(0)).toMatchObject({ show_alert: true });
+			});
+		});
+	});
+
 	describe('/menu', () => {
-		it('replies with a 2-column domain-selector keyboard (including IP Libre and Lecturas de Tóner) and fetches no Google access token', async () => {
+		it('replies with a 2-column domain-selector keyboard (including IP Libre, Lecturas de Tóner, Reportes and Stock de Consumibles) and fetches no Google access token', async () => {
 			await runWebhook(telegramUpdate(111111111, 1, '/menu'));
 
 			expect(calledMethods()).toEqual(['sendMessage']);
@@ -1497,7 +2130,11 @@ describe('telegram inventory bot webhook', () => {
 					{ text: 'Impresora', callback_data: encodeCb(['d', 'i']) },
 					{ text: 'IP Libre', callback_data: encodeCb(['d', 'f']) },
 				],
-				[{ text: 'Lecturas de Tóner', callback_data: encodeCb(['d', 't']) }],
+				[
+					{ text: 'Lecturas de Tóner', callback_data: encodeCb(['d', 't']) },
+					{ text: 'Reportes', callback_data: encodeCb(['d', 'r']) },
+				],
+				[{ text: 'Stock de Consumibles', callback_data: encodeCb(['d', 'k']) }],
 			]);
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});

@@ -147,6 +147,14 @@ async function fetchReporteRows(accessToken: string, sheetId: string): Promise<F
 	return rows.map((row, index) => ({ rowNumber: index + 2, row }));
 }
 
+/** Reads back a single report row by its rowNumber -- used by the entrega step to
+ * recover the # REPORTE PROVEEDOR written during the earlier levantamiento step
+ * (not carried in FlowState, since that's a separate flow session). */
+export async function getReporteRow(accessToken: string, sheetId: string, rowNumber: number): Promise<FoundReporteRow | undefined> {
+	const rows = await fetchReporteRows(accessToken, sheetId);
+	return rows.find((r) => r.rowNumber === rowNumber);
+}
+
 /**
  * All tinta reports for `ip` still open at any stage (ESTADO !== 'entregado').
  * Multiple can legitimately coexist (a color printer low on two colors at once) --

@@ -75,6 +75,20 @@ describe('sheets.ts', () => {
 			expect(await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, 'NOPE')).toBeNull();
 		});
 
+		it('regression: tolerates a stray leading/trailing space in the real cell value or the search key', async () => {
+			fetchSpy.mockResolvedValue(
+				jsonResponse({
+					values: [
+						['no-control', 'usuario'],
+						[' EQ-01 ', 'jperez'],
+					],
+				}),
+			);
+
+			expect(await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, 'EQ-01')).toEqual({ rowNumber: 2, row: [' EQ-01 ', 'jperez'] });
+			expect(await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, ' EQ-01 ')).toEqual({ rowNumber: 2, row: [' EQ-01 ', 'jperez'] });
+		});
+
 		it('resolves rowNumber as dataIndex + 2, skipping the header row', async () => {
 			fetchSpy.mockResolvedValue(
 				jsonResponse({

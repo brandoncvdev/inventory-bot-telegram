@@ -1114,6 +1114,17 @@ describe('telegram inventory bot webhook', () => {
 				expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ key: '172.16.1.099' }));
 			});
 
+			it('regression: tolerates a stray trailing space in the real IP cell when matching by last octet', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
+				vi.mocked(findRowByKey).mockResolvedValue(null);
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.099 ', '', '', '', '', 'B/N', '', '']] });
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 502 } }));
+
+				await runWebhook(telegramReply(111111111, 1, '099', 501));
+
+				expect(bodyOf(0).text).toBe('Escribe el valor de NEGRO (0-100):');
+			});
+
 			it('an ambiguous last octet (matches 2+ printers) asks for the full IP instead of guessing', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
 				vi.mocked(findRowByKey).mockResolvedValue(null);

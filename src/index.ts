@@ -428,7 +428,11 @@ async function resolveImpresoraIp(accessToken: string, sheetId: string, input: s
 	if (exact) return { kind: 'found', row: exact };
 
 	const { rows } = await fetchRows(accessToken, sheetId, DOMAINS.impresora);
-	const matches = rows.map((row, index) => ({ rowNumber: index + 2, row })).filter(({ row }) => row[0]?.split('.').pop() === trimmed);
+	// Same whitespace tolerance as findRowByKey's exact path: a stray trailing
+	// space on the real cell must not break the last-octet comparison either.
+	const matches = rows
+		.map((row, index) => ({ rowNumber: index + 2, row }))
+		.filter(({ row }) => (row[0] ?? '').trim().split('.').pop() === trimmed);
 
 	if (matches.length === 1) return { kind: 'found', row: matches[0] };
 	if (matches.length === 0) return { kind: 'not-found' };

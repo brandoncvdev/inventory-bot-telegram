@@ -39,7 +39,9 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 			{ id: 'subdireccion', label: 'Subdirección', sheetHeader: 'SUBDIRECCION', editable: true },
 		],
 		actions: ['consultar', 'editar', 'listar'],
-		listLabel: (row) => `${row[0]} — ${row[1]}`,
+		// IP included: in practice it's used to spot a device faster than its
+		// control number, especially while scrolling a paginated list.
+		listLabel: (row) => `${row[0]} — ${row[1]} — ${row[2]}`,
 		searchField: 'usuario',
 	},
 	servidor: {

@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { ALIASES, aliasFor, columnLetter, DOMAINS, domainByLetter, rangeOf, resolveAlias, type DomainConfig } from '../src/domains';
 
 describe('domains registry', () => {
+	it('equipo.listLabel includes the IP -- more commonly used to spot a device in a list than its control number', () => {
+		const row = ['EQ-01', 'jperez', '10.0.0.55', 'PC-01', 'Piso 3', 'Sistemas'];
+		expect(DOMAINS.equipo.listLabel(row)).toBe('EQ-01 — jperez — 10.0.0.55');
+	});
+
 	it('generates exactly 11 unique aliases (3 actions x 3 domains, plus listar+crear for ip-libre)', () => {
 		expect(ALIASES).toHaveLength(11);
 		expect(new Set(ALIASES).size).toBe(11);

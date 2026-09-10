@@ -39,9 +39,12 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 			{ id: 'subdireccion', label: 'Subdirección', sheetHeader: 'SUBDIRECCION', editable: true },
 		],
 		actions: ['consultar', 'editar', 'listar'],
-		// IP included: in practice it's used to spot a device faster than its
-		// control number, especially while scrolling a paginated list.
-		listLabel: (row) => `${row[0]} — ${row[1]} — ${row[2]}`,
+		// Usuario + IP only (no. control dropped from display): IP is what's
+		// actually used to spot a device while scrolling a paginated list, and a
+		// \n splits it onto its own line so it isn't lost in one dense line.
+		// NOTE: unconfirmed whether Telegram inline buttons render \n as a real
+		// line break vs. collapsing it -- verify live after deploy.
+		listLabel: (row) => `${row[1]}\n${row[2]}`,
 		searchField: 'usuario',
 	},
 	servidor: {

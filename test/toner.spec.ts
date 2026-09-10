@@ -126,6 +126,15 @@ describe('toner.ts', () => {
 			expect(body.values[0]).toEqual([expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), '172.16.1.028', '92', '32', '27', '93', 'Ana']);
 		});
 
+		it('stores a qualitative NEGRO status ("bajo") as-is, for B/N units that never give a percentage', async () => {
+			fetchSpy.mockResolvedValueOnce(metadataWith(['Lecturas de Tóner'])).mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			await logTonerReading(TOKEN, SHEET_ID, { ...BASE_ENTRY, negro: 'bajo' });
+
+			const body = JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string);
+			expect(body.values[0][2]).toBe('bajo');
+		});
+
 		it('uses the given fecha override instead of today (needed for backdating the historical seed)', async () => {
 			fetchSpy.mockResolvedValueOnce(metadataWith(['Lecturas de Tóner'])).mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
 
@@ -204,6 +213,13 @@ describe('toner.ts', () => {
 		it('honors a custom threshold', () => {
 			expect(isLowToner(45, 50)).toBe(true);
 			expect(isLowToner(55, 50)).toBe(false);
+		});
+
+		it('treats "bajo" as always low and "bien" as never low, regardless of threshold', () => {
+			expect(isLowToner('bajo')).toBe(true);
+			expect(isLowToner('bien')).toBe(false);
+			expect(isLowToner('bajo', 5)).toBe(true);
+			expect(isLowToner('bien', 100)).toBe(false);
 		});
 	});
 });

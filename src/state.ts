@@ -5,9 +5,11 @@ import type { DomainId } from './domains';
  * row, deleting one, capturing a new toner reading ('toner' -- see
  * tonerStage/tonerTipo below), advancing a tinta report through its
  * levantamiento/entrega steps ('reporte' -- see reporteStage/reporteRowNumber/
- * reporteColor below), or capturing a manual Stock seed ('stock' -- reuses the
- * generic key/value fields, no dedicated stage since it's a single combined
- * prompt, same shape as ip-libre's 'create').
+ * reporteColor below), or resolving a printer for a manual Stock seed
+ * ('stock' -- a single force_reply for the printer identifier; once
+ * resolved, no FlowState survives -- cartridge color and the write itself
+ * happen via a direct button tap, same as the low-stock follow-up's
+ * Pedir/Usar buttons).
  */
 export type FlowKind = 'edit' | 'create' | 'delete' | 'toner' | 'reporte' | 'stock';
 

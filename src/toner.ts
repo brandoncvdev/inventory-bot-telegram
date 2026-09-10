@@ -6,7 +6,12 @@ const TONER_RANGE = `${quoteSheetName(TONER_SHEET_TITLE)}!A:G`;
 
 export interface TonerReadingEntry {
 	ip: string;
-	negro: number;
+	/**
+	 * Normally a 0-100 percentage, but some real B/N units only ever display a
+	 * qualitative status instead of a number -- "bien"/"bajo" is stored as-is
+	 * in the sheet cell (String() handles either shape unchanged below).
+	 */
+	negro: number | 'bien' | 'bajo';
 	/** Only meaningful for a COLOR printer -- left blank in the sheet otherwise. */
 	azul?: number;
 	rosa?: number;
@@ -119,11 +124,13 @@ export async function findTonerReadingsByIp(accessToken: string, sheetId: string
 }
 
 /**
- * Forward-compatible primitive for the not-yet-built low-toner alert
- * (Phase 2's Reportes domain). Phase 1 only uses this to append an
- * informational warning to a Crear flow's confirmation message -- it never
- * creates a report on its own.
+ * True when a reading counts as low enough to warn about / offer a stock
+ * follow-up for. A qualitative "bajo" reading (some B/N units never give a
+ * percentage) always counts as low; "bien" never does, regardless of
+ * `threshold`.
  */
-export function isLowToner(value: number, threshold = 20): boolean {
+export function isLowToner(value: number | 'bien' | 'bajo', threshold = 20): boolean {
+	if (value === 'bajo') return true;
+	if (value === 'bien') return false;
 	return value < threshold;
 }

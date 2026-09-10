@@ -113,8 +113,10 @@ const REPORTE_LEVANTAMIENTO_PROMPT = 'Escribe el # de reporte del proveedor:';
 const REPORTE_ENTREGA_PROMPT = 'Escribe la fecha de entrega (YYYY-MM-DD):';
 const REPORTE_ENTREGA_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
-const STOCK_AGREGAR_PROMPT = 'Escribe MODELO, COLOR y CANTIDAD separados por espacio (ej. HP-2055 negro 5):';
-const STOCK_AGREGAR_INVALID = 'Formato inválido. Escribe MODELO, COLOR y CANTIDAD separados por espacio (ej. HP-2055 negro 5).';
+// Agregar stock asks only for the printer identifier -- MODELO is resolved
+// from its Impresora row (same as everywhere else it's needed), never typed.
+// Cartridge color is then picked via buttons, filtered to the printer's TIPO,
+// so there's no free-text MODELO/COLOR/CANTIDAD to get wrong.
 
 // TEMPORARY: real historical readings from the user's legacy spreadsheet
 // (reviewed and approved for this one-time migration), consumed only by
@@ -572,8 +574,12 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 	// (NEGRO only) is the safe fallback.
 	const tonerTipo: 'B/N' | 'COLOR' = (found.row[tipoIndex] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
 
+	// B/N also accepts "bien"/"bajo": some real B/N units only ever display a
+	// qualitative status, never a percentage.
 	const promptText =
-		tonerTipo === 'COLOR' ? 'Escribe NEGRO AZUL ROSA AMARILLO (0-100, separados por espacio):' : 'Escribe el valor de NEGRO (0-100):';
+		tonerTipo === 'COLOR'
+			? 'Escribe NEGRO AZUL ROSA AMARILLO (0-100, separados por espacio):'
+			: 'Escribe el valor de NEGRO (0-100, o "bien"/"bajo" si el equipo no da un número):';
 	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, promptText, { reply_markup: { force_reply: true } });
 	const promptMessageId = await extractSentMessageId(promptResponse);
 
@@ -593,13 +599,25 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 	await putFlow(env.FLOW_KV, userId, nextFlow);
 }
 
-/** Parses+validates the values reply: 1 integer (B/N) or 4 space-separated
- * integers (COLOR), each 0-100. Returns null (reject, no write, no flow
- * change) on any shape or range violation. */
-function parseTonerValues(text: string, tonerTipo: 'B/N' | 'COLOR'): number[] | null {
+/** A NEGRO reading is normally a 0-100 percentage, but some real B/N units
+ * only ever display a qualitative status instead of a number -- "bajo"
+ * behaves as an automatic low-toner flag (same as <=20%), "bien" as no
+ * flag. */
+type NegroLevel = number | 'bien' | 'bajo';
+
+/** Parses+validates the values reply: 1 value (B/N -- an integer 0-100, or
+ * the literal "bien"/"bajo") or 4 space-separated integers (COLOR), each
+ * 0-100. Returns null (reject, no write, no flow change) on any shape or
+ * range violation. */
+function parseTonerValues(text: string, tonerTipo: 'B/N' | 'COLOR'): NegroLevel[] | null {
 	const parts = text.trim().split(/\s+/);
 	const expectedCount = tonerTipo === 'COLOR' ? 4 : 1;
 	if (parts.length !== expectedCount) return null;
+
+	if (tonerTipo === 'B/N') {
+		const status = parts[0].toLowerCase();
+		if (status === 'bien' || status === 'bajo') return [status];
+	}
 
 	const numbers = parts.map(Number);
 	if (numbers.some((n) => !Number.isInteger(n) || n < 0 || n > 100)) return null;
@@ -607,20 +625,27 @@ function parseTonerValues(text: string, tonerTipo: 'B/N' | 'COLOR'): number[] | 
 	return numbers;
 }
 
+function negroDisplay(negro: NegroLevel): string {
+	return typeof negro === 'number' ? `${negro}%` : negro;
+}
+
 async function handleTonerValuesReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
 	const tonerTipo = flow.tonerTipo!;
-	const numbers = parseTonerValues(text, tonerTipo);
+	const values = parseTonerValues(text, tonerTipo);
 
-	if (!numbers) {
-		const expectedLabel = tonerTipo === 'COLOR' ? 'NEGRO AZUL ROSA AMARILLO' : 'NEGRO';
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${TONER_INVALID_VALUE} ${expectedLabel} como entero(s) entre 0 y 100.`);
+	if (!values) {
+		const expectedLabel =
+			tonerTipo === 'COLOR'
+				? 'NEGRO AZUL ROSA AMARILLO como entero(s) entre 0 y 100.'
+				: 'NEGRO como número entre 0 y 100, o "bien"/"bajo".';
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${TONER_INVALID_VALUE} ${expectedLabel}`);
 		return;
 	}
 
 	await putFlow(env.FLOW_KV, userId, { ...flow, value: text.trim() });
 
-	const [negro, azul, rosa, amarillo] = numbers;
-	const lines = [`NEGRO: ${negro}%`];
+	const [negro, azul, rosa, amarillo] = values;
+	const lines = [`NEGRO: ${negroDisplay(negro)}`];
 	if (tonerTipo === 'COLOR') lines.push(`AZUL: ${azul}%`, `ROSA: ${rosa}%`, `AMARILLO: ${amarillo}%`);
 
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Registrar esta lectura para ${flow.key}?\n${lines.join('\n')}`, {
@@ -789,7 +814,11 @@ async function sendLowStockFollowUps(
 async function handleConfirmToner(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
 	const ip = flow.key;
 	const tonerTipo = flow.tonerTipo!;
-	const [negro, azul, rosa, amarillo] = flow.value!.trim().split(/\s+/).map(Number);
+	// Re-parse (rather than trust flow.value's raw text) -- same defense-in-
+	// depth reasoning as every other confirm-step re-check in this file, and
+	// the only place that knows how to tell "bien"/"bajo" apart from a plain
+	// invalid string.
+	const [negro, azul, rosa, amarillo] = parseTonerValues(flow.value!, tonerTipo)!;
 	const isColor = tonerTipo === 'COLOR';
 
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
@@ -797,12 +826,16 @@ async function handleConfirmToner(env: Env, userId: string, chatId: number, flow
 	// comment) -- unlike logAction, it's never wrapped/swallowed: a failure
 	// here throws and is reported to the user via the caller's GENERIC_ERROR
 	// alert, same as any other failed write in this file.
+	// azul/rosa/amarillo are only ever "bien"/"bajo" for a B/N reading's NEGRO
+	// (parseTonerValues never returns that shape for a COLOR reply's other 3
+	// slots) -- the `as number` casts reflect that invariant, since the
+	// destructure's static type (NegroLevel, shared with negro) can't express it.
 	await logTonerReading(accessToken, env.SHEET_ID, {
 		ip,
 		negro,
-		azul: isColor ? azul : undefined,
-		rosa: isColor ? rosa : undefined,
-		amarillo: isColor ? amarillo : undefined,
+		azul: isColor ? (azul as number) : undefined,
+		rosa: isColor ? (rosa as number) : undefined,
+		amarillo: isColor ? (amarillo as number) : undefined,
 		capturadoPor: userLabel,
 	});
 	await logAction(accessToken, env.SHEET_ID, {
@@ -815,7 +848,7 @@ async function handleConfirmToner(env: Env, userId: string, chatId: number, flow
 	});
 	await clearFlow(env.FLOW_KV, userId);
 
-	const values: Record<string, number | undefined> = {
+	const values: Record<string, NegroLevel | undefined> = {
 		negro,
 		azul: isColor ? azul : undefined,
 		rosa: isColor ? rosa : undefined,
@@ -826,7 +859,8 @@ async function handleConfirmToner(env: Env, userId: string, chatId: number, flow
 	for (const { id, label } of TONER_COLOR_LABELS) {
 		const value = values[id];
 		if (value !== undefined && isLowToner(value, LOW_TONER_THRESHOLD)) {
-			warnings.push(`⚠️ ${label} está en ${value}%, por debajo del umbral.`);
+			const detail = typeof value === 'number' ? `está en ${value}%` : 'está bajo';
+			warnings.push(`⚠️ ${label} ${detail}, por debajo del umbral.`);
 			flaggedColorIds.push(id);
 		}
 	}
@@ -866,33 +900,32 @@ async function handleConfirmDelete(env: Env, userId: string, chatId: number, flo
 	return undefined;
 }
 
-// Adds one row per unit (a ledger of individual units, not a counter) --
-// IP ORIGEN/# REPORTE PROVEEDOR stay blank, this is the manual-seed path,
-// separate from the automatic entrega-triggered addStockUnit call in
-// handleConfirmReporte below.
-async function handleConfirmStock(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
-	const parsed = parseStockAgregarInput(flow.value!)!;
-	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const fecha = todayInMexicoCity();
+// Adds one unit, originated for the resolved printer's IP (unlike the
+// automatic entrega-triggered addStockUnit call in handleConfirmReporte
+// below, this manual path now always knows the IP -- it's asked up front --
+// so it's worth recording for the same traceability countAvailable's
+// `fromThisIp` relies on, rather than leaving it blank). No confirm step:
+// tapping the color button is itself the confirmation, same "two-real-option
+// choice doesn't need a redundant confirm" reasoning as handleStockUsarTap.
+async function handleStockAgregarColorTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const userLabel = userLabelFor(callbackQuery.from);
 
-	for (let i = 0; i < parsed.cantidad; i++) {
-		await addStockUnit(accessToken, env.SHEET_ID, { modelo: parsed.modelo, color: parsed.color, fecha });
-	}
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+
+	await addStockUnit(accessToken, env.SHEET_ID, { modelo, color: colorId, ipOrigen: ip, fecha: todayInMexicoCity() });
 	await logAction(accessToken, env.SHEET_ID, {
 		userId,
 		userLabel,
 		action: 'crear',
 		domain: 'stock',
-		key: `${parsed.modelo} ${parsed.color}`,
-		detail: `Agregadas ${parsed.cantidad} unidad(es)`,
+		key: ip,
+		detail: `Agregada 1 unidad de ${modelo} ${colorId}`,
 	});
-	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(
-		env.TELEGRAM_BOT_TOKEN,
-		chatId,
-		`Agregué ${parsed.cantidad} unidad(es) de ${parsed.modelo} ${parsed.color} a Stock de Consumibles.`,
-	);
-	return undefined;
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué 1 unidad de ${modelo} ${colorId} a Stock de Consumibles (origen: ${ip}).`);
 }
 
 async function handleConfirmReporte(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
@@ -977,16 +1010,18 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 		return { text: EDIT_EXPIRED, show_alert: true };
 	}
 
-	// Defense in depth: 'y'/'x' serve edit/create/delete/toner/reporte/stock
-	// alike via this one shared confirm handler, reached from several entry
-	// points that already checked role on the way in (kind f/v for edit, the
-	// Crear prompt for create/toner/stock, kind b for delete, the Actualizar
-	// reporte flow for reporte). Never trust that the entry point checked
-	// correctly -- re-derive the required role from flow.kind here too, right
-	// before the real Sheets write happens.
+	// Defense in depth: 'y'/'x' serve edit/create/delete/toner/reporte alike
+	// via this one shared confirm handler, reached from several entry points
+	// that already checked role on the way in (kind f/v for edit, the Crear
+	// prompt for create/toner, kind b for delete, the Actualizar reporte flow
+	// for reporte). 'stock' has no confirm step -- its color-pick button
+	// writes directly (handleStockAgregarColorTap), so it never reaches here.
+	// Never trust that the entry point checked correctly -- re-derive the
+	// required role from flow.kind here too, right before the real Sheets
+	// write happens.
 	let requiredRole: Role;
 	if (flow.kind === 'delete') requiredRole = 'admin';
-	else if (flow.kind === 'create' || flow.kind === 'toner' || flow.kind === 'stock') requiredRole = ACTION_ROLE.crear;
+	else if (flow.kind === 'create' || flow.kind === 'toner') requiredRole = ACTION_ROLE.crear;
 	else requiredRole = ACTION_ROLE.editar; // 'edit' and 'reporte'
 	if (!hasRole(role, requiredRole)) {
 		return insufficientRoleAlert();
@@ -1000,9 +1035,6 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	}
 	if (flow.kind === 'toner') {
 		return handleConfirmToner(env, userId, chatId, flow, userLabel);
-	}
-	if (flow.kind === 'stock') {
-		return handleConfirmStock(env, userId, chatId, flow, userLabel);
 	}
 	if (flow.kind === 'reporte') {
 		return handleConfirmReporte(env, userId, chatId, flow, userLabel);
@@ -1192,20 +1224,14 @@ async function handleStockListar(env: Env, chatId: number, role: Role): Promise<
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
 }
 
-/** Parses "MODELO COLOR CANTIDAD" (e.g. "HP-2055 negro 5"), a single combined
- * prompt rather than 3 sequential ones -- same "keep it shape" reasoning as
- * toner's combined NEGRO AZUL ROSA AMARILLO prompt. CANTIDAD must be a
- * positive integer; anything else (wrong token count, non-numeric/non-
- * positive cantidad) is rejected with no flow change. */
-function parseStockAgregarInput(text: string): { modelo: string; color: string; cantidad: number } | null {
-	const parts = text.trim().split(/\s+/);
-	if (parts.length !== 3) return null;
-
-	const [modelo, color, cantidadRaw] = parts;
-	const cantidad = Number(cantidadRaw);
-	if (!Number.isInteger(cantidad) || cantidad <= 0) return null;
-
-	return { modelo, color, cantidad };
+/** Same button set as stockFollowUpKeyboard's colors, filtered to just Negro
+ * for a B/N printer -- there's only one cartridge to pick from, but it still
+ * goes through a tap (rather than skipping straight to the write) so the
+ * flow stays cancelable and consistent for both printer types. */
+function stockAgregarColorKeyboard(ip: string, tonerTipo: 'B/N' | 'COLOR'): InlineKeyboardMarkup {
+	const colors = tonerTipo === 'COLOR' ? TONER_COLOR_LABELS : TONER_COLOR_LABELS.filter((c) => c.id === 'negro');
+	const rows = colors.map(({ id, label }) => [button(label, encodeCb(['ks', id, ip]))]);
+	return keyboard([...rows, menuButtonRow()]);
 }
 
 async function handleStockAgregarPrompt(env: Env, userId: string, chatId: number, role: Role): Promise<void> {
@@ -1214,7 +1240,7 @@ async function handleStockAgregarPrompt(env: Env, userId: string, chatId: number
 		return;
 	}
 
-	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, STOCK_AGREGAR_PROMPT, { reply_markup: { force_reply: true } });
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, TONER_CREAR_IP_PROMPT, { reply_markup: { force_reply: true } });
 	const promptMessageId = await extractSentMessageId(promptResponse);
 
 	const now = Date.now();
@@ -1231,21 +1257,37 @@ async function handleStockAgregarPrompt(env: Env, userId: string, chatId: number
 	await putFlow(env.FLOW_KV, userId, flow);
 }
 
+/** The only reply step of the stock flow: resolves the typed identifier to
+ * one printer (same resolveIdentifier tiers as everywhere else -- exact
+ * key/ip/#control, then IP last-octet), then hands off to cartridge-color
+ * buttons. No FlowState survives past this point -- the color tap
+ * (handleStockAgregarColorTap) carries the ip in its own callback_data and
+ * writes directly, same as the low-stock follow-up's Pedir/Usar buttons. */
 async function handleStockAgregarReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
-	const parsed = parseStockAgregarInput(text);
-	if (!parsed) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, STOCK_AGREGAR_INVALID);
+	const input = text.trim();
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, DOMAINS.impresora, input);
+
+	if (resolution.kind === 'not-found') {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`);
+		return;
+	}
+	if (resolution.kind === 'ambiguous') {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches));
 		return;
 	}
 
-	await putFlow(env.FLOW_KV, userId, { ...flow, value: text.trim() });
+	const found = resolution.row;
+	const ip = found.row[0];
+	const tipoIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
+	const tonerTipo: 'B/N' | 'COLOR' = (found.row[tipoIndex] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
 
-	await sendMessage(
-		env.TELEGRAM_BOT_TOKEN,
-		chatId,
-		`¿Agregar ${parsed.cantidad} unidad(es) de ${parsed.modelo} ${parsed.color} a Stock de Consumibles?`,
-		{ reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]) },
-	);
+	await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué cartucho agregás para ${ip}?`, {
+		reply_markup: stockAgregarColorKeyboard(ip, tonerTipo),
+	});
 }
 
 function reporteLineLabel(row: string[]): string {
@@ -1627,6 +1669,12 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 				alert = insufficientRoleAlert();
 			} else {
 				await handleStockAgregarPrompt(env, userId, chatId, role);
+			}
+		} else if (kind === 'ks' && letter && rest[0]) {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleStockAgregarColorTap(env, callbackQuery, letter, rest[0]);
 			}
 		} else if (kind === 'kp') {
 			// Same 'letter'-as-page repurposing as 'rp' above.

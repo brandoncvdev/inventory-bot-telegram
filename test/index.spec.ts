@@ -973,47 +973,6 @@ describe('telegram inventory bot webhook', () => {
 		});
 	});
 
-	describe('/admin_seed_impresora_tipo (temporary, one-time data migration)', () => {
-		it('writes TIPO for every IP found in the live Impresoras tab and reports the count, admin-gated', async () => {
-			vi.mocked(findRowByKey).mockImplementation(async (_token, _sheetId, _domain, key) => {
-				if (key === '172.16.1.099') return { rowNumber: 2, row: ['172.16.1.099'] };
-				if (key === '172.16.1.028') return { rowNumber: 3, row: ['172.16.1.028'] };
-				return null;
-			});
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_seed_impresora_tipo'));
-
-			expect(updateCells).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'impresora' }), 2, [
-				{ fieldId: 'tipo', value: 'B/N' },
-			]);
-			expect(updateCells).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'impresora' }), 3, [
-				{ fieldId: 'tipo', value: 'COLOR' },
-			]);
-			// Only the 2 mocked-as-found IPs get written; the other 27 in the
-			// hardcoded map are mocked as not-found above and must be skipped.
-			expect(updateCells).toHaveBeenCalledTimes(2);
-			expect(bodyOf(0).text).toContain('2');
-		});
-
-		it('collects IPs not found in the live sheet into a "not found" list instead of failing', async () => {
-			vi.mocked(findRowByKey).mockResolvedValue(null);
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_seed_impresora_tipo'));
-
-			expect(updateCells).not.toHaveBeenCalled();
-			expect(bodyOf(0).text).toContain('0');
-			expect(bodyOf(0).text).toContain('172.16.1.099');
-			expect(bodyOf(0).text).toContain('172.16.1.170');
-		});
-
-		it('requires admin', async () => {
-			await runWebhook(telegramUpdate(222222222, 1, '/admin_seed_impresora_tipo'), undefined, envWithRoles('222222222:editor'));
-
-			expect(findRowByKey).not.toHaveBeenCalled();
-			expect(sentTexts()).toEqual(['No tenés permiso para esa acción.']);
-		});
-	});
-
 	describe('/admin_seed_lecturas_toner (temporary, one-time data migration)', () => {
 		it('writes every historical reading via logTonerReading, tagged "Migración inicial", and reports the count', async () => {
 			await runWebhook(telegramUpdate(111111111, 1, '/admin_seed_lecturas_toner'));

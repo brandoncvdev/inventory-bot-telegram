@@ -2,13 +2,23 @@ import type { DomainId } from './domains';
 
 /**
  * Which guided flow is in flight: editing a field, creating a new ip-libre
- * row, deleting one, or capturing a new toner reading ('toner' -- see
- * tonerStage/tonerTipo below).
+ * row, deleting one, capturing a new toner reading ('toner' -- see
+ * tonerStage/tonerTipo below), advancing a tinta report through its
+ * levantamiento/entrega steps ('reporte' -- see reporteStage/reporteRowNumber/
+ * reporteColor below), or capturing a manual Stock seed ('stock' -- reuses the
+ * generic key/value fields, no dedicated stage since it's a single combined
+ * prompt, same shape as ip-libre's 'create').
  */
-export type FlowKind = 'edit' | 'create' | 'delete' | 'toner';
+export type FlowKind = 'edit' | 'create' | 'delete' | 'toner' | 'reporte' | 'stock';
 
 /** Which step of the toner Crear flow is in progress (kind 'toner' only). */
 export type TonerStage = 'ip' | 'values';
+
+/** Which step of the Reportes "Actualizar reporte" flow is in progress (kind
+ * 'reporte' only): 'levantamiento' captures the proveedor's report number
+ * (ESTADO pendiente de pedido -> esperando entrega); 'entrega' captures the
+ * delivery date (ESTADO esperando entrega -> entregado). */
+export type ReporteStage = 'levantamiento' | 'entrega';
 
 /**
  * KV-backed guided flow state (edit/create/delete), one active flow per user.
@@ -38,6 +48,20 @@ export interface FlowState {
 	/** 'toner' only: the printer's TIPO, resolved once at the 'ip' step and
 	 * carried forward so 'values' knows how many numbers to expect. */
 	tonerTipo?: 'B/N' | 'COLOR';
+	/** 'reporte' only: which step of "Actualizar reporte" is in progress. */
+	reporteStage?: ReporteStage;
+	/** 'reporte' only: the target row in the Reportes tab, resolved once when
+	 * the report is selected (directly, or via the ambiguous pick list) and
+	 * carried forward so the confirm step knows which row to update. Reportes
+	 * rows are only ever appended and updated in place (never inserted/deleted
+	 * mid-list, unlike ip-libre), so -- unlike D5's rowNumber rule for
+	 * domain-config rows -- a cached rowNumber here can't go stale mid-flow;
+	 * recordLevantamiento/recordEntrega still re-validate the row's ESTADO
+	 * before writing, as defense in depth against a state change since select. */
+	reporteRowNumber?: number;
+	/** 'reporte' only: the report's COLOR, carried forward for display and to
+	 * close the loop into Stock (addStockUnit) once entrega is recorded. */
+	reporteColor?: string;
 	createdAt: number;
 	expiresAt: number;
 }

@@ -410,6 +410,35 @@ async function handleTonerCrearPrompt(env: Env, userId: string, chatId: number, 
 	await putFlow(env.FLOW_KV, userId, flow);
 }
 
+type ImpresoraIpResolution = { kind: 'found'; row: FoundRow } | { kind: 'not-found' } | { kind: 'ambiguous'; ips: string[] };
+
+/**
+ * Resolves a user-typed printer identifier to exactly one Impresora row.
+ * Tries an exact IP match first (the common case, and the only lookup that
+ * needs no extra request); if that misses, falls back to matching the input
+ * against the *last* dot-separated segment of every known printer IP, so
+ * typing just the last octet (e.g. "099") finds "172.16.1.099" without
+ * requiring the full address. Zero matches -> not-found; 2+ matches (two
+ * printers sharing a last octet across subnets) -> ambiguous, so the caller
+ * asks the user to be more specific instead of guessing which one they meant.
+ */
+async function resolveImpresoraIp(accessToken: string, sheetId: string, input: string): Promise<ImpresoraIpResolution> {
+	const trimmed = input.trim();
+	const exact = await findRowByKey(accessToken, sheetId, DOMAINS.impresora, trimmed);
+	if (exact) return { kind: 'found', row: exact };
+
+	const { rows } = await fetchRows(accessToken, sheetId, DOMAINS.impresora);
+	const matches = rows.map((row, index) => ({ rowNumber: index + 2, row })).filter(({ row }) => row[0]?.split('.').pop() === trimmed);
+
+	if (matches.length === 1) return { kind: 'found', row: matches[0] };
+	if (matches.length === 0) return { kind: 'not-found' };
+	return { kind: 'ambiguous', ips: matches.map((m) => m.row[0]) };
+}
+
+function ambiguousIpText(input: string, ips: string[]): string {
+	return `Hay ${ips.length} impresoras cuya IP termina en "${input}":\n${ips.join('\n')}\nEscribe la IP completa.`;
+}
+
 async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string, role: Role): Promise<void> {
 	// Defense in depth, same reasoning as the create-kind re-check above.
 	if (!hasRole(role, ACTION_ROLE.crear)) {
@@ -417,16 +446,23 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 		return;
 	}
 
-	const ip = text.trim();
+	const input = text.trim();
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const found = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+	const resolution = await resolveImpresoraIp(accessToken, env.SHEET_ID, input);
 
-	if (!found) {
+	if (resolution.kind === 'not-found') {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré una impresora con IP "${ip}".`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré una impresora con IP "${input}".`);
+		return;
+	}
+	if (resolution.kind === 'ambiguous') {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.ips));
 		return;
 	}
 
+	const found = resolution.row;
+	const ip = found.row[0];
 	const tipoIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
 	// Unset/anything but "COLOR" is treated as B/N -- the TIPO seed may not
 	// have reached every printer yet, and defaulting to the smaller prompt
@@ -783,12 +819,25 @@ async function handleTonerListarPrompt(env: Env, chatId: number, role: Role): Pr
 // No FlowState here, on purpose: like consultar's reply-to-prompt handling,
 // this is a read-only query answered by matching the literal prompt text on
 // message.reply_to_message -- it never needs KV state or a Confirmar step.
-async function handleTonerListarReply(env: Env, chatId: number, ip: string, role: Role): Promise<void> {
+async function handleTonerListarReply(env: Env, chatId: number, input: string, role: Role): Promise<void> {
 	if (!hasRole(role, ACTION_ROLE.listar)) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
 		return;
 	}
-	const { text, markup } = await buildTonerListarPage(env, ip, 1);
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const resolution = await resolveImpresoraIp(accessToken, env.SHEET_ID, input);
+
+	if (resolution.kind === 'not-found') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré una impresora con IP "${input}".`);
+		return;
+	}
+	if (resolution.kind === 'ambiguous') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.ips));
+		return;
+	}
+
+	const { text, markup } = await buildTonerListarPage(env, resolution.row.row[0], 1);
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
 }
 

@@ -1081,6 +1081,7 @@ describe('telegram inventory bot webhook', () => {
 			it('an unknown IP replied at the ip step errors, clears the flow, and asks nothing further', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
 				vi.mocked(findRowByKey).mockResolvedValue(null);
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
 
 				await runWebhook(telegramReply(111111111, 1, '10.0.0.99', 501));
 
@@ -1091,6 +1092,44 @@ describe('telegram inventory bot webhook', () => {
 					'10.0.0.99',
 				);
 				expect(sentTexts()[0]).toContain('10.0.0.99');
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('typing just the last octet resolves to the one printer whose IP ends with it', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
+				vi.mocked(findRowByKey).mockResolvedValue(null); // "099" isn't a full IP, exact match misses
+				vi.mocked(fetchRows).mockResolvedValue({
+					header: [],
+					rows: [
+						['172.16.1.099', '', '', '', '', 'B/N', '', ''],
+						['172.16.1.028', '', '', '', '', 'COLOR', '', ''],
+					],
+				});
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 502 } }));
+
+				await runWebhook(telegramReply(111111111, 1, '099', 501));
+
+				expect(bodyOf(0).text).toBe('Escribe el valor de NEGRO (0-100):');
+				expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ key: '172.16.1.099' }));
+			});
+
+			it('an ambiguous last octet (matches 2+ printers) asks for the full IP instead of guessing', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
+				vi.mocked(findRowByKey).mockResolvedValue(null);
+				vi.mocked(fetchRows).mockResolvedValue({
+					header: [],
+					rows: [
+						['172.16.1.099', '', '', '', '', 'B/N', '', ''],
+						['172.16.2.099', '', '', '', '', 'B/N', '', ''],
+					],
+				});
+
+				await runWebhook(telegramReply(111111111, 1, '099', 501));
+
+				const text = sentTexts()[0];
+				expect(text).toContain('172.16.1.099');
+				expect(text).toContain('172.16.2.099');
 				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
 				expect(putFlow).not.toHaveBeenCalled();
 			});
@@ -1290,6 +1329,7 @@ describe('telegram inventory bot webhook', () => {
 			});
 
 			it('replying with an IP shows its history, most-recent-first, paginated', async () => {
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: ['172.16.1.099'] });
 				vi.mocked(findTonerReadingsByIp).mockResolvedValue([
 					['2026-08-01', '172.16.1.099', '80', '', '', '', 'Juan'],
 					['2026-09-01', '172.16.1.099', '60', '', '', '', 'Ana'],
@@ -1305,11 +1345,32 @@ describe('telegram inventory bot webhook', () => {
 			});
 
 			it('reports no readings for an IP with none, without erroring', async () => {
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: ['10.0.0.1'] });
 				vi.mocked(findTonerReadingsByIp).mockResolvedValue([]);
 
 				await runWebhook(telegramReply(111111111, 1, '10.0.0.1', 501, TONER_LISTAR_PROMPT));
 
 				expect(sentTexts()[0]).toContain('10.0.0.1');
+			});
+
+			it('typing just the last octet resolves to the matching printer and shows its history', async () => {
+				vi.mocked(findRowByKey).mockResolvedValue(null);
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.099', '', '', '', '', 'B/N', '', '']] });
+				vi.mocked(findTonerReadingsByIp).mockResolvedValue([['2026-09-01', '172.16.1.099', '60', '', '', '', 'Ana']]);
+
+				await runWebhook(telegramReply(111111111, 1, '099', 501, TONER_LISTAR_PROMPT));
+
+				expect(findTonerReadingsByIp).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, '172.16.1.099');
+			});
+
+			it('a printer id/IP that matches nothing (exact or by octet) reports not found', async () => {
+				vi.mocked(findRowByKey).mockResolvedValue(null);
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+
+				await runWebhook(telegramReply(111111111, 1, '999', 501, TONER_LISTAR_PROMPT));
+
+				expect(findTonerReadingsByIp).not.toHaveBeenCalled();
+				expect(sentTexts()[0]).toContain('999');
 			});
 
 			it('paginates 10 per page with prev/next nav, keyed by ip+page', async () => {

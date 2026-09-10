@@ -68,8 +68,15 @@ function telegramReply(userId: number, chatId: number, text: string, replyToMess
 	};
 }
 
-function consultarPromptTextFor(domain: { label: string }): string {
-	return `Escribe el número de control de ${domain.label.toLowerCase()}:`;
+const CONSULTAR_HINT: Record<DomainId, string> = {
+	equipo: 'el número de control o el nombre de usuario',
+	servidor: 'la IP o el último octeto',
+	impresora: 'la IP, el último octeto, o el # de control',
+	'ip-libre': 'la IP',
+};
+
+function consultarPromptTextFor(domain: { id: DomainId }): string {
+	return `Escribe ${CONSULTAR_HINT[domain.id]}:`;
 }
 
 function telegramCallback(userId: number, chatId: number, messageId: number, data: string, fromExtra: Record<string, unknown> = {}) {
@@ -238,11 +245,11 @@ describe('telegram inventory bot webhook', () => {
 	describe('bare control-number lookup (no leading slash, no /ce)', () => {
 		it('treats a plain-text message as an equipo control number and consults it directly', async () => {
 			const row = DOMAINS.equipo.fields.map((_, index) => (index === 0 ? 'EQ-01' : `value-${index}`));
-			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 			await runWebhook(telegramUpdate(111111111, 1, 'EQ-01'));
 
-			expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }), 'EQ-01');
+			expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }));
 			const body = bodyOf(0);
 			expect(body.text).toContain(`${DOMAINS.equipo.fields[0].label}: EQ-01`);
 			expect(body.reply_markup.inline_keyboard).toEqual([
@@ -252,7 +259,7 @@ describe('telegram inventory bot webhook', () => {
 		});
 
 		it('replies with the not-found message and a Menú button for a control number that does not exist', async () => {
-			vi.mocked(findRowByKey).mockResolvedValue(null);
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
 
 			await runWebhook(telegramUpdate(111111111, 1, 'NOPE'));
 
@@ -279,11 +286,11 @@ describe('telegram inventory bot webhook', () => {
 
 		it(`routes to the ${domainId} domain and replies with the row data plus an Editar shortcut button when the key is found`, async () => {
 			const row = domain.fields.map((_, index) => (index === 0 ? 'KEY1' : `value-${index}`));
-			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 			await runWebhook(telegramUpdate(111111111, 1, `${alias} KEY1`));
 
-			expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }), 'KEY1');
+			expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }));
 			const body = bodyOf(0);
 			expect(body.text).toContain(`${domain.fields[0].label}: KEY1`);
 			expect(body.text).toContain(`${domain.fields[1].label}: value-1`);
@@ -294,7 +301,7 @@ describe('telegram inventory bot webhook', () => {
 		});
 
 		it(`routes to the ${domainId} domain and replies with a not-found message and a Menú button when the key does not exist`, async () => {
-			vi.mocked(findRowByKey).mockResolvedValue(null);
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
 
 			await runWebhook(telegramUpdate(111111111, 1, `${alias} NOPE`));
 
@@ -307,19 +314,12 @@ describe('telegram inventory bot webhook', () => {
 
 	describe('consultar by name (equipo only, when the exact key lookup misses)', () => {
 		it('falls back to a name search and shows the card directly when exactly one match', async () => {
-			vi.mocked(findRowByKey).mockResolvedValue(null);
 			const row = ['EQ-07', 'Juan Perez', 'ip', 'host', 'dir', 'sub'];
-			vi.mocked(findRowsByField).mockResolvedValue([{ rowNumber: 8, row }]);
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 			await runWebhook(telegramUpdate(111111111, 1, '/ce Juan'));
 
-			expect(findRowsByField).toHaveBeenCalledWith(
-				'fake-access-token',
-				testEnv.SHEET_ID,
-				expect.objectContaining({ id: 'equipo' }),
-				'usuario',
-				'Juan',
-			);
+			expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }));
 			const body = bodyOf(0);
 			expect(body.text).toContain('Usuario: Juan Perez');
 			expect(body.reply_markup.inline_keyboard).toEqual([
@@ -329,13 +329,9 @@ describe('telegram inventory bot webhook', () => {
 		});
 
 		it('shows a pick list when the name matches more than one equipo', async () => {
-			vi.mocked(findRowByKey).mockResolvedValue(null);
 			const matchA = ['EQ-01', 'Juan Perez', '', '', '', ''];
 			const matchB = ['EQ-02', 'Juan Gomez', '', '', '', ''];
-			vi.mocked(findRowsByField).mockResolvedValue([
-				{ rowNumber: 2, row: matchA },
-				{ rowNumber: 3, row: matchB },
-			]);
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [matchA, matchB] });
 
 			await runWebhook(telegramUpdate(111111111, 1, '/ce Juan'));
 
@@ -349,14 +345,87 @@ describe('telegram inventory bot webhook', () => {
 		});
 
 		it('does not attempt a name search for servidor/impresora (no searchField configured), replying not-found', async () => {
-			vi.mocked(findRowByKey).mockResolvedValue(null);
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
 
 			await runWebhook(telegramUpdate(111111111, 1, '/cs Juan'));
 
-			expect(findRowsByField).not.toHaveBeenCalled();
 			const body = bodyOf(0);
 			expect(body.text).toContain('Juan');
 			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
+		});
+	});
+
+	describe('consultar/editar by IP or # Control (any domain with those fields, not just the toner flow)', () => {
+		it('equipo: an exact IP match resolves even though IP is not the key column', async () => {
+			const row = ['EQ-09', 'Ana', '10.0.0.55', 'PC-09', 'Piso 1', 'RH'];
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ce 10.0.0.55'));
+
+			expect(sentTexts()[0]).toContain('Usuario: Ana');
+		});
+
+		it('equipo: the last octet of the IP resolves when nothing else matches', async () => {
+			const row = ['EQ-09', 'Ana', '10.0.0.55', 'PC-09', 'Piso 1', 'RH'];
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ce 55'));
+
+			expect(sentTexts()[0]).toContain('Usuario: Ana');
+		});
+
+		it('impresora: /ci resolves by # Control, not just IP', async () => {
+			const row = DOMAINS.impresora.fields.map((f) => {
+				if (f.id === 'ip') return '172.16.1.099';
+				if (f.id === 'no-control') return '1272';
+				return 'x';
+			});
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ci 1272'));
+
+			expect(sentTexts()[0]).toContain('IP: 172.16.1.099');
+		});
+
+		it('impresora: /ci resolves by the last octet of its IP too', async () => {
+			const row = DOMAINS.impresora.fields.map((f) => (f.id === 'ip' ? '172.16.1.099' : 'x'));
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ci 099'));
+
+			expect(sentTexts()[0]).toContain('IP: 172.16.1.099');
+		});
+
+		it('impresora: /ei (editar) resolves by # Control too, landing on the field-pick keyboard', async () => {
+			const row = DOMAINS.impresora.fields.map((f) => {
+				if (f.id === 'ip') return '172.16.1.099';
+				if (f.id === 'no-control') return '1272';
+				return 'x';
+			});
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ei 1272'));
+
+			const rows = bodyOf(0).reply_markup.inline_keyboard;
+			expect(
+				rows
+					.flat()
+					.every((b: { callback_data: string }) => b.callback_data.startsWith('f:i:172.16.1.099:') || b.callback_data === encodeCb(['x'])),
+			).toBe(true);
+		});
+
+		it('an ambiguous editar match (2+ exact hits) shows a pick list instead of a field-pick keyboard', async () => {
+			const matchA = ['EQ-01', 'Juan', '10.0.0.5', '', '', ''];
+			const matchB = ['EQ-02', 'Ana', '10.0.0.5', '', '', '']; // same IP, different equipo -- contrived but exercises the tier
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [matchA, matchB] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ee 10.0.0.5'));
+
+			expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
+				[{ text: DOMAINS.equipo.listLabel(matchA), callback_data: encodeCb(['c', 'e', 'EQ-01']) }],
+				[{ text: DOMAINS.equipo.listLabel(matchB), callback_data: encodeCb(['c', 'e', 'EQ-02']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
 		});
 	});
 
@@ -386,7 +455,8 @@ describe('telegram inventory bot webhook', () => {
 		const domain = DOMAINS[domainId];
 
 		it(`shows a field-pick keyboard plus a Cancelar button for ${domainId} when the key is found, with no write`, async () => {
-			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: domain.fields.map((_, i) => `value-${i}`) });
+			const row = domain.fields.map((_, i) => (i === 0 ? 'KEY1' : `value-${i}`));
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 			await runWebhook(telegramUpdate(111111111, 1, `${alias} KEY1`));
 
@@ -400,7 +470,7 @@ describe('telegram inventory bot webhook', () => {
 		});
 
 		it(`replies with a not-found message and a Menú button for ${domainId} when the key does not exist`, async () => {
-			vi.mocked(findRowByKey).mockResolvedValue(null);
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
 
 			await runWebhook(telegramUpdate(111111111, 1, `${alias} NOPE`));
 
@@ -1025,8 +1095,8 @@ describe('telegram inventory bot webhook', () => {
 	// force_reply guided-flow pattern, and ACTION_ROLE, just wired by hand
 	// instead of through DOMAINS/resolveAlias.
 	describe('Lecturas de Tóner', () => {
-		const TONER_CREAR_IP_PROMPT = 'Escribe la IP de la impresora para registrar una lectura de tóner:';
-		const TONER_LISTAR_PROMPT = 'Escribe la IP de la impresora para ver su historial de tóner:';
+		const TONER_CREAR_IP_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora:';
+		const TONER_LISTAR_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora para ver su historial:';
 
 		it('the domain menu includes a 5th "Lecturas de Tóner" button', async () => {
 			await runWebhook(telegramUpdate(111111111, 1, '/menu'));
@@ -1470,7 +1540,7 @@ describe('telegram inventory bot webhook', () => {
 
 			expect(calledMethods()).toEqual(['sendMessage', 'answerCallbackQuery']);
 			const body = bodyOf(0);
-			expect(body.text).toBe('Escribe el número de control de servidor:');
+			expect(body.text).toBe('Escribe la IP o el último octeto:');
 			expect(body.reply_markup).toEqual({ force_reply: true });
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});
@@ -1479,13 +1549,13 @@ describe('telegram inventory bot webhook', () => {
 			'replying to the %s consultar prompt looks it up under that domain, no /ce needed',
 			async (domainId) => {
 				const domain = DOMAINS[domainId];
-				const row = domain.fields.map((_, index) => `value-${index}`);
-				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
+				const row = domain.fields.map((_, index) => (index === 0 ? 'KEY1' : `value-${index}`));
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 				await runWebhook(telegramReply(111111111, 1, 'KEY1', 501, consultarPromptTextFor(domain)));
 
-				expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }), 'KEY1');
-				expect(bodyOf(0).text).toContain(`${domain.fields[0].label}: value-0`);
+				expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }));
+				expect(bodyOf(0).text).toContain(`${domain.fields[0].label}: KEY1`);
 			},
 		);
 
@@ -1580,7 +1650,8 @@ describe('telegram inventory bot webhook', () => {
 		});
 
 		it('answers the callback exactly once with no alert text when a consultar row callback succeeds', async () => {
-			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: DOMAINS.equipo.fields.map((_, i) => `value-${i}`) });
+			const row = DOMAINS.equipo.fields.map((_, i) => (i === 0 ? 'KEY1' : `value-${i}`));
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 			await runWebhook(telegramCallback(111111111, 1, 50, encodeCb(['c', 'e', 'KEY1'])));
 
@@ -1620,17 +1691,17 @@ describe('telegram inventory bot webhook', () => {
 			const domain = DOMAINS[domainId];
 
 			it('opens the consultar card when the row is found', async () => {
-				const row = domain.fields.map((_, index) => `value-${index}`);
-				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
+				const row = domain.fields.map((_, index) => (index === 0 ? 'KEY1' : `value-${index}`));
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 				await runWebhook(telegramCallback(111111111, 1, 50, encodeCb(['c', letter, 'KEY1'])));
 
-				expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }), 'KEY1');
+				expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: domainId }));
 				expect(sentTexts()[0]).toContain(`${domain.fields[1].label}: value-1`);
 			});
 
 			it('replies not-found when the row is missing', async () => {
-				vi.mocked(findRowByKey).mockResolvedValue(null);
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
 
 				await runWebhook(telegramCallback(111111111, 1, 50, encodeCb(['c', letter, 'NOPE'])));
 
@@ -1692,7 +1763,8 @@ describe('telegram inventory bot webhook', () => {
 			});
 
 			it('an editor typing /ee still successfully opens the field-pick keyboard (regression)', async () => {
-				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: DOMAINS.equipo.fields.map((_, i) => `value-${i}`) });
+				const row = DOMAINS.equipo.fields.map((_, i) => (i === 0 ? 'EQ-01' : `value-${i}`));
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 				await runWebhook(telegramUpdate(222222222, 1, '/ee EQ-01'), undefined, envWithRoles('222222222:editor'));
 
@@ -1822,7 +1894,8 @@ describe('telegram inventory bot webhook', () => {
 			});
 
 			it("a viewer's consultar card has no Editar shortcut, only the Menú row", async () => {
-				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: DOMAINS.equipo.fields.map((_, i) => `value-${i}`) });
+				const row = DOMAINS.equipo.fields.map((_, i) => (i === 0 ? 'KEY1' : `value-${i}`));
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 				await runWebhook(telegramUpdate(333333333, 1, '/ce KEY1'), undefined, envWithRoles('333333333:viewer'));
 
@@ -1830,10 +1903,8 @@ describe('telegram inventory bot webhook', () => {
 			});
 
 			it("an editor's consultar card still has the Editar shortcut (regression)", async () => {
-				vi.mocked(findRowByKey).mockResolvedValue({
-					rowNumber: 5,
-					row: DOMAINS.equipo.fields.map((_, i) => (i === 0 ? 'KEY1' : `value-${i}`)),
-				});
+				const row = DOMAINS.equipo.fields.map((_, i) => (i === 0 ? 'KEY1' : `value-${i}`));
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 				await runWebhook(telegramUpdate(222222222, 1, '/ce KEY1'), undefined, envWithRoles('222222222:editor'));
 

@@ -1,16 +1,6 @@
 import { getGoogleAccessToken } from './google-auth';
-import {
-	deleteRow,
-	ensureHeader,
-	fetchRows,
-	findRowByKey,
-	findRowsByField,
-	insertRow,
-	updateCells,
-	type CellUpdate,
-	type FoundRow,
-} from './sheets';
-import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
+import { deleteRow, ensureHeader, fetchRows, findRowByKey, insertRow, updateCells, type CellUpdate, type FoundRow } from './sheets';
+import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig, type DomainId } from './domains';
 import { findInsertionIndex, isValidIpv4 } from './ip';
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
@@ -81,8 +71,8 @@ const MENU_PROMPT = 'Elige un tipo de registro:';
 // chosen and wired by hand alongside DOMAINS rather than inside it.
 const TONER_LETTER = 't';
 const TONER_LABEL = 'Lecturas de Tóner';
-const TONER_CREAR_IP_PROMPT = 'Escribe la IP de la impresora para registrar una lectura de tóner:';
-const TONER_LISTAR_PROMPT = 'Escribe la IP de la impresora para ver su historial de tóner:';
+const TONER_CREAR_IP_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora:';
+const TONER_LISTAR_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora para ver su historial:';
 const TONER_INVALID_VALUE = 'Valor inválido. Escribe';
 const LOW_TONER_THRESHOLD = 20;
 const TONER_SEED_CAPTURADO_POR = 'Migración inicial';
@@ -173,8 +163,19 @@ function actionMenuKeyboard(domain: DomainConfig, role: Role): InlineKeyboardMar
 // bot asks, the user just types the number, no /ce required. Telegram's
 // editMessageText can't attach a ForceReply (only inline keyboards), so this
 // sends a fresh message rather than editing the menu in place.
+// Spelled out explicitly per domain (not a generic "escribe la clave") so the
+// prompt itself sets correct expectations -- confusion like typing a name or
+// a control number where only an exact key used to work came from prompts
+// that didn't say what else was accepted.
+const CONSULTAR_HINT: Record<DomainId, string> = {
+	equipo: 'el número de control o el nombre de usuario',
+	servidor: 'la IP o el último octeto',
+	impresora: 'la IP, el último octeto, o el # de control',
+	'ip-libre': 'la IP',
+};
+
 function consultarPromptText(domain: DomainConfig): string {
-	return `Escribe el número de control de ${domain.label.toLowerCase()}:`;
+	return `Escribe ${CONSULTAR_HINT[domain.id]}:`;
 }
 
 const CONSULTAR_PROMPT_DOMAIN: Record<string, DomainConfig> = Object.fromEntries(
@@ -208,28 +209,18 @@ async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, k
 	}
 
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, key);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, domain, key);
 
-	if (found) {
-		await sendConsultarCard(env, chatId, domain, found, role);
+	if (resolution.kind === 'found') {
+		await sendConsultarCard(env, chatId, domain, resolution.row, role);
 		return;
 	}
 
-	if (domain.searchField) {
-		const matches = await findRowsByField(accessToken, env.SHEET_ID, domain, domain.searchField, key);
-
-		if (matches.length === 1) {
-			await sendConsultarCard(env, chatId, domain, matches[0], role);
-			return;
-		}
-
-		if (matches.length > 1) {
-			const rows = matches.map(({ row }) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, row[0]]))]);
-			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Encontré ${matches.length} coincidencias para "${key}":`, {
-				reply_markup: keyboard([...rows, menuButtonRow()]),
-			});
-			return;
-		}
+	if (resolution.kind === 'ambiguous') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Encontré ${resolution.matches.length} coincidencias para "${key}":`, {
+			reply_markup: ambiguousMatchesKeyboard(domain, resolution.matches),
+		});
+		return;
 	}
 
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
@@ -249,15 +240,27 @@ async function handleEditar(env: Env, chatId: number, domain: DomainConfig, part
 	}
 
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, key);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, domain, key);
 
-	if (!found) {
+	if (resolution.kind === 'not-found') {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
 		return;
 	}
 
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué campo de ${key} quieres editar?`, {
-		reply_markup: fieldPickKeyboard(domain, key),
+	if (resolution.kind === 'ambiguous') {
+		// Land on the same pick list consultar uses rather than a dedicated
+		// edit-picker: the user taps the right record's consultar card, then
+		// its own Editar button. Ambiguity is rare (2+ exact/name matches),
+		// so this one extra tap beats building a second callback path.
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Encontré ${resolution.matches.length} coincidencias para "${key}", elige una:`, {
+			reply_markup: ambiguousMatchesKeyboard(domain, resolution.matches),
+		});
+		return;
+	}
+
+	const realKey = resolution.row.row[0];
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué campo de ${realKey} quieres editar?`, {
+		reply_markup: fieldPickKeyboard(domain, realKey),
 	});
 }
 
@@ -410,43 +413,68 @@ async function handleTonerCrearPrompt(env: Env, userId: string, chatId: number, 
 	await putFlow(env.FLOW_KV, userId, flow);
 }
 
-type ImpresoraIpResolution = { kind: 'found'; row: FoundRow } | { kind: 'not-found' } | { kind: 'ambiguous'; ips: string[] };
+type IdentifierResolution = { kind: 'found'; row: FoundRow } | { kind: 'not-found' } | { kind: 'ambiguous'; matches: FoundRow[] };
 
 /**
- * Resolves a user-typed printer identifier to exactly one Impresora row.
- * People reach for whichever identifier they already have in front of them --
- * the full IP, just its last octet, or the printer's "# Control" number (the
- * same field equipo/servidor use) -- so this tries, in order:
- *   1. An exact match against IP or # Control (trimmed both sides, same
- *      tolerance as findRowByKey, since a stray space on a real cell must not
- *      silently break the lookup).
- *   2. If no exact match, the *last* dot-separated segment of every known
- *      printer IP, so typing e.g. "099" finds "172.16.1.099" without the
- *      full address.
- * Exact matches are checked as their own tier and returned before the
- * last-octet fallback ever runs, so an unrelated printer's last octet
- * coincidentally matching the input can never shadow an exact hit. Zero
- * matches at either tier -> not-found; 2+ matches within a tier (e.g. two
- * printers sharing a last octet across subnets) -> ambiguous, so the caller
- * asks the user to be more specific instead of guessing which one they meant.
+ * Resolves a user-typed identifier to exactly one row in `domain`. People
+ * reach for whichever identifier they already have in front of them -- the
+ * key, an IP (full or last octet), a "# Control" number, or a name -- so this
+ * tries progressively fuzzier criteria until exactly one match survives:
+ *   1. Exact match (trimmed both sides, same tolerance as findRowByKey, since
+ *      a stray space on a real cell must not silently break an otherwise-
+ *      exact match) against the key field, or the domain's 'ip'/'no-control'
+ *      fields when it has them (equipo's key already *is* 'no-control';
+ *      impresora's key already *is* 'ip' -- checking both is a harmless
+ *      redundancy there and the only way either field gets checked on the
+ *      other domain).
+ *   2. If the domain declares a `searchField` (e.g. equipo's 'usuario'), a
+ *      case-insensitive substring match against it.
+ *   3. If the domain has an 'ip' field, the *last* dot-separated segment of
+ *      every known IP, so typing e.g. "099" finds "172.16.1.099" without
+ *      the full address.
+ * Each tier is checked in full before falling through to the next, so a
+ * later, fuzzier tier can never shadow an earlier, more specific match. Zero
+ * matches at every tier -> not-found; 2+ matches within one tier -> ambiguous,
+ * so the caller offers them as a pick list rather than guessing which one was
+ * meant.
  */
-async function resolveImpresora(accessToken: string, sheetId: string, input: string): Promise<ImpresoraIpResolution> {
+async function resolveIdentifier(accessToken: string, sheetId: string, domain: DomainConfig, input: string): Promise<IdentifierResolution> {
 	const trimmed = input.trim();
-	const { rows } = await fetchRows(accessToken, sheetId, DOMAINS.impresora);
+	const { rows } = await fetchRows(accessToken, sheetId, domain);
 	const withRowNumbers = rows.map((row, index) => ({ rowNumber: index + 2, row }));
-	const noControlIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'no-control');
 
-	const exact = withRowNumbers.filter(({ row }) => (row[0] ?? '').trim() === trimmed || (row[noControlIndex] ?? '').trim() === trimmed);
+	const ipIndex = domain.fields.findIndex((f) => f.id === 'ip');
+	const noControlIndex = domain.fields.findIndex((f) => f.id === 'no-control');
+	const identifierIndexes = [...new Set([0, ipIndex, noControlIndex].filter((i) => i !== -1))];
+
+	const exact = withRowNumbers.filter(({ row }) => identifierIndexes.some((i) => (row[i] ?? '').trim() === trimmed));
 	if (exact.length === 1) return { kind: 'found', row: exact[0] };
-	if (exact.length > 1) return { kind: 'ambiguous', ips: exact.map((m) => m.row[0]) };
+	if (exact.length > 1) return { kind: 'ambiguous', matches: exact };
 
-	const byOctet = withRowNumbers.filter(({ row }) => (row[0] ?? '').trim().split('.').pop() === trimmed);
-	if (byOctet.length === 1) return { kind: 'found', row: byOctet[0] };
-	if (byOctet.length === 0) return { kind: 'not-found' };
-	return { kind: 'ambiguous', ips: byOctet.map((m) => m.row[0]) };
+	if (domain.searchField) {
+		const searchIndex = domain.fields.findIndex((f) => f.id === domain.searchField);
+		const needle = trimmed.toLowerCase();
+		const bySearch = withRowNumbers.filter(({ row }) => (row[searchIndex] ?? '').toLowerCase().includes(needle));
+		if (bySearch.length === 1) return { kind: 'found', row: bySearch[0] };
+		if (bySearch.length > 1) return { kind: 'ambiguous', matches: bySearch };
+	}
+
+	if (ipIndex !== -1) {
+		const byOctet = withRowNumbers.filter(({ row }) => (row[ipIndex] ?? '').trim().split('.').pop() === trimmed);
+		if (byOctet.length === 1) return { kind: 'found', row: byOctet[0] };
+		if (byOctet.length > 0) return { kind: 'ambiguous', matches: byOctet };
+	}
+
+	return { kind: 'not-found' };
 }
 
-function ambiguousIpText(input: string, ips: string[]): string {
+function ambiguousMatchesKeyboard(domain: DomainConfig, matches: FoundRow[]): InlineKeyboardMarkup {
+	const rows = matches.map(({ row }) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, row[0]]))]);
+	return keyboard([...rows, menuButtonRow()]);
+}
+
+function ambiguousIpText(input: string, matches: FoundRow[]): string {
+	const ips = matches.map((m) => m.row[0]);
 	return `Hay ${ips.length} impresoras que coinciden con "${input}":\n${ips.join('\n')}\nEscribe la IP completa.`;
 }
 
@@ -459,7 +487,7 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 
 	const input = text.trim();
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const resolution = await resolveImpresora(accessToken, env.SHEET_ID, input);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, DOMAINS.impresora, input);
 
 	if (resolution.kind === 'not-found') {
 		await clearFlow(env.FLOW_KV, userId);
@@ -468,7 +496,7 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 	}
 	if (resolution.kind === 'ambiguous') {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.ips));
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches));
 		return;
 	}
 
@@ -837,14 +865,14 @@ async function handleTonerListarReply(env: Env, chatId: number, input: string, r
 	}
 
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const resolution = await resolveImpresora(accessToken, env.SHEET_ID, input);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, DOMAINS.impresora, input);
 
 	if (resolution.kind === 'not-found') {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`);
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.ips));
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches));
 		return;
 	}
 

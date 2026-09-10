@@ -414,33 +414,40 @@ type ImpresoraIpResolution = { kind: 'found'; row: FoundRow } | { kind: 'not-fou
 
 /**
  * Resolves a user-typed printer identifier to exactly one Impresora row.
- * Tries an exact IP match first (the common case, and the only lookup that
- * needs no extra request); if that misses, falls back to matching the input
- * against the *last* dot-separated segment of every known printer IP, so
- * typing just the last octet (e.g. "099") finds "172.16.1.099" without
- * requiring the full address. Zero matches -> not-found; 2+ matches (two
+ * People reach for whichever identifier they already have in front of them --
+ * the full IP, just its last octet, or the printer's "# Control" number (the
+ * same field equipo/servidor use) -- so this tries, in order:
+ *   1. An exact match against IP or # Control (trimmed both sides, same
+ *      tolerance as findRowByKey, since a stray space on a real cell must not
+ *      silently break the lookup).
+ *   2. If no exact match, the *last* dot-separated segment of every known
+ *      printer IP, so typing e.g. "099" finds "172.16.1.099" without the
+ *      full address.
+ * Exact matches are checked as their own tier and returned before the
+ * last-octet fallback ever runs, so an unrelated printer's last octet
+ * coincidentally matching the input can never shadow an exact hit. Zero
+ * matches at either tier -> not-found; 2+ matches within a tier (e.g. two
  * printers sharing a last octet across subnets) -> ambiguous, so the caller
  * asks the user to be more specific instead of guessing which one they meant.
  */
-async function resolveImpresoraIp(accessToken: string, sheetId: string, input: string): Promise<ImpresoraIpResolution> {
+async function resolveImpresora(accessToken: string, sheetId: string, input: string): Promise<ImpresoraIpResolution> {
 	const trimmed = input.trim();
-	const exact = await findRowByKey(accessToken, sheetId, DOMAINS.impresora, trimmed);
-	if (exact) return { kind: 'found', row: exact };
-
 	const { rows } = await fetchRows(accessToken, sheetId, DOMAINS.impresora);
-	// Same whitespace tolerance as findRowByKey's exact path: a stray trailing
-	// space on the real cell must not break the last-octet comparison either.
-	const matches = rows
-		.map((row, index) => ({ rowNumber: index + 2, row }))
-		.filter(({ row }) => (row[0] ?? '').trim().split('.').pop() === trimmed);
+	const withRowNumbers = rows.map((row, index) => ({ rowNumber: index + 2, row }));
+	const noControlIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'no-control');
 
-	if (matches.length === 1) return { kind: 'found', row: matches[0] };
-	if (matches.length === 0) return { kind: 'not-found' };
-	return { kind: 'ambiguous', ips: matches.map((m) => m.row[0]) };
+	const exact = withRowNumbers.filter(({ row }) => (row[0] ?? '').trim() === trimmed || (row[noControlIndex] ?? '').trim() === trimmed);
+	if (exact.length === 1) return { kind: 'found', row: exact[0] };
+	if (exact.length > 1) return { kind: 'ambiguous', ips: exact.map((m) => m.row[0]) };
+
+	const byOctet = withRowNumbers.filter(({ row }) => (row[0] ?? '').trim().split('.').pop() === trimmed);
+	if (byOctet.length === 1) return { kind: 'found', row: byOctet[0] };
+	if (byOctet.length === 0) return { kind: 'not-found' };
+	return { kind: 'ambiguous', ips: byOctet.map((m) => m.row[0]) };
 }
 
 function ambiguousIpText(input: string, ips: string[]): string {
-	return `Hay ${ips.length} impresoras cuya IP termina en "${input}":\n${ips.join('\n')}\nEscribe la IP completa.`;
+	return `Hay ${ips.length} impresoras que coinciden con "${input}":\n${ips.join('\n')}\nEscribe la IP completa.`;
 }
 
 async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string, role: Role): Promise<void> {
@@ -452,11 +459,11 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 
 	const input = text.trim();
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const resolution = await resolveImpresoraIp(accessToken, env.SHEET_ID, input);
+	const resolution = await resolveImpresora(accessToken, env.SHEET_ID, input);
 
 	if (resolution.kind === 'not-found') {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré una impresora con IP "${input}".`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`);
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
@@ -830,10 +837,10 @@ async function handleTonerListarReply(env: Env, chatId: number, input: string, r
 	}
 
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const resolution = await resolveImpresoraIp(accessToken, env.SHEET_ID, input);
+	const resolution = await resolveImpresora(accessToken, env.SHEET_ID, input);
 
 	if (resolution.kind === 'not-found') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré una impresora con IP "${input}".`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`);
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {

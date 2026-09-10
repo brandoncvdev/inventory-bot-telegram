@@ -1080,17 +1080,11 @@ describe('telegram inventory bot webhook', () => {
 
 			it('an unknown IP replied at the ip step errors, clears the flow, and asks nothing further', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
-				vi.mocked(findRowByKey).mockResolvedValue(null);
 				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
 
 				await runWebhook(telegramReply(111111111, 1, '10.0.0.99', 501));
 
-				expect(findRowByKey).toHaveBeenCalledWith(
-					'fake-access-token',
-					testEnv.SHEET_ID,
-					expect.objectContaining({ id: 'impresora' }),
-					'10.0.0.99',
-				);
+				expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'impresora' }));
 				expect(sentTexts()[0]).toContain('10.0.0.99');
 				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
 				expect(putFlow).not.toHaveBeenCalled();
@@ -1125,6 +1119,20 @@ describe('telegram inventory bot webhook', () => {
 				expect(bodyOf(0).text).toBe('Escribe el valor de NEGRO (0-100):');
 			});
 
+			it('typing the printer\'s "# Control" number (not its IP) also resolves it', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
+				vi.mocked(fetchRows).mockResolvedValue({
+					header: [],
+					rows: [['172.16.1.099', '', '', '', '', 'B/N', '1272', '']],
+				});
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 502 } }));
+
+				await runWebhook(telegramReply(111111111, 1, '1272', 501));
+
+				expect(bodyOf(0).text).toBe('Escribe el valor de NEGRO (0-100):');
+				expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ key: '172.16.1.099' }));
+			});
+
 			it('an ambiguous last octet (matches 2+ printers) asks for the full IP instead of guessing', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
 				vi.mocked(findRowByKey).mockResolvedValue(null);
@@ -1147,7 +1155,7 @@ describe('telegram inventory bot webhook', () => {
 
 			it('a B/N printer (TIPO unset, treated the same as B/N) only prompts for NEGRO', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
-				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: ['172.16.1.099'] });
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.099']] });
 				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 502 } }));
 
 				await runWebhook(telegramReply(111111111, 1, '172.16.1.099', 501));
@@ -1163,7 +1171,7 @@ describe('telegram inventory bot webhook', () => {
 			it('a B/N printer with TIPO explicitly "B/N" behaves the same', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
 				const row = DOMAINS.impresora.fields.map((f) => (f.id === 'tipo' ? 'B/N' : f.id === 'ip' ? '172.16.1.099' : 'x'));
-				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 				await runWebhook(telegramReply(111111111, 1, '172.16.1.099', 501));
 
@@ -1173,7 +1181,7 @@ describe('telegram inventory bot webhook', () => {
 			it('a COLOR printer prompts for all four values', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
 				const row = DOMAINS.impresora.fields.map((f) => (f.id === 'tipo' ? 'COLOR' : f.id === 'ip' ? '172.16.1.028' : 'x'));
-				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row });
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 				await runWebhook(telegramReply(111111111, 1, '172.16.1.028', 501));
 
@@ -1340,7 +1348,7 @@ describe('telegram inventory bot webhook', () => {
 			});
 
 			it('replying with an IP shows its history, most-recent-first, paginated', async () => {
-				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: ['172.16.1.099'] });
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.099']] });
 				vi.mocked(findTonerReadingsByIp).mockResolvedValue([
 					['2026-08-01', '172.16.1.099', '80', '', '', '', 'Juan'],
 					['2026-09-01', '172.16.1.099', '60', '', '', '', 'Ana'],
@@ -1356,7 +1364,7 @@ describe('telegram inventory bot webhook', () => {
 			});
 
 			it('reports no readings for an IP with none, without erroring', async () => {
-				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: ['10.0.0.1'] });
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['10.0.0.1']] });
 				vi.mocked(findTonerReadingsByIp).mockResolvedValue([]);
 
 				await runWebhook(telegramReply(111111111, 1, '10.0.0.1', 501, TONER_LISTAR_PROMPT));

@@ -2539,6 +2539,18 @@ describe('telegram inventory bot webhook', () => {
 					expect(sentTexts()).toEqual(['Creación cancelada.']);
 				});
 
+				it('tapping the "Cancelar" button on the Confirmar/Cancelar summary clears the flow without writing', async () => {
+					vi.mocked(getFlow).mockResolvedValue(
+						pendingReporteCrearFlow({ reporteCrearStage: 'detalle', key: '172.16.1.099', value: 'ADF presenta fallas' }),
+					);
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['x'])));
+
+					expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+					expect(createMantenimientoReport).not.toHaveBeenCalled();
+					expect(sentTexts()[0]).toBe('Creación cancelada.');
+				});
+
 				it('Confirmar calls createMantenimientoReport with the ip+detalle, logs audit, clears the flow', async () => {
 					vi.mocked(getFlow).mockResolvedValue(
 						pendingReporteCrearFlow({ reporteCrearStage: 'detalle', key: '172.16.1.099', value: 'ADF presenta fallas' }),

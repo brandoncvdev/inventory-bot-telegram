@@ -3,24 +3,41 @@ import type { DomainId } from './domains';
 /**
  * Which guided flow is in flight: editing a field, creating a new ip-libre
  * row, deleting one, capturing a new toner reading ('toner' -- see
- * tonerStage/tonerTipo below), advancing a tinta report through its
- * levantamiento/entrega steps ('reporte' -- see reporteStage/reporteRowNumber/
- * reporteColor below), or resolving a printer for a manual Stock seed
+ * tonerStage/tonerTipo below), advancing ANY open report (tinta's
+ * levantamiento/entrega, or limpieza/mantenimiento's inicio/cierre) through
+ * "Actualizar reporte" ('reporte' -- see reporteStage/reporteRowNumber/
+ * reporteColor below), resolving a printer for a manual Stock seed
  * ('stock' -- a single force_reply for the printer identifier; once
  * resolved, no FlowState survives -- cartridge color and the write itself
  * happen via a direct button tap, same as the low-stock follow-up's
- * Pedir/Usar buttons).
+ * Pedir/Usar buttons), or creating a new limpieza/mantenimiento report
+ * ('reporteCrear' -- see reporteCrearStage below: same "resolve printer via
+ * force_reply, then a direct button tap" shape as 'stock' for the ip step,
+ * plus one extra force_reply + Confirmar/Cancelar step for mantenimiento's
+ * free-text detalle).
  */
-export type FlowKind = 'edit' | 'create' | 'delete' | 'toner' | 'reporte' | 'stock';
+export type FlowKind = 'edit' | 'create' | 'delete' | 'toner' | 'reporte' | 'stock' | 'reporteCrear';
 
 /** Which step of the toner Crear flow is in progress (kind 'toner' only). */
 export type TonerStage = 'ip' | 'values';
 
 /** Which step of the Reportes "Actualizar reporte" flow is in progress (kind
- * 'reporte' only): 'levantamiento' captures the proveedor's report number
- * (ESTADO pendiente de pedido -> esperando entrega); 'entrega' captures the
- * delivery date (ESTADO esperando entrega -> entregado). */
-export type ReporteStage = 'levantamiento' | 'entrega';
+ * 'reporte' only). Two distinct lifecycles share this one flow: tinta's
+ * 'levantamiento' (captures the proveedor's report number, ESTADO pendiente
+ * de pedido -> esperando entrega) and 'entrega' (captures the delivery date,
+ * ESTADO esperando entrega -> entregado); limpieza/mantenimiento's 'inicio'
+ * (captures the fecha de inicio, ESTADO pendiente -> en proceso) and 'cierre'
+ * (captures the fecha de cierre + optional observaciones, ESTADO en proceso
+ * -> cerrado). Which pair applies is decided by the selected report's TIPO,
+ * not by the stage name alone -- see index.ts's beginReporteUpdate. */
+export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre';
+
+/** Which step of the Reportes "Crear reporte" flow is in progress (kind
+ * 'reporteCrear' only): 'ip' resolves the printer (mirrors tonerStage 'ip');
+ * once resolved, a direct button tap either writes a limpieza report right
+ * away or starts the 'detalle' step, which force_replies for mantenimiento's
+ * free-text detail before its own Confirmar/Cancelar step. */
+export type ReporteCrearStage = 'ip' | 'detalle';
 
 /**
  * KV-backed guided flow state (edit/create/delete), one active flow per user.
@@ -33,7 +50,8 @@ export interface FlowState {
 	v: 1;
 	kind: FlowKind;
 	domain: DomainId;
-	/** 'edit'/'delete': the existing row's key. 'create': unused until the new value is captured. */
+	/** 'edit'/'delete': the existing row's key. 'create': unused until the new value is captured.
+	 * 'reporteCrear': unused at stage 'ip'; the resolved printer's IP once stage 'detalle' begins. */
 	key: string;
 	/** 'edit' only. */
 	fieldId?: string;
@@ -43,6 +61,10 @@ export interface FlowState {
 	 * 'edit': the new field value. 'create': the new IP, once validated.
 	 * 'toner' (stage 'values' only): the raw, already-validated reply text
 	 * (e.g. "80" or "80 30 20 90"), re-parsed at confirm time.
+	 * 'reporte' (stage 'cierre' only): the raw reply text ("YYYY-MM-DD" or
+	 * "YYYY-MM-DD observaciones..."), re-parsed at confirm time (same reasoning
+	 * as 'toner' stage 'values' above).
+	 * 'reporteCrear' (stage 'detalle' only): the free-text mantenimiento detalle.
 	 */
 	value?: string;
 	/** 'toner' only: which step of the Crear flow is in progress. */
@@ -58,12 +80,16 @@ export interface FlowState {
 	 * rows are only ever appended and updated in place (never inserted/deleted
 	 * mid-list, unlike ip-libre), so -- unlike D5's rowNumber rule for
 	 * domain-config rows -- a cached rowNumber here can't go stale mid-flow;
-	 * recordLevantamiento/recordEntrega still re-validate the row's ESTADO
-	 * before writing, as defense in depth against a state change since select. */
+	 * recordLevantamiento/recordEntrega/recordInicio/recordCierre still
+	 * re-validate the row's ESTADO before writing, as defense in depth against
+	 * a state change since select. */
 	reporteRowNumber?: number;
 	/** 'reporte' only: the report's COLOR, carried forward for display and to
-	 * close the loop into Stock (addStockUnit) once entrega is recorded. */
+	 * close the loop into Stock (addStockUnit) once entrega is recorded.
+	 * Always blank for limpieza/mantenimiento (COLOR is a tinta-only concept). */
 	reporteColor?: string;
+	/** 'reporteCrear' only: which step of "Crear reporte" is in progress. */
+	reporteCrearStage?: ReporteCrearStage;
 	createdAt: number;
 	expiresAt: number;
 }

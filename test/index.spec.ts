@@ -1912,7 +1912,7 @@ describe('telegram inventory bot webhook', () => {
 				await runWebhook(telegramReply(111111111, 1, '172.16.1.099', 601));
 
 				const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
-				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Negro', '◀ Menú']);
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Negro', '❌ Cancelar', '◀ Menú']);
 				expect(buttons[0].callback_data).toBe(encodeCb(['ks', 'negro', '172.16.1.099']));
 				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
 			});
@@ -1924,7 +1924,7 @@ describe('telegram inventory bot webhook', () => {
 				await runWebhook(telegramReply(111111111, 1, '172.16.1.099', 601));
 
 				const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
-				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Negro', 'Azul', 'Rosa', 'Amarillo', '◀ Menú']);
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Negro', 'Azul', 'Rosa', 'Amarillo', '❌ Cancelar', '◀ Menú']);
 			});
 
 			it('tapping a cartridge color adds 1 unit originated for that printer, logs audit, confirms', async () => {
@@ -2470,6 +2470,7 @@ describe('telegram inventory bot webhook', () => {
 				expect(buttons.map((b: { text: string }) => b.text)).toEqual([
 					'Limpieza General',
 					'Mantenimiento Preventivo y Correctivo',
+					'❌ Cancelar',
 					'◀ Menú',
 				]);
 				expect(buttons[0].callback_data).toBe(encodeCb(['rcl', '172.16.1.099']));

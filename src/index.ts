@@ -402,6 +402,12 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 }
 
 function cancelMessageFor(kind: FlowKind | undefined): string {
+	// undefined only happens when there's no FlowState at all to describe --
+	// e.g. tapping ❌ Cancelar on a picker screen reached *after* the ip-step's
+	// FlowState was already cleared (stockAgregarColorKeyboard,
+	// reportesCrearMotivoKeyboard). Don't fall through to the 'edit' default
+	// below, which would wrongly say "Edición cancelada." for a creation pick.
+	if (kind === undefined) return 'Cancelado.';
 	if (kind === 'create' || kind === 'toner' || kind === 'stock' || kind === 'reporteCrear') return 'Creación cancelada.';
 	if (kind === 'delete') return 'Eliminación cancelada.';
 	if (kind === 'reporte') return 'Actualización cancelada.';
@@ -1307,7 +1313,11 @@ async function handleStockListar(env: Env, chatId: number, role: Role): Promise<
 function stockAgregarColorKeyboard(ip: string, tonerTipo: 'B/N' | 'COLOR'): InlineKeyboardMarkup {
 	const colors = tonerTipo === 'COLOR' ? TONER_COLOR_LABELS : TONER_COLOR_LABELS.filter((c) => c.id === 'negro');
 	const rows = colors.map(({ id, label }) => [button(label, encodeCb(['ks', id, ip]))]);
-	return keyboard([...rows, menuButtonRow()]);
+	// An explicit ❌ Cancelar (not just ◀ Menú) -- this project's standing
+	// convention is every create/edit flow gets a visible Cancelar button.
+	// No FlowState survives to this screen (see handleStockAgregarReply), but
+	// 'x' tolerates that fine (handleCancelFlow / cancelMessageFor(undefined)).
+	return keyboard([...rows, [button('❌ Cancelar', encodeCb(['x']))], menuButtonRow()]);
 }
 
 async function handleStockAgregarPrompt(env: Env, userId: string, chatId: number, role: Role): Promise<void> {
@@ -1397,9 +1407,12 @@ async function handleReportesCrearPrompt(env: Env, userId: string, chatId: numbe
 // Both motivo buttons carry the resolved ip themselves (kind 'rcl'/'rcm'), same
 // "the tap carries what it needs" reasoning as stockAgregarColorKeyboard's 'ks'.
 function reportesCrearMotivoKeyboard(ip: string): InlineKeyboardMarkup {
+	// Explicit ❌ Cancelar alongside ◀ Menú, same reasoning as
+	// stockAgregarColorKeyboard's identical addition.
 	return keyboard([
 		[button('Limpieza General', encodeCb(['rcl', ip]))],
 		[button('Mantenimiento Preventivo y Correctivo', encodeCb(['rcm', ip]))],
+		[button('❌ Cancelar', encodeCb(['x']))],
 		menuButtonRow(),
 	]);
 }

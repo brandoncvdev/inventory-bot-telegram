@@ -2112,7 +2112,7 @@ describe('telegram inventory bot webhook', () => {
 				);
 			});
 
-			it('exactly one open report in "esperando entrega" prompts for the entrega date', async () => {
+			it('exactly one open report in "esperando entrega" shows the fecha-de-hoy decision screen (no typing yet)', async () => {
 				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.028', '', '', '', '', '', '', '']] });
 				vi.mocked(findOpenReportsByIp).mockResolvedValue([
 					{
@@ -2120,11 +2120,13 @@ describe('telegram inventory bot webhook', () => {
 						row: ['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'esperando entrega', '2026-09-02', 'PROV-1', '', ''],
 					},
 				]);
-				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 701 } }));
 
 				await runWebhook(telegramReply(111111111, 1, '172.16.1.028', 501, REPORTES_ACTUALIZAR_PROMPT));
 
-				expect(bodyOf(0).text).toBe('Escribe la fecha de entrega (YYYY-MM-DD):');
+				expect(bodyOf(0).text).toContain('Fecha de entrega');
+				expect(bodyOf(0).text).toContain('(hoy)');
+				const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Usar hoy', 'Escribir otra fecha', '❌ Cancelar', '◀ Menú']);
 				expect(putFlow).toHaveBeenCalledWith(
 					testEnv.FLOW_KV,
 					'111111111',
@@ -2152,11 +2154,10 @@ describe('telegram inventory bot webhook', () => {
 				vi.mocked(findOpenReportsByIp).mockResolvedValue([
 					{ rowNumber: 6, row: ['2026-09-01', '172.16.1.028', 'tinta', 'azul', 'd2', 'esperando entrega', '2026-09-02', 'P1', '', ''] },
 				]);
-				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 701 } }));
 
 				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rr', '172.16.1.028', '6'])));
 
-				expect(bodyOf(0).text).toBe('Escribe la fecha de entrega (YYYY-MM-DD):');
+				expect(bodyOf(0).text).toContain('Fecha de entrega');
 			});
 
 			it('replying "cancelar" at either capture step clears the flow', async () => {
@@ -2242,16 +2243,17 @@ describe('telegram inventory bot webhook', () => {
 			});
 
 			describe('limpieza/correctivo lifecycle (inicio -> cierre), generalized from tinta', () => {
-				it('exactly one open correctivo report in "pendiente" prompts for the fecha de inicio', async () => {
+				it('exactly one open correctivo report in "pendiente" shows the fecha-de-hoy decision screen', async () => {
 					vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.028', '', '', '', '', '', '', '']] });
 					vi.mocked(findOpenReportsByIp).mockResolvedValue([
 						{ rowNumber: 9, row: ['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''] },
 					]);
-					fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 701 } }));
 
 					await runWebhook(telegramReply(111111111, 1, '172.16.1.028', 501, REPORTES_ACTUALIZAR_PROMPT));
 
-					expect(bodyOf(0).text).toBe('Escribe la fecha de inicio (visita del técnico) en YYYY-MM-DD:');
+					expect(bodyOf(0).text).toContain('Fecha de inicio');
+					const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+					expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Usar hoy', 'Escribir otra fecha', '❌ Cancelar', '◀ Menú']);
 					expect(putFlow).toHaveBeenCalledWith(
 						testEnv.FLOW_KV,
 						'111111111',
@@ -2259,24 +2261,58 @@ describe('telegram inventory bot webhook', () => {
 					);
 				});
 
-				it('exactly one open limpieza report in "en proceso" prompts for the fecha de cierre (mentions optional observaciones)', async () => {
+				it('exactly one open limpieza report in "en proceso" shows the fecha-de-hoy decision screen for cierre', async () => {
 					vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.028', '', '', '', '', '', '', '']] });
 					vi.mocked(findOpenReportsByIp).mockResolvedValue([
 						{
 							rowNumber: 9,
-							row: ['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'en proceso', '2026-09-05', '', '', ''],
+							row: ['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'en proceso', '2026-09-05', '', '', ''],
 						},
 					]);
-					fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 701 } }));
 
 					await runWebhook(telegramReply(111111111, 1, '172.16.1.028', 501, REPORTES_ACTUALIZAR_PROMPT));
 
-					expect(bodyOf(0).text).toBe('Escribe la fecha de cierre (YYYY-MM-DD). Si quieres, agrega observaciones después de la fecha:');
+					expect(bodyOf(0).text).toContain('Fecha de cierre');
+					const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+					expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Usar hoy', 'Escribir otra fecha', '❌ Cancelar', '◀ Menú']);
 					expect(putFlow).toHaveBeenCalledWith(
 						testEnv.FLOW_KV,
 						'111111111',
 						expect.objectContaining({ kind: 'reporte', reporteStage: 'cierre', reporteRowNumber: 9, key: '172.16.1.028' }),
 					);
+				});
+
+				describe('inicio: "Usar hoy" / "Escribir otra fecha"', () => {
+					it('tapping "Usar hoy" shows the Confirmar/Cancelar summary with today\'s date, no write yet', async () => {
+						vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'inicio', reporteColor: '' }));
+
+						await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rh'])));
+
+						expect(recordInicio).not.toHaveBeenCalled();
+						expect(bodyOf(0).text).toMatch(/\d{4}-\d{2}-\d{2}/);
+						const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
+						expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
+					});
+
+					it('tapping "Escribir otra fecha" sends the manual date force_reply, no write yet', async () => {
+						vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'inicio', reporteColor: '' }));
+						fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 702 } }));
+
+						await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rf'])));
+
+						expect(bodyOf(0).text).toBe('Escribe la fecha de inicio (visita del técnico) en YYYY-MM-DD:');
+						expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+						expect(putFlow).toHaveBeenCalledWith(
+							testEnv.FLOW_KV,
+							'111111111',
+							expect.objectContaining({ reporteStage: 'inicio', promptMessageId: 702 }),
+						);
+					});
+
+					it('a viewer tapping either button gets an insufficient-role alert', async () => {
+						await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['rh'])), undefined, envWithRoles('333333333:viewer'));
+						expect(bodyOf(0)).toMatchObject({ show_alert: true });
+					});
 				});
 
 				it('an invalid inicio date is rejected, no confirm step', async () => {
@@ -2312,53 +2348,120 @@ describe('telegram inventory bot webhook', () => {
 					expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
 				});
 
-				it('an invalid cierre date (first token) is rejected, no confirm step', async () => {
-					vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'cierre', reporteColor: '' }));
+				describe('cierre: fecha decision, then observaciones', () => {
+					it('tapping "Usar hoy" advances straight to the observaciones force_reply, fecha fixed to today', async () => {
+						vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'cierre', reporteColor: '' }));
+						fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 703 } }));
 
-					await runWebhook(telegramReply(111111111, 1, 'not-a-date se cambiaron las gomas', 701));
+						await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rh'])));
 
-					expect(sentTexts()[0]).toContain('inválida');
-					expect(putFlow).not.toHaveBeenCalled();
-				});
+						expect(recordCierre).not.toHaveBeenCalled();
+						expect(bodyOf(0).text).toContain('observaciones');
+						expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+						expect(putFlow).toHaveBeenCalledWith(
+							testEnv.FLOW_KV,
+							'111111111',
+							expect.objectContaining({
+								reporteStage: 'cierre-observaciones',
+								reporteFechaCierre: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+								promptMessageId: 703,
+							}),
+						);
+					});
 
-				it('a cierre reply with only a date shows Confirmar/Cancelar, no observaciones in the summary', async () => {
-					vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'cierre', reporteColor: '' }));
+					it('tapping "Escribir otra fecha" sends the date-only force_reply (no combined observaciones wording)', async () => {
+						vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'cierre', reporteColor: '' }));
+						fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 704 } }));
 
-					await runWebhook(telegramReply(111111111, 1, '2026-09-06', 701));
+						await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rf'])));
 
-					expect(recordCierre).not.toHaveBeenCalled();
-					expect(bodyOf(0).text).not.toContain('Observaciones');
-					const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
-					expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
-				});
+						expect(bodyOf(0).text).toBe('Escribe la fecha de cierre en formato YYYY-MM-DD:');
+						expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+					});
 
-				it('a cierre reply with trailing observaciones shows them in the Confirmar/Cancelar summary', async () => {
-					vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'cierre', reporteColor: '' }));
+					it('an invalid typed cierre date is rejected, still at stage cierre', async () => {
+						vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'cierre', reporteColor: '' }));
 
-					await runWebhook(telegramReply(111111111, 1, '2026-09-06 Se reemplazó el rodillo', 701));
+						await runWebhook(telegramReply(111111111, 1, 'not-a-date', 701));
 
-					expect(bodyOf(0).text).toContain('Se reemplazó el rodillo');
-				});
+						expect(sentTexts()[0]).toContain('inválida');
+						expect(putFlow).not.toHaveBeenCalled();
+					});
 
-				it('Confirmar on cierre (date only) calls recordCierre without observaciones, clears the flow', async () => {
-					vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'cierre', value: '2026-09-06', reporteColor: '' }));
+					it('a valid typed cierre date advances to the observaciones force_reply, fecha stored', async () => {
+						vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'cierre', reporteColor: '' }));
+						fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 705 } }));
 
-					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+						await runWebhook(telegramReply(111111111, 1, '2026-09-06', 701));
 
-					expect(recordCierre).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, 5, { fecha: '2026-09-06' });
-					expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
-				});
+						expect(recordCierre).not.toHaveBeenCalled();
+						expect(bodyOf(0).text).toContain('observaciones');
+						expect(putFlow).toHaveBeenCalledWith(
+							testEnv.FLOW_KV,
+							'111111111',
+							expect.objectContaining({ reporteStage: 'cierre-observaciones', reporteFechaCierre: '2026-09-06', promptMessageId: 705 }),
+						);
+					});
 
-				it('Confirmar on cierre (with observaciones) calls recordCierre with them', async () => {
-					vi.mocked(getFlow).mockResolvedValue(
-						pendingReporteFlow({ reporteStage: 'cierre', value: '2026-09-06 Se reemplazó el rodillo', reporteColor: '' }),
-					);
+					it('replying "-" to the observaciones prompt shows Confirmar/Cancelar with no observaciones in the summary', async () => {
+						vi.mocked(getFlow).mockResolvedValue(
+							pendingReporteFlow({ reporteStage: 'cierre-observaciones', reporteFechaCierre: '2026-09-06', reporteColor: '' }),
+						);
 
-					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+						await runWebhook(telegramReply(111111111, 1, '-', 701));
 
-					expect(recordCierre).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, 5, {
-						fecha: '2026-09-06',
-						observaciones: 'Se reemplazó el rodillo',
+						expect(recordCierre).not.toHaveBeenCalled();
+						expect(bodyOf(0).text).toContain('2026-09-06');
+						expect(bodyOf(0).text).not.toContain('Observaciones');
+						const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
+						expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
+					});
+
+					it('replying with real text shows those observaciones in the Confirmar/Cancelar summary', async () => {
+						vi.mocked(getFlow).mockResolvedValue(
+							pendingReporteFlow({ reporteStage: 'cierre-observaciones', reporteFechaCierre: '2026-09-06', reporteColor: '' }),
+						);
+
+						await runWebhook(telegramReply(111111111, 1, 'Se reemplazó el rodillo', 701));
+
+						expect(bodyOf(0).text).toContain('Se reemplazó el rodillo');
+					});
+
+					it('Confirmar after "-" calls recordCierre without observaciones, clears the flow', async () => {
+						vi.mocked(getFlow).mockResolvedValue(
+							pendingReporteFlow({
+								reporteStage: 'cierre-observaciones',
+								reporteFechaCierre: '2026-09-06',
+								value: '',
+								reporteColor: '',
+							}),
+						);
+
+						await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+						expect(recordCierre).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, 5, {
+							fecha: '2026-09-06',
+							observaciones: undefined,
+						});
+						expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+					});
+
+					it('Confirmar with observaciones calls recordCierre with them', async () => {
+						vi.mocked(getFlow).mockResolvedValue(
+							pendingReporteFlow({
+								reporteStage: 'cierre-observaciones',
+								reporteFechaCierre: '2026-09-06',
+								value: 'Se reemplazó el rodillo',
+								reporteColor: '',
+							}),
+						);
+
+						await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+						expect(recordCierre).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, 5, {
+							fecha: '2026-09-06',
+							observaciones: 'Se reemplazó el rodillo',
+						});
 					});
 				});
 			});
@@ -2385,18 +2488,17 @@ describe('telegram inventory bot webhook', () => {
 					expect(buttons.map((b: { text: string }) => b.text)).toContain('ADF presenta fallas — pendiente');
 				});
 
-				it('tapping the correctivo entry from a mixed-TIPO pick list continues to the inicio prompt', async () => {
+				it('tapping the correctivo entry from a mixed-TIPO pick list continues to the inicio decision screen', async () => {
 					vi.mocked(findOpenReportsByIp).mockResolvedValue([
 						{
 							rowNumber: 9,
 							row: ['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''],
 						},
 					]);
-					fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 701 } }));
 
 					await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rr', '172.16.1.028', '9'])));
 
-					expect(bodyOf(0).text).toBe('Escribe la fecha de inicio (visita del técnico) en YYYY-MM-DD:');
+					expect(bodyOf(0).text).toContain('Fecha de inicio');
 				});
 			});
 		});

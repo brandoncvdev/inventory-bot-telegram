@@ -119,10 +119,15 @@ const REPORTE_ENTREGA_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 // limpieza/correctivo's "Actualizar reporte" prompts -- inicio/cierre mirror
 // tinta's levantamiento/entrega shape above, reusing REPORTE_ENTREGA_DATE_PATTERN's
-// validation convention for both (cierre additionally accepts trailing free-text
-// observaciones after the date -- see parseCierreReply below).
+// validation convention for both. Only sent when the user taps "Escribir otra
+// fecha" on the date-decision screen (reporteFechaKeyboard) -- "Usar hoy"
+// skips typing entirely by feeding todayInMexicoCity() through the same reply
+// handler, per live-testing feedback that the common case never needs typing.
 const REPORTE_INICIO_PROMPT = 'Escribe la fecha de inicio (visita del técnico) en YYYY-MM-DD:';
-const REPORTE_CIERRE_PROMPT = 'Escribe la fecha de cierre (YYYY-MM-DD). Si quieres, agrega observaciones después de la fecha:';
+const REPORTE_CIERRE_FECHA_PROMPT = 'Escribe la fecha de cierre en formato YYYY-MM-DD:';
+// Observaciones is its own step now (previously typed on the same line as the
+// fecha de cierre) -- always asked, "-" is how you opt out of it.
+const REPORTE_CIERRE_OBSERVACIONES_PROMPT = 'Escribe observaciones sobre lo resuelto. Si no quieres agregar, escribe "-":';
 
 // Reportes' Crear flow reuses TONER_CREAR_IP_PROMPT's exact text (defined above) --
 // it's the same "resolve this printer" question, no need for a second near-identical
@@ -1077,27 +1082,24 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 		return undefined;
 	}
 
-	// cierre: re-parse the raw stored reply rather than trust it (same
-	// re-derive reasoning as toner's parseTonerValues re-parse at confirm time) --
-	// it's already been validated once at the reply step, so this can't fail.
-	const parsedCierre = parseCierreReply(flow.value!)!;
-	await recordCierre(accessToken, env.SHEET_ID, rowNumber, parsedCierre);
+	// cierre-observaciones: fecha de cierre was decided (and fixed) one stage
+	// earlier -- see reporteFechaCierre's doc comment in state.ts.
+	const fechaCierre = flow.reporteFechaCierre!;
+	const observaciones = flow.value || undefined;
+	await recordCierre(accessToken, env.SHEET_ID, rowNumber, { fecha: fechaCierre, observaciones });
 	await logAction(accessToken, env.SHEET_ID, {
 		userId,
 		userLabel,
 		action: 'editar',
 		domain: 'reportes',
 		key: ip,
-		detail: `Cierre: ${parsedCierre.fecha}${parsedCierre.observaciones ? ` — ${parsedCierre.observaciones}` : ''}`,
+		detail: `Cierre: ${fechaCierre}${observaciones ? ` — ${observaciones}` : ''}`,
 	});
 	await clearFlow(env.FLOW_KV, userId);
-	const cierreObsLine = parsedCierre.observaciones ? `\nObservaciones: ${parsedCierre.observaciones}` : '';
-	await sendMessage(
-		env.TELEGRAM_BOT_TOKEN,
-		chatId,
-		`Registré el cierre del reporte de ${ip}. Fecha: ${parsedCierre.fecha}.${cierreObsLine}`,
-		{ reply_markup: keyboard([menuButtonRow()]) },
-	);
+	const cierreObsLine = observaciones ? `\nObservaciones: ${observaciones}` : '';
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Registré el cierre del reporte de ${ip}. Fecha: ${fechaCierre}.${cierreObsLine}`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
 	return undefined;
 }
 
@@ -1690,17 +1692,41 @@ function reportesAmbiguousKeyboard(ip: string, reports: FoundReporteRow[]): Inli
 	return keyboard([...rows, menuButtonRow()]);
 }
 
+// Shown for the 3 date-bearing stages (entrega/inicio/cierre) instead of an
+// immediate force_reply -- "Usar hoy" is the fast path (feeds today's date
+// through the exact same reply handler a manual date would use), "Escribir
+// otra fecha" is the escape hatch for the real "the box arrived the next
+// day"-style case.
+function reporteFechaKeyboard(): InlineKeyboardMarkup {
+	return keyboard([
+		[button('Usar hoy', encodeCb(['rh']))],
+		[button('Escribir otra fecha', encodeCb(['rf']))],
+		[button('❌ Cancelar', encodeCb(['x']))],
+		menuButtonRow(),
+	]);
+}
+
+const REPORTE_FECHA_LABEL: Record<'entrega' | 'inicio' | 'cierre', string> = {
+	entrega: 'entrega',
+	inicio: 'inicio',
+	cierre: 'cierre',
+};
+
 /**
- * Sends the next force_reply for whichever step the selected report is
- * currently at and stores a 'reporte'-kind flow carrying its rowNumber/color
- * forward to the confirm step. Branches by the report's TIPO first, since
- * tinta and limpieza/correctivo use different ESTADO vocabularies
- * (TintaEstado vs VisitaEstado) sharing the same ESTADO column:
- * tinta goes pendiente de pedido -> levantamiento prompt, esperando entrega ->
- * entrega prompt; limpieza/correctivo goes pendiente -> inicio prompt, en
- * proceso -> cierre prompt. The report's terminal ESTADO ('entregado'/
- * 'cerrado') shouldn't reach here (findOpenReportsByIp already excludes it)
- * but is guarded anyway, same defense-in-depth spirit as the rest of this file.
+ * Starts the update for whichever step the selected report is currently at,
+ * and stores a 'reporte'-kind flow carrying its rowNumber/color forward.
+ * Branches by the report's TIPO first, since tinta and limpieza/correctivo
+ * use different ESTADO vocabularies (TintaEstado vs VisitaEstado) sharing
+ * the same ESTADO column: tinta goes pendiente de pedido -> levantamiento,
+ * esperando entrega -> entrega; limpieza/correctivo goes pendiente -> inicio,
+ * en proceso -> cierre. The report's terminal ESTADO ('entregado'/'cerrado')
+ * shouldn't reach here (findOpenReportsByIp already excludes it) but is
+ * guarded anyway, same defense-in-depth spirit as the rest of this file.
+ *
+ * levantamiento is unaffected by the date-defaulting redesign below (it
+ * never asked for a date -- see REPORTE_LEVANTAMIENTO_PROMPT's neighboring
+ * comment). entrega/inicio/cierre now open on reporteFechaKeyboard's
+ * Usar-hoy/Escribir-otra-fecha screen instead of an immediate force_reply.
  */
 async function beginReporteUpdate(env: Env, userId: string, chatId: number, ip: string, report: FoundReporteRow): Promise<void> {
 	const tipo = report.row[2];
@@ -1717,21 +1743,16 @@ async function beginReporteUpdate(env: Env, userId: string, chatId: number, ip: 
 		return;
 	}
 
-	let reporteStage: NonNullable<FlowState['reporteStage']>;
-	let promptText: string;
-	if (isTinta) {
-		reporteStage = estado === 'pendiente de pedido' ? 'levantamiento' : 'entrega';
-		promptText = reporteStage === 'levantamiento' ? REPORTE_LEVANTAMIENTO_PROMPT : REPORTE_ENTREGA_PROMPT;
-	} else {
-		reporteStage = estado === 'pendiente' ? 'inicio' : 'cierre';
-		promptText = reporteStage === 'inicio' ? REPORTE_INICIO_PROMPT : REPORTE_CIERRE_PROMPT;
-	}
-
-	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, promptText, { reply_markup: { force_reply: true } });
-	const promptMessageId = await extractSentMessageId(promptResponse);
+	const reporteStage: NonNullable<FlowState['reporteStage']> = isTinta
+		? estado === 'pendiente de pedido'
+			? 'levantamiento'
+			: 'entrega'
+		: estado === 'pendiente'
+			? 'inicio'
+			: 'cierre';
 
 	const now = Date.now();
-	const flow: FlowState = {
+	const baseFlow: FlowState = {
 		v: 1,
 		kind: 'reporte',
 		domain: 'impresora',
@@ -1740,11 +1761,70 @@ async function beginReporteUpdate(env: Env, userId: string, chatId: number, ip: 
 		reporteRowNumber: report.rowNumber,
 		reporteColor: color,
 		chatId,
-		promptMessageId,
+		promptMessageId: 0,
 		createdAt: now,
 		expiresAt: now + FLOW_TTL_MS,
 	};
-	await putFlow(env.FLOW_KV, userId, flow);
+
+	if (reporteStage === 'levantamiento') {
+		const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_LEVANTAMIENTO_PROMPT, {
+			reply_markup: { force_reply: true },
+		});
+		await putFlow(env.FLOW_KV, userId, { ...baseFlow, promptMessageId: await extractSentMessageId(promptResponse) });
+		return;
+	}
+
+	// entrega/inicio/cierre: no promptMessageId yet -- nothing is force_reply-ing
+	// at this point, only the date-decision buttons below, and no plain text
+	// reply reaches handleFlowReply without an active force_reply to quote.
+	await putFlow(env.FLOW_KV, userId, baseFlow);
+	const today = todayInMexicoCity();
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`Fecha de ${REPORTE_FECHA_LABEL[reporteStage]} para ${ip}: ${today} (hoy).\n¿La usamos o quieres escribir otra fecha?`,
+		{ reply_markup: reporteFechaKeyboard() },
+	);
+}
+
+/** Tapping "Usar hoy" on reporteFechaKeyboard -- feeds today's date through
+ * handleReporteValueReply exactly as if the user had typed it, reusing 100%
+ * of its validation/summary/next-step logic (today's date always matches
+ * REPORTE_ENTREGA_DATE_PATTERN, so this can never fail validation). */
+async function handleReporteFechaHoyTap(env: Env, callbackQuery: any): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'reporte') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED, { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+
+	await handleReporteValueReply(env, userId, chatId, flow, todayInMexicoCity());
+}
+
+/** Tapping "Escribir otra fecha" on reporteFechaKeyboard -- sends the same
+ * force_reply prompt this stage used to open with unconditionally. */
+async function handleReporteFechaEscribirTap(env: Env, callbackQuery: any): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'reporte') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED, { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+
+	const promptText =
+		flow.reporteStage === 'entrega'
+			? REPORTE_ENTREGA_PROMPT
+			: flow.reporteStage === 'inicio'
+				? REPORTE_INICIO_PROMPT
+				: REPORTE_CIERRE_FECHA_PROMPT;
+
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, promptText, { reply_markup: { force_reply: true } });
+	await putFlow(env.FLOW_KV, userId, { ...flow, promptMessageId: await extractSentMessageId(promptResponse) });
 }
 
 async function handleReportesActualizarPrompt(env: Env, chatId: number, role: Role): Promise<void> {
@@ -1799,20 +1879,6 @@ async function handleReportesActualizarReply(env: Env, userId: string, chatId: n
 	});
 }
 
-/** Parses a cierre reply: the first whitespace-separated token must match
- * REPORTE_ENTREGA_DATE_PATTERN (fecha de cierre); everything after it
- * (trimmed, can be empty) is the optional observaciones. Returns null (reject,
- * no write, no flow change) when the date token doesn't match. */
-function parseCierreReply(text: string): { fecha: string; observaciones?: string } | null {
-	const trimmed = text.trim();
-	const spaceIndex = trimmed.search(/\s/);
-	const fecha = spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex);
-	const observacionesRaw = spaceIndex === -1 ? '' : trimmed.slice(spaceIndex + 1).trim();
-
-	if (!REPORTE_ENTREGA_DATE_PATTERN.test(fecha)) return null;
-	return { fecha, observaciones: observacionesRaw || undefined };
-}
-
 async function handleReporteValueReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
 	const value = text.trim();
 
@@ -1860,24 +1926,33 @@ async function handleReporteValueReply(env: Env, userId: string, chatId: number,
 		return;
 	}
 
-	// cierre
-	const parsed = parseCierreReply(text);
-	if (!parsed) {
-		await sendMessage(
-			env.TELEGRAM_BOT_TOKEN,
-			chatId,
-			'Fecha inválida. Escribe la fecha de cierre en formato YYYY-MM-DD (y opcionalmente observaciones después).',
-		);
+	if (flow.reporteStage === 'cierre') {
+		if (!REPORTE_ENTREGA_DATE_PATTERN.test(value)) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Fecha inválida. Escribe la fecha de cierre en formato YYYY-MM-DD.');
+			return;
+		}
+		const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CIERRE_OBSERVACIONES_PROMPT, {
+			reply_markup: { force_reply: true },
+		});
+		await putFlow(env.FLOW_KV, userId, {
+			...flow,
+			reporteStage: 'cierre-observaciones',
+			reporteFechaCierre: value,
+			promptMessageId: await extractSentMessageId(promptResponse),
+		});
 		return;
 	}
-	// The raw text (not just the parsed fecha) is stored so the confirm step can
-	// re-parse it -- same "re-derive rather than trust" reasoning as toner's
-	// parseTonerValues re-parse at confirm time.
-	await putFlow(env.FLOW_KV, userId, { ...flow, value: text.trim() });
-	const obsLine = parsed.observaciones ? `\nObservaciones: ${parsed.observaciones}` : '';
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Registrar cierre del reporte de ${flow.key} con fecha ${parsed.fecha}?${obsLine}`, {
-		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
-	});
+
+	// cierre-observaciones: "-" (or blank) opts out, any other text is kept as-is.
+	const observaciones = value === '-' ? '' : value;
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: observaciones });
+	const obsLine = observaciones ? `\nObservaciones: ${observaciones}` : '';
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`¿Registrar cierre del reporte de ${flow.key} con fecha ${flow.reporteFechaCierre}?${obsLine}`,
+		{ reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]) },
+	);
 }
 
 // ip-libre has no Consultar: tapping a row in Listar shows this minimal
@@ -2089,6 +2164,18 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 				} else {
 					await beginReporteUpdate(env, userId, chatId, letter, report);
 				}
+			}
+		} else if (kind === 'rh') {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReporteFechaHoyTap(env, callbackQuery);
+			}
+		} else if (kind === 'rf') {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReporteFechaEscribirTap(env, callbackQuery);
 			}
 		} else if (kind === 'rn') {
 			if (!hasRole(role, ACTION_ROLE.crear)) {

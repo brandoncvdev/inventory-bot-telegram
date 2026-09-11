@@ -27,10 +27,18 @@ export type TonerStage = 'ip' | 'values';
  * de pedido -> esperando entrega) and 'entrega' (captures the delivery date,
  * ESTADO esperando entrega -> entregado); limpieza/correctivo's 'inicio'
  * (captures the fecha de inicio, ESTADO pendiente -> en proceso) and 'cierre'
- * (captures the fecha de cierre + optional observaciones, ESTADO en proceso
- * -> cerrado). Which pair applies is decided by the selected report's TIPO,
- * not by the stage name alone -- see index.ts's beginReporteUpdate. */
-export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre';
+ * then 'cierre-observaciones' (captures the fecha de cierre, then optional
+ * observaciones, ESTADO en proceso -> cerrado). Which pair applies is decided
+ * by the selected report's TIPO, not by the stage name alone -- see index.ts's
+ * beginReporteUpdate.
+ *
+ * 'entrega'/'inicio'/'cierre' each start life as a button screen (Usar hoy /
+ * Escribir otra fecha) rather than an immediate force_reply -- date-typing is
+ * now the exception, not the default, per live-testing feedback. Tapping
+ * "Usar hoy" feeds today's date through the exact same validation+summary
+ * code as a manually-typed one; only "Escribir otra fecha" sends a
+ * force_reply. */
+export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | 'cierre-observaciones';
 
 /** Which step of the Reportes "Crear reporte" flow is in progress (kind
  * 'reporteCrear' only): 'ip' resolves the printer (mirrors tonerStage 'ip');
@@ -64,9 +72,9 @@ export interface FlowState {
 	 * 'edit': the new field value. 'create': the new IP, once validated.
 	 * 'toner' (stage 'values' only): the raw, already-validated reply text
 	 * (e.g. "80" or "80 30 20 90"), re-parsed at confirm time.
-	 * 'reporte' (stage 'cierre' only): the raw reply text ("YYYY-MM-DD" or
-	 * "YYYY-MM-DD observaciones..."), re-parsed at confirm time (same reasoning
-	 * as 'toner' stage 'values' above).
+	 * 'reporte' (stage 'cierre-observaciones' only): the observaciones text,
+	 * or '' if the user opted out (typed "-") -- the fecha de cierre itself
+	 * lives in reporteFechaCierre, decided one stage earlier.
 	 * 'reporteCrear' (stage 'numero' only): the # de reporte, typed by hand.
 	 * (correctivo's detalle, captured one stage earlier, lives in
 	 * reporteCrearDetalle instead -- see its own doc comment for why.)
@@ -93,6 +101,12 @@ export interface FlowState {
 	 * close the loop into Stock (addStockUnit) once entrega is recorded.
 	 * Always blank for limpieza/correctivo (COLOR is a tinta-only concept). */
 	reporteColor?: string;
+	/** 'reporte' only, limpieza/correctivo's cierre lifecycle: the fecha de
+	 * cierre, decided at stage 'cierre' (today's date via the "Usar hoy" tap,
+	 * or a manually-typed one) and carried forward through stage
+	 * 'cierre-observaciones' to the confirm step -- kept separate from
+	 * `value`, which holds the observaciones once that stage is reached. */
+	reporteFechaCierre?: string;
 	/** 'reporteCrear' only: which step of "Crear reporte" is in progress. */
 	reporteCrearStage?: ReporteCrearStage;
 	/** 'reporteCrear' only: which motivo was tapped ('limpieza' or

@@ -12,7 +12,6 @@ import {
 	createTintaReport,
 	findAllReports,
 	findOpenReportsByIp,
-	findOpenTintaReportsByIp,
 	getReporteRow,
 	recordCierre,
 	recordEntrega,
@@ -988,46 +987,86 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 		return undefined;
 	}
 
-	// Entrega: before advancing ESTADO, read back the # REPORTE PROVEEDOR
-	// written during the earlier (separate) levantamiento flow session -- it's
-	// not carried in this FlowState, since that was a different flow entirely.
-	const beforeEntrega = await getReporteRow(accessToken, env.SHEET_ID, rowNumber);
-	const numeroReporteProveedor = beforeEntrega?.row[7] ?? '';
-	const fechaEntrega = flow.value!;
+	if (flow.reporteStage === 'entrega') {
+		// Before advancing ESTADO, read back the # REPORTE PROVEEDOR written
+		// during the earlier (separate) levantamiento flow session -- it's not
+		// carried in this FlowState, since that was a different flow entirely.
+		const beforeEntrega = await getReporteRow(accessToken, env.SHEET_ID, rowNumber);
+		const numeroReporteProveedor = beforeEntrega?.row[7] ?? '';
+		const fechaEntrega = flow.value!;
 
-	await recordEntrega(accessToken, env.SHEET_ID, rowNumber, { fecha: fechaEntrega });
+		await recordEntrega(accessToken, env.SHEET_ID, rowNumber, { fecha: fechaEntrega });
+		await logAction(accessToken, env.SHEET_ID, {
+			userId,
+			userLabel,
+			action: 'editar',
+			domain: 'reportes',
+			key: ip,
+			detail: `Entrega ${color}: ${fechaEntrega}`,
+		});
+
+		// Close the loop back into Stock: one new disponible unit, originated for
+		// this printer/report.
+		const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+		const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+		const direccion = printerFound?.row[DIRECCION_FIELD_INDEX] ?? '';
+		await addStockUnit(accessToken, env.SHEET_ID, {
+			modelo,
+			color,
+			ipOrigen: ip,
+			numeroReporteProveedor,
+			fecha: fechaEntrega,
+		});
+
+		await clearFlow(env.FLOW_KV, userId);
+
+		// IP + DIRECCIÓN + fecha de entrega, to be hand-written on the physical box.
+		const lines = [
+			`Registré la entrega del reporte de ${ip} (${color}).`,
+			`IP: ${ip}`,
+			`Dirección: ${direccion || '(sin dirección registrada)'}`,
+			`Fecha de entrega: ${fechaEntrega}`,
+		];
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'));
+		return undefined;
+	}
+
+	if (flow.reporteStage === 'inicio') {
+		const fecha = flow.value!;
+		await recordInicio(accessToken, env.SHEET_ID, rowNumber, { fecha });
+		await logAction(accessToken, env.SHEET_ID, {
+			userId,
+			userLabel,
+			action: 'editar',
+			domain: 'reportes',
+			key: ip,
+			detail: `Inicio: ${fecha}`,
+		});
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Registré el inicio del reporte de ${ip}. Fecha: ${fecha}.`);
+		return undefined;
+	}
+
+	// cierre: re-parse the raw stored reply rather than trust it (same
+	// re-derive reasoning as toner's parseTonerValues re-parse at confirm time) --
+	// it's already been validated once at the reply step, so this can't fail.
+	const parsedCierre = parseCierreReply(flow.value!)!;
+	await recordCierre(accessToken, env.SHEET_ID, rowNumber, parsedCierre);
 	await logAction(accessToken, env.SHEET_ID, {
 		userId,
 		userLabel,
 		action: 'editar',
 		domain: 'reportes',
 		key: ip,
-		detail: `Entrega ${color}: ${fechaEntrega}`,
+		detail: `Cierre: ${parsedCierre.fecha}${parsedCierre.observaciones ? ` — ${parsedCierre.observaciones}` : ''}`,
 	});
-
-	// Close the loop back into Stock: one new disponible unit, originated for
-	// this printer/report.
-	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
-	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
-	const direccion = printerFound?.row[DIRECCION_FIELD_INDEX] ?? '';
-	await addStockUnit(accessToken, env.SHEET_ID, {
-		modelo,
-		color,
-		ipOrigen: ip,
-		numeroReporteProveedor,
-		fecha: fechaEntrega,
-	});
-
 	await clearFlow(env.FLOW_KV, userId);
-
-	// IP + DIRECCIÓN + fecha de entrega, to be hand-written on the physical box.
-	const lines = [
-		`Registré la entrega del reporte de ${ip} (${color}).`,
-		`IP: ${ip}`,
-		`Dirección: ${direccion || '(sin dirección registrada)'}`,
-		`Fecha de entrega: ${fechaEntrega}`,
-	];
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'));
+	const cierreObsLine = parsedCierre.observaciones ? `\nObservaciones: ${parsedCierre.observaciones}` : '';
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`Registré el cierre del reporte de ${ip}. Fecha: ${parsedCierre.fecha}.${cierreObsLine}`,
+	);
 	return undefined;
 }
 
@@ -1537,22 +1576,38 @@ function reportesAmbiguousKeyboard(ip: string, reports: FoundReporteRow[]): Inli
 
 /**
  * Sends the next force_reply for whichever step the selected report is
- * currently at (levantamiento or entrega) and stores a 'reporte'-kind flow
- * carrying its rowNumber/color forward to the confirm step. 'entregado'
- * shouldn't reach here (findOpenTintaReportsByIp already excludes it) but is
- * guarded anyway, same defense-in-depth spirit as the rest of this file.
+ * currently at and stores a 'reporte'-kind flow carrying its rowNumber/color
+ * forward to the confirm step. Branches by the report's TIPO first, since
+ * tinta and limpieza/mantenimiento use different ESTADO vocabularies
+ * (TintaEstado vs MantenimientoEstado) sharing the same ESTADO column:
+ * tinta goes pendiente de pedido -> levantamiento prompt, esperando entrega ->
+ * entrega prompt; limpieza/mantenimiento goes pendiente -> inicio prompt, en
+ * proceso -> cierre prompt. The report's terminal ESTADO ('entregado'/
+ * 'cerrado') shouldn't reach here (findOpenReportsByIp already excludes it)
+ * but is guarded anyway, same defense-in-depth spirit as the rest of this file.
  */
 async function beginReporteUpdate(env: Env, userId: string, chatId: number, ip: string, report: FoundReporteRow): Promise<void> {
+	const tipo = report.row[2];
 	const estado = report.row[5];
 	const color = report.row[3];
+	const isTinta = tipo === 'tinta';
 
-	if (estado !== 'pendiente de pedido' && estado !== 'esperando entrega') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `El reporte de ${ip} (${color}) ya no está abierto.`);
+	const openEstados = isTinta ? ['pendiente de pedido', 'esperando entrega'] : ['pendiente', 'en proceso'];
+	if (!openEstados.includes(estado)) {
+		const colorSuffix = color ? ` (${color})` : '';
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `El reporte de ${ip}${colorSuffix} ya no está abierto.`);
 		return;
 	}
 
-	const reporteStage: NonNullable<FlowState['reporteStage']> = estado === 'pendiente de pedido' ? 'levantamiento' : 'entrega';
-	const promptText = reporteStage === 'levantamiento' ? REPORTE_LEVANTAMIENTO_PROMPT : REPORTE_ENTREGA_PROMPT;
+	let reporteStage: NonNullable<FlowState['reporteStage']>;
+	let promptText: string;
+	if (isTinta) {
+		reporteStage = estado === 'pendiente de pedido' ? 'levantamiento' : 'entrega';
+		promptText = reporteStage === 'levantamiento' ? REPORTE_LEVANTAMIENTO_PROMPT : REPORTE_ENTREGA_PROMPT;
+	} else {
+		reporteStage = estado === 'pendiente' ? 'inicio' : 'cierre';
+		promptText = reporteStage === 'inicio' ? REPORTE_INICIO_PROMPT : REPORTE_CIERRE_PROMPT;
+	}
 
 	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, promptText, { reply_markup: { force_reply: true } });
 	const promptMessageId = await extractSentMessageId(promptResponse);
@@ -1604,10 +1659,10 @@ async function handleReportesActualizarReply(env: Env, userId: string, chatId: n
 	}
 
 	const ip = resolution.row.row[0];
-	const openReports = await findOpenTintaReportsByIp(accessToken, env.SHEET_ID, ip);
+	const openReports = await findOpenReportsByIp(accessToken, env.SHEET_ID, ip);
 
 	if (openReports.length === 0) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No hay reportes de tinta pendientes para ${ip}.`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No hay reportes pendientes para ${ip}.`);
 		return;
 	}
 	if (openReports.length === 1) {
@@ -1618,6 +1673,20 @@ async function handleReportesActualizarReply(env: Env, userId: string, chatId: n
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Hay ${openReports.length} reportes abiertos para ${ip}, elige uno:`, {
 		reply_markup: reportesAmbiguousKeyboard(ip, openReports),
 	});
+}
+
+/** Parses a cierre reply: the first whitespace-separated token must match
+ * REPORTE_ENTREGA_DATE_PATTERN (fecha de cierre); everything after it
+ * (trimmed, can be empty) is the optional observaciones. Returns null (reject,
+ * no write, no flow change) when the date token doesn't match. */
+function parseCierreReply(text: string): { fecha: string; observaciones?: string } | null {
+	const trimmed = text.trim();
+	const spaceIndex = trimmed.search(/\s/);
+	const fecha = spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex);
+	const observacionesRaw = spaceIndex === -1 ? '' : trimmed.slice(spaceIndex + 1).trim();
+
+	if (!REPORTE_ENTREGA_DATE_PATTERN.test(fecha)) return null;
+	return { fecha, observaciones: observacionesRaw || undefined };
 }
 
 async function handleReporteValueReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
@@ -1638,19 +1707,53 @@ async function handleReporteValueReply(env: Env, userId: string, chatId: number,
 		return;
 	}
 
-	if (!REPORTE_ENTREGA_DATE_PATTERN.test(value)) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Fecha inválida. Escribe la fecha de entrega en formato YYYY-MM-DD.');
+	if (flow.reporteStage === 'entrega') {
+		if (!REPORTE_ENTREGA_DATE_PATTERN.test(value)) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Fecha inválida. Escribe la fecha de entrega en formato YYYY-MM-DD.');
+			return;
+		}
+		await putFlow(env.FLOW_KV, userId, { ...flow, value });
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			`¿Registrar entrega del reporte de ${flow.key} (${flow.reporteColor}) con fecha ${value}?`,
+			{
+				reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+			},
+		);
 		return;
 	}
-	await putFlow(env.FLOW_KV, userId, { ...flow, value });
-	await sendMessage(
-		env.TELEGRAM_BOT_TOKEN,
-		chatId,
-		`¿Registrar entrega del reporte de ${flow.key} (${flow.reporteColor}) con fecha ${value}?`,
-		{
+
+	if (flow.reporteStage === 'inicio') {
+		if (!REPORTE_ENTREGA_DATE_PATTERN.test(value)) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Fecha inválida. Escribe la fecha de inicio en formato YYYY-MM-DD.');
+			return;
+		}
+		await putFlow(env.FLOW_KV, userId, { ...flow, value });
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Registrar inicio del reporte de ${flow.key} con fecha ${value}?`, {
 			reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
-		},
-	);
+		});
+		return;
+	}
+
+	// cierre
+	const parsed = parseCierreReply(text);
+	if (!parsed) {
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			'Fecha inválida. Escribe la fecha de cierre en formato YYYY-MM-DD (y opcionalmente observaciones después).',
+		);
+		return;
+	}
+	// The raw text (not just the parsed fecha) is stored so the confirm step can
+	// re-parse it -- same "re-derive rather than trust" reasoning as toner's
+	// parseTonerValues re-parse at confirm time.
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: text.trim() });
+	const obsLine = parsed.observaciones ? `\nObservaciones: ${parsed.observaciones}` : '';
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Registrar cierre del reporte de ${flow.key} con fecha ${parsed.fecha}?${obsLine}`, {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+	});
 }
 
 // ip-libre has no Consultar: tapping a row in Listar shows this minimal
@@ -1842,11 +1945,13 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				// Re-resolve fresh rather than trusting the ambiguous pick list's
 				// stale snapshot (defense in depth, D5 spirit) -- also the only way
-				// to recover ESTADO/COLOR, which the pick list's callback_data
+				// to recover TIPO/ESTADO/COLOR, which the pick list's callback_data
 				// doesn't carry (it only carries ip+rowNumber to stay well under
-				// encodeCb's 64-byte limit).
+				// encodeCb's 64-byte limit). findOpenReportsByIp (not the
+				// tinta-only findOpenTintaReportsByIp) since this pick list can mix
+				// any TIPO for the same ip.
 				const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-				const openReports = await findOpenTintaReportsByIp(accessToken, env.SHEET_ID, letter);
+				const openReports = await findOpenReportsByIp(accessToken, env.SHEET_ID, letter);
 				const rowNumber = Number(rest[0]);
 				const report = openReports.find((r) => r.rowNumber === rowNumber);
 				if (!report) {

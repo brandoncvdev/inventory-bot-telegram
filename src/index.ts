@@ -48,7 +48,7 @@ const DEPRECATION_NOTICE = 'Ese comando ya no existe. Usa /ce <no-control> o abr
 // role -- same fail-closed outcome, see roles.ts); INSUFFICIENT_ROLE is for a
 // registered user whose role is too low for the specific action attempted.
 const NOT_ALLOWED = 'No tienes permiso para usar este bot.';
-const INSUFFICIENT_ROLE = 'No tenés permiso para esa acción.';
+const INSUFFICIENT_ROLE = 'No tienes permiso para esa acción.';
 const GENERIC_ERROR = 'Ocurrió un error procesando tu solicitud.';
 const EDIT_EXPIRED = 'La edición expiró, vuelve a empezar.';
 const PAGE_SIZE = 10;
@@ -122,7 +122,7 @@ const REPORTE_ENTREGA_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 // validation convention for both (cierre additionally accepts trailing free-text
 // observaciones after the date -- see parseCierreReply below).
 const REPORTE_INICIO_PROMPT = 'Escribe la fecha de inicio (visita del técnico) en YYYY-MM-DD:';
-const REPORTE_CIERRE_PROMPT = 'Escribe la fecha de cierre (YYYY-MM-DD). Si querés, agregá observaciones después de la fecha:';
+const REPORTE_CIERRE_PROMPT = 'Escribe la fecha de cierre (YYYY-MM-DD). Si quieres, agrega observaciones después de la fecha:';
 
 // Reportes' Crear flow reuses TONER_CREAR_IP_PROMPT's exact text (defined above) --
 // it's the same "resolve this printer" question, no need for a second near-identical
@@ -1378,7 +1378,7 @@ async function handleStockAgregarReply(env: Env, userId: string, chatId: number,
 	const tonerTipo: 'B/N' | 'COLOR' = (found.row[tipoIndex] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
 
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué cartucho agregás para ${ip}?`, {
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué cartucho agregas para ${ip}?`, {
 		reply_markup: stockAgregarColorKeyboard(ip, tonerTipo),
 	});
 }
@@ -1459,7 +1459,7 @@ async function handleReportesCrearIpReply(
 
 	const ip = resolution.row.row[0];
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué tipo de reporte querés crear para ${ip}?`, {
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué tipo de reporte quieres crear para ${ip}?`, {
 		reply_markup: reportesCrearMotivoKeyboard(ip),
 	});
 }

@@ -1139,7 +1139,7 @@ describe('telegram inventory bot webhook', () => {
 			await runWebhook(telegramUpdate(222222222, 1, '/admin_fix_impresora_tipo_header'), undefined, envWithRoles('222222222:editor'));
 
 			expect(ensureHeader).not.toHaveBeenCalled();
-			expect(sentTexts()).toEqual(['No tenés permiso para esa acción.']);
+			expect(sentTexts()).toEqual(['No tienes permiso para esa acción.']);
 		});
 	});
 
@@ -1184,7 +1184,7 @@ describe('telegram inventory bot webhook', () => {
 			await runWebhook(telegramUpdate(222222222, 1, '/admin_seed_lecturas_toner'), undefined, envWithRoles('222222222:editor'));
 
 			expect(logTonerReading).not.toHaveBeenCalled();
-			expect(sentTexts()).toEqual(['No tenés permiso para esa acción.']);
+			expect(sentTexts()).toEqual(['No tienes permiso para esa acción.']);
 		});
 	});
 
@@ -1244,7 +1244,7 @@ describe('telegram inventory bot webhook', () => {
 			it('a viewer typing /nt gets the insufficient-role message and no flow is stored', async () => {
 				await runWebhook(telegramUpdate(333333333, 1, '/nt'), undefined, envWithRoles('333333333:viewer'));
 
-				expect(sentTexts()).toEqual(['No tenés permiso para esa acción.']);
+				expect(sentTexts()).toEqual(['No tienes permiso para esa acción.']);
 				expect(putFlow).not.toHaveBeenCalled();
 			});
 
@@ -1862,7 +1862,7 @@ describe('telegram inventory bot webhook', () => {
 			it('a viewer typing /gk gets the insufficient-role message and no flow is stored', async () => {
 				await runWebhook(telegramUpdate(333333333, 1, '/gk'), undefined, envWithRoles('333333333:viewer'));
 
-				expect(sentTexts()).toEqual(['No tenés permiso para esa acción.']);
+				expect(sentTexts()).toEqual(['No tienes permiso para esa acción.']);
 				expect(putFlow).not.toHaveBeenCalled();
 			});
 
@@ -2061,7 +2061,7 @@ describe('telegram inventory bot webhook', () => {
 			it('a viewer typing /ur gets the insufficient-role message', async () => {
 				await runWebhook(telegramUpdate(333333333, 1, '/ur'), undefined, envWithRoles('333333333:viewer'));
 
-				expect(sentTexts()).toEqual(['No tenés permiso para esa acción.']);
+				expect(sentTexts()).toEqual(['No tienes permiso para esa acción.']);
 			});
 
 			it('an unknown printer identifier reports not found, no report lookup attempted', async () => {
@@ -2264,7 +2264,7 @@ describe('telegram inventory bot webhook', () => {
 
 					await runWebhook(telegramReply(111111111, 1, '172.16.1.028', 501, REPORTES_ACTUALIZAR_PROMPT));
 
-					expect(bodyOf(0).text).toBe('Escribe la fecha de cierre (YYYY-MM-DD). Si querés, agregá observaciones después de la fecha:');
+					expect(bodyOf(0).text).toBe('Escribe la fecha de cierre (YYYY-MM-DD). Si quieres, agrega observaciones después de la fecha:');
 					expect(putFlow).toHaveBeenCalledWith(
 						testEnv.FLOW_KV,
 						'111111111',
@@ -2420,7 +2420,7 @@ describe('telegram inventory bot webhook', () => {
 			it('a viewer typing /nr gets the insufficient-role message and no flow is stored', async () => {
 				await runWebhook(telegramUpdate(333333333, 1, '/nr'), undefined, envWithRoles('333333333:viewer'));
 
-				expect(sentTexts()).toEqual(['No tenés permiso para esa acción.']);
+				expect(sentTexts()).toEqual(['No tienes permiso para esa acción.']);
 				expect(putFlow).not.toHaveBeenCalled();
 			});
 
@@ -3001,7 +3001,7 @@ describe('telegram inventory bot webhook', () => {
 	});
 
 	describe('role-based permissions', () => {
-		const INSUFFICIENT_ROLE = 'No tenés permiso para esa acción.';
+		const INSUFFICIENT_ROLE = 'No tienes permiso para esa acción.';
 
 		it('a legacy bare user id (no ":role" suffix) is treated as admin and can use the admin-only /admin_fix_servidor_header command', async () => {
 			vi.mocked(ensureHeader).mockResolvedValue({ before: 'ULTIMA ACTUALIZACION', wrote: false });

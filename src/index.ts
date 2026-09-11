@@ -7,11 +7,16 @@ import { logAction } from './audit';
 import { findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
 import { addStockUnit, consumeStockUnit, countAvailable, findAllStockUnits } from './stock';
 import {
+	createLimpiezaReport,
+	createMantenimientoReport,
 	createTintaReport,
-	findOpenTintaReportsByIp,
 	findAllReports,
+	findOpenReportsByIp,
+	findOpenTintaReportsByIp,
 	getReporteRow,
+	recordCierre,
 	recordEntrega,
+	recordInicio,
 	recordLevantamiento,
 	type FoundReporteRow,
 } from './reportes';
@@ -113,6 +118,19 @@ const REPORTE_LEVANTAMIENTO_PROMPT = 'Escribe el # de reporte del proveedor:';
 const REPORTE_ENTREGA_PROMPT = 'Escribe la fecha de entrega (YYYY-MM-DD):';
 const REPORTE_ENTREGA_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
+// limpieza/mantenimiento's "Actualizar reporte" prompts -- inicio/cierre mirror
+// tinta's levantamiento/entrega shape above, reusing REPORTE_ENTREGA_DATE_PATTERN's
+// validation convention for both (cierre additionally accepts trailing free-text
+// observaciones after the date -- see parseCierreReply below).
+const REPORTE_INICIO_PROMPT = 'Escribe la fecha de inicio (visita del técnico) en YYYY-MM-DD:';
+const REPORTE_CIERRE_PROMPT = 'Escribe la fecha de cierre (YYYY-MM-DD). Si querés, agregá observaciones después de la fecha:';
+
+// Reportes' Crear flow reuses TONER_CREAR_IP_PROMPT's exact text (defined above) --
+// it's the same "resolve this printer" question, no need for a second near-identical
+// string. The mantenimiento motivo's free-text detail prompt is its own, since
+// nothing else in the file asks this.
+const REPORTE_MANTENIMIENTO_DETALLE_PROMPT = 'Escribe brevemente qué se va a revisar/reparar:';
+
 // Agregar stock asks only for the printer identifier -- MODELO is resolved
 // from its Impresora row (same as everywhere else it's needed), never typed.
 // Cartridge color is then picked via buttons, filtered to the printer's TIPO,
@@ -187,6 +205,7 @@ function reportesActionMenuKeyboard(role: Role): InlineKeyboardMarkup {
 	const buttons: InlineKeyboardButton[] = [];
 	if (hasRole(role, ACTION_ROLE.listar)) buttons.push(button('Listar reportes', encodeCb(['rl'])));
 	if (hasRole(role, ACTION_ROLE.editar)) buttons.push(button('Actualizar reporte', encodeCb(['ru'])));
+	if (hasRole(role, ACTION_ROLE.crear)) buttons.push(button('Crear reporte', encodeCb(['rn'])));
 	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
 }
 
@@ -384,7 +403,7 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 }
 
 function cancelMessageFor(kind: FlowKind | undefined): string {
-	if (kind === 'create' || kind === 'toner' || kind === 'stock') return 'Creación cancelada.';
+	if (kind === 'create' || kind === 'toner' || kind === 'stock' || kind === 'reporteCrear') return 'Creación cancelada.';
 	if (kind === 'delete') return 'Eliminación cancelada.';
 	if (kind === 'reporte') return 'Actualización cancelada.';
 	return 'Edición cancelada.';
@@ -717,6 +736,20 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 		return;
 	}
 
+	if (flow.kind === 'reporteCrear') {
+		if (flow.reporteCrearStage === 'ip') {
+			await handleReportesCrearIpReply(env, userId, chatId, flow, message.text as string, role);
+		} else {
+			// Defense in depth, same reasoning as the create-kind re-check above.
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				return;
+			}
+			await handleReportesCrearDetalleReply(env, userId, chatId, flow, message.text as string);
+		}
+		return;
+	}
+
 	const domain = DOMAINS[flow.domain];
 	const field = domain.fields.find((f) => f.id === flow.fieldId)!;
 	const newValue = message.text as string;
@@ -1010,18 +1043,19 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 		return { text: EDIT_EXPIRED, show_alert: true };
 	}
 
-	// Defense in depth: 'y'/'x' serve edit/create/delete/toner/reporte alike
-	// via this one shared confirm handler, reached from several entry points
-	// that already checked role on the way in (kind f/v for edit, the Crear
-	// prompt for create/toner, kind b for delete, the Actualizar reporte flow
-	// for reporte). 'stock' has no confirm step -- its color-pick button
+	// Defense in depth: 'y'/'x' serve edit/create/delete/toner/reporte/
+	// reporteCrear alike via this one shared confirm handler, reached from
+	// several entry points that already checked role on the way in (kind f/v
+	// for edit, the Crear prompt for create/toner, kind b for delete, the
+	// Actualizar reporte flow for reporte, the Mantenimiento motivo tap for
+	// reporteCrear). 'stock' has no confirm step -- its color-pick button
 	// writes directly (handleStockAgregarColorTap), so it never reaches here.
 	// Never trust that the entry point checked correctly -- re-derive the
 	// required role from flow.kind here too, right before the real Sheets
 	// write happens.
 	let requiredRole: Role;
 	if (flow.kind === 'delete') requiredRole = 'admin';
-	else if (flow.kind === 'create' || flow.kind === 'toner') requiredRole = ACTION_ROLE.crear;
+	else if (flow.kind === 'create' || flow.kind === 'toner' || flow.kind === 'reporteCrear') requiredRole = ACTION_ROLE.crear;
 	else requiredRole = ACTION_ROLE.editar; // 'edit' and 'reporte'
 	if (!hasRole(role, requiredRole)) {
 		return insufficientRoleAlert();
@@ -1035,6 +1069,9 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	}
 	if (flow.kind === 'toner') {
 		return handleConfirmToner(env, userId, chatId, flow, userLabel);
+	}
+	if (flow.kind === 'reporteCrear') {
+		return handleConfirmReportesCrear(env, userId, chatId, flow, userLabel);
 	}
 	if (flow.kind === 'reporte') {
 		return handleConfirmReporte(env, userId, chatId, flow, userLabel);
@@ -1288,6 +1325,167 @@ async function handleStockAgregarReply(env: Env, userId: string, chatId: number,
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué cartucho agregás para ${ip}?`, {
 		reply_markup: stockAgregarColorKeyboard(ip, tonerTipo),
 	});
+}
+
+// Reportes' Crear flow (kind 'reporteCrear'): same "resolve printer via
+// force_reply, then a direct button tap" shape as handleStockAgregarPrompt/
+// handleStockAgregarReply above, just with 2 report-motivo buttons instead of 4
+// cartridge-color ones -- see reportesCrearMotivoKeyboard.
+async function handleReportesCrearPrompt(env: Env, userId: string, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, TONER_CREAR_IP_PROMPT, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'reporteCrear',
+		domain: 'impresora',
+		key: '',
+		reporteCrearStage: 'ip',
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+// Both motivo buttons carry the resolved ip themselves (kind 'rcl'/'rcm'), same
+// "the tap carries what it needs" reasoning as stockAgregarColorKeyboard's 'ks'.
+function reportesCrearMotivoKeyboard(ip: string): InlineKeyboardMarkup {
+	return keyboard([
+		[button('Limpieza General', encodeCb(['rcl', ip]))],
+		[button('Mantenimiento Preventivo y Correctivo', encodeCb(['rcm', ip]))],
+		menuButtonRow(),
+	]);
+}
+
+/** The only reply step at 'ip' -- resolves the typed identifier to one printer
+ * (same resolveIdentifier tiers as everywhere else), then hands off to the 2
+ * motivo buttons. No FlowState survives past this point until Mantenimiento's
+ * tap starts its own 'detalle' step -- Limpieza's tap writes directly, same as
+ * handleStockAgregarReply's color buttons. */
+async function handleReportesCrearIpReply(
+	env: Env,
+	userId: string,
+	chatId: number,
+	flow: FlowState,
+	text: string,
+	role: Role,
+): Promise<void> {
+	// Defense in depth, same reasoning as the other reply-step re-checks in this file.
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const input = text.trim();
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, DOMAINS.impresora, input);
+
+	if (resolution.kind === 'not-found') {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`);
+		return;
+	}
+	if (resolution.kind === 'ambiguous') {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches));
+		return;
+	}
+
+	const ip = resolution.row.row[0];
+	await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué tipo de reporte querés crear para ${ip}?`, {
+		reply_markup: reportesCrearMotivoKeyboard(ip),
+	});
+}
+
+// Tapping "Limpieza General" writes directly, no confirm step -- same "tap = write"
+// reasoning as handleStockAgregarColorTap: there's nothing further to capture, so a
+// redundant Confirmar/Cancelar would only add a step without adding a real decision.
+async function handleReportesCrearLimpiezaTap(env: Env, callbackQuery: any, ip: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const userLabel = userLabelFor(callbackQuery.from);
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	await createLimpiezaReport(accessToken, env.SHEET_ID, { ip });
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'crear',
+		domain: 'reportes',
+		key: ip,
+		detail: 'Reporte de limpieza general creado',
+	});
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Creé un reporte de limpieza general para ${ip}. Quedó pendiente.`);
+}
+
+// Tapping "Mantenimiento Preventivo y Correctivo" starts the 'detalle' step: one
+// more force_reply (free text, since the detail varies too much for a button
+// catalog), then the standard Confirmar/Cancelar summary every other free-text
+// flow in this file uses before writing.
+async function handleReportesCrearMantenimientoTap(env: Env, callbackQuery: any, ip: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_MANTENIMIENTO_DETALLE_PROMPT, {
+		reply_markup: { force_reply: true },
+	});
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'reporteCrear',
+		domain: 'impresora',
+		key: ip,
+		reporteCrearStage: 'detalle',
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+async function handleReportesCrearDetalleReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const detalle = text.trim();
+	if (!detalle) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe brevemente qué se va a revisar/reparar.');
+		return;
+	}
+
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: detalle });
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Crear reporte de mantenimiento para ${flow.key}?\nDetalle: ${detalle}`, {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+	});
+}
+
+async function handleConfirmReportesCrear(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
+	const ip = flow.key;
+	const detalle = flow.value!;
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+
+	await createMantenimientoReport(accessToken, env.SHEET_ID, { ip, detalle });
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'crear',
+		domain: 'reportes',
+		key: ip,
+		detail: `Reporte de mantenimiento creado: ${detalle}`,
+	});
+	await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Creé un reporte de mantenimiento para ${ip}. Quedó pendiente.\nDetalle: ${detalle}`);
+	return undefined;
 }
 
 function reporteLineLabel(row: string[]): string {
@@ -1657,6 +1855,24 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 					await beginReporteUpdate(env, userId, chatId, letter, report);
 				}
 			}
+		} else if (kind === 'rn') {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReportesCrearPrompt(env, userId, chatId, role);
+			}
+		} else if (kind === 'rcl' && letter) {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReportesCrearLimpiezaTap(env, callbackQuery, letter);
+			}
+		} else if (kind === 'rcm' && letter) {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReportesCrearMantenimientoTap(env, callbackQuery, letter);
+			}
 		} else if (kind === 'kl') {
 			if (!hasRole(role, ACTION_ROLE.listar)) {
 				alert = insufficientRoleAlert();
@@ -1907,6 +2123,8 @@ export default {
 				await handleReportesActualizarPrompt(env, chatId, role);
 			} else if (command === '/lr') {
 				await handleReportesListar(env, chatId, role);
+			} else if (command === '/nr') {
+				await handleReportesCrearPrompt(env, userId, chatId, role);
 			} else if (command === '/gk') {
 				await handleStockAgregarPrompt(env, userId, chatId, role);
 			} else if (command === '/lk') {

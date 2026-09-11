@@ -1527,9 +1527,12 @@ async function handleConfirmReportesCrear(env: Env, userId: string, chatId: numb
 	return undefined;
 }
 
+// COLOR is a tinta-only concept -- blank for limpieza/mantenimiento, so this
+// falls back to DESCRIPCION (e.g. "Limpieza General", or the mantenimiento
+// detalle) rather than rendering a bare " — " with nothing between the dashes.
 function reporteLineLabel(row: string[]): string {
-	const [fecha, ip, , color, , estado] = row;
-	return `${fecha} — ${ip} — ${color} — ${estado}`;
+	const [fecha, ip, , color, descripcion, estado] = row;
+	return `${fecha} — ${ip} — ${color || descripcion} — ${estado}`;
 }
 
 // Reportes' Listar mirrors buildStockListarPage's shape -- a global listing
@@ -1569,8 +1572,9 @@ async function handleReportesListar(env: Env, chatId: number, role: Role): Promi
 // Same tappable pick-list shape as ambiguousMatchesKeyboard, adjusted for
 // reports (label = COLOR + ESTADO, target = the report's own rowNumber
 // rather than a domain row's key) instead of domain rows.
+// Same COLOR-blank-for-limpieza/mantenimiento fallback as reporteLineLabel.
 function reportesAmbiguousKeyboard(ip: string, reports: FoundReporteRow[]): InlineKeyboardMarkup {
-	const rows = reports.map((r) => [button(`${r.row[3]} — ${r.row[5]}`, encodeCb(['rr', ip, String(r.rowNumber)]))]);
+	const rows = reports.map((r) => [button(`${r.row[3] || r.row[4]} — ${r.row[5]}`, encodeCb(['rr', ip, String(r.rowNumber)]))]);
 	return keyboard([...rows, menuButtonRow()]);
 }
 

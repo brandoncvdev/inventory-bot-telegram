@@ -2004,6 +2004,18 @@ describe('telegram inventory bot webhook', () => {
 				expect(text.indexOf('172.16.1.099')).toBeLessThan(text.indexOf('172.16.1.028'));
 			});
 
+			it('a limpieza/mantenimiento row (blank COLOR) shows its DESCRIPCION instead of a blank dash', async () => {
+				vi.mocked(findAllReports).mockResolvedValue([
+					['2026-09-01', '172.16.1.028', 'mantenimiento', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''],
+				]);
+
+				await runWebhook(telegramUpdate(111111111, 1, '/lr'));
+
+				const text = bodyOf(0).text;
+				expect(text).toContain('ADF presenta fallas');
+				expect(text).not.toContain('—  —');
+			});
+
 			it('tapping "Listar reportes" shows the same listing via editMessageText', async () => {
 				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rl'])));
 
@@ -2361,6 +2373,9 @@ describe('telegram inventory bot webhook', () => {
 					// 2 report entries + the trailing Menú row button.
 					expect(buttons).toHaveLength(3);
 					expect(putFlow).not.toHaveBeenCalled();
+					// The mantenimiento entry's button falls back to DESCRIPCION since
+					// COLOR is blank -- no bare " — pendiente" with a dangling dash.
+					expect(buttons.map((b: { text: string }) => b.text)).toContain('ADF presenta fallas — pendiente');
 				});
 
 				it('tapping the mantenimiento entry from a mixed-TIPO pick list continues to the inicio prompt', async () => {

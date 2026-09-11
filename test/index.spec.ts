@@ -630,6 +630,7 @@ describe('telegram inventory bot webhook', () => {
 
 			expect(sentTexts()).toEqual([expect.stringContaining('expiró')]);
 			expect(updateCells).not.toHaveBeenCalled();
+			expect(bodyOf(0).reply_markup.inline_keyboard.flat()).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
 		});
 
 		it('captures a matching reply as the new value, shows current -> new with Confirmar/Cancelar, and does not write yet', async () => {
@@ -658,6 +659,7 @@ describe('telegram inventory bot webhook', () => {
 				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
 				expect(putFlow).not.toHaveBeenCalled();
 				expect(sentTexts()).toEqual(['Edición cancelada.']);
+				expect(bodyOf(0).reply_markup.inline_keyboard.flat()).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
 			},
 		);
 
@@ -982,6 +984,9 @@ describe('telegram inventory bot webhook', () => {
 			]);
 			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
 			expect(sentTexts()[0]).toContain('10.0.0.10');
+			// Flow-closing messages offer a ◀ Menú button so the user doesn't
+			// have to type /menu manually.
+			expect(bodyOf(0).reply_markup.inline_keyboard.flat()).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
 		});
 
 		it('Confirmar inserts at index 0 (row 2) when the new IP is the new minimum', async () => {
@@ -1057,6 +1062,7 @@ describe('telegram inventory bot webhook', () => {
 			expect(deleteRow).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'ip-libre' }), 6);
 			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
 			expect(sentTexts()[0]).toContain('10.0.0.5');
+			expect(bodyOf(0).reply_markup.inline_keyboard.flat()).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
 		});
 
 		it('Confirmar reports not-found and does not delete when the row is already gone', async () => {
@@ -2223,6 +2229,7 @@ describe('telegram inventory bot webhook', () => {
 				expect(text).toContain('172.16.1.028');
 				expect(text).toContain('Piso 3');
 				expect(text).toContain('2026-09-10');
+				expect(bodyOf(0).reply_markup.inline_keyboard.flat()).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
 			});
 
 			it('a viewer cannot confirm (role re-checked at confirm time, defense in depth)', async () => {

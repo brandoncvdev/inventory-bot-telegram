@@ -290,7 +290,9 @@ async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig,
 
 async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, key: string | undefined, role: Role) {
 	if (!key) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Uso: ${aliasFor('consultar', domain.id)} <clave>.`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Uso: ${aliasFor('consultar', domain.id)} <clave>.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 
@@ -321,7 +323,9 @@ async function handleEditar(env: Env, chatId: number, domain: DomainConfig, part
 	const key = parts[1];
 
 	if (!key) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Uso: ${aliasFor('editar', domain.id)} <clave>.`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Uso: ${aliasFor('editar', domain.id)} <clave>.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 
@@ -378,7 +382,9 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 	// then fails the promptMessageId check in handleFlowReply and is rejected.
 	const existing = await getFlow(env.FLOW_KV, userId);
 	if (existing) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Cancelé la edición pendiente de ${existing.key}.${existing.fieldId}.`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Cancelé la edición pendiente de ${existing.key}.${existing.fieldId}.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 	}
 
 	const promptResponse = await sendMessage(
@@ -584,12 +590,16 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 
 	if (resolution.kind === 'not-found') {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches));
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 
@@ -683,7 +693,7 @@ async function handleTonerValuesReply(env: Env, userId: string, chatId: number, 
 async function handleFlowReply(env: Env, userId: string, chatId: number, message: any, role: Role): Promise<void> {
 	const flow = await getFlow(env.FLOW_KV, userId);
 	if (!flow) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED, { reply_markup: keyboard([menuButtonRow()]) });
 		return;
 	}
 	if (flow.promptMessageId !== message.reply_to_message.message_id) {
@@ -693,7 +703,7 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 
 	if (isCancelWord(message.text as string)) {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow.kind));
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow.kind), { reply_markup: keyboard([menuButtonRow()]) });
 		return;
 	}
 
@@ -792,7 +802,7 @@ async function handleConfirmCreate(env: Env, userId: string, chatId: number, flo
 	await insertRow(accessToken, env.SHEET_ID, domain, rowNumber, [newIp, todayInMexicoCity()]);
 	await logAction(accessToken, env.SHEET_ID, { userId, userLabel, action: 'crear', domain: domain.id, key: newIp, detail: newIp });
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué "${newIp}" a IPs libres.`);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué "${newIp}" a IPs libres.`, { reply_markup: keyboard([menuButtonRow()]) });
 	return undefined;
 }
 
@@ -911,7 +921,9 @@ async function handleConfirmToner(env: Env, userId: string, chatId: number, flow
 	}
 
 	const base = `Registré la lectura de tóner de ${ip}.`;
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, warnings.length > 0 ? `${base}\n${warnings.join('\n')}` : base);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, warnings.length > 0 ? `${base}\n${warnings.join('\n')}` : base, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
 
 	if (flaggedColorIds.length > 0) {
 		// The MODELO row can't be carried across the KV-persisted ip-step ->
@@ -941,7 +953,7 @@ async function handleConfirmDelete(env: Env, userId: string, chatId: number, flo
 	await deleteRow(accessToken, env.SHEET_ID, domain, found.rowNumber);
 	await logAction(accessToken, env.SHEET_ID, { userId, userLabel, action: 'borrar', domain: domain.id, key: flow.key, detail: flow.key });
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Borré "${flow.key}" de IPs libres.`);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Borré "${flow.key}" de IPs libres.`, { reply_markup: keyboard([menuButtonRow()]) });
 	return undefined;
 }
 
@@ -970,7 +982,9 @@ async function handleStockAgregarColorTap(env: Env, callbackQuery: any, colorId:
 		key: ip,
 		detail: `Agregada 1 unidad de ${modelo} ${colorId}`,
 	});
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué 1 unidad de ${modelo} ${colorId} a Stock de Consumibles (origen: ${ip}).`);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué 1 unidad de ${modelo} ${colorId} a Stock de Consumibles (origen: ${ip}).`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
 }
 
 async function handleConfirmReporte(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
@@ -996,6 +1010,7 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 			env.TELEGRAM_BOT_TOKEN,
 			chatId,
 			`Registré el levantamiento del reporte de ${ip} (${color}). # Reporte proveedor: ${numeroReporteProveedor}.`,
+			{ reply_markup: keyboard([menuButtonRow()]) },
 		);
 		return undefined;
 	}
@@ -1040,7 +1055,7 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 			`Dirección: ${direccion || '(sin dirección registrada)'}`,
 			`Fecha de entrega: ${fechaEntrega}`,
 		];
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'));
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'), { reply_markup: keyboard([menuButtonRow()]) });
 		return undefined;
 	}
 
@@ -1056,7 +1071,9 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 			detail: `Inicio: ${fecha}`,
 		});
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Registré el inicio del reporte de ${ip}. Fecha: ${fecha}.`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Registré el inicio del reporte de ${ip}. Fecha: ${fecha}.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return undefined;
 	}
 
@@ -1079,6 +1096,7 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 		env.TELEGRAM_BOT_TOKEN,
 		chatId,
 		`Registré el cierre del reporte de ${ip}. Fecha: ${parsedCierre.fecha}.${cierreObsLine}`,
+		{ reply_markup: keyboard([menuButtonRow()]) },
 	);
 	return undefined;
 }
@@ -1156,7 +1174,9 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 		detail: `${field.label}: ${currentValue || '(vacío)'} → ${flow.value}`,
 	});
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Actualicé ${field.label} de ${flow.key} a "${flow.value}".`);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Actualicé ${field.label} de ${flow.key} a "${flow.value}".`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
 	return undefined;
 }
 
@@ -1165,7 +1185,7 @@ async function handleCancelFlow(env: Env, callbackQuery: any): Promise<void> {
 	const chatId = callbackQuery.message.chat.id;
 	const flow = await getFlow(env.FLOW_KV, userId);
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow?.kind));
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow?.kind), { reply_markup: keyboard([menuButtonRow()]) });
 }
 
 async function buildListarPage(env: Env, domain: DomainConfig, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
@@ -1254,11 +1274,15 @@ async function handleTonerListarReply(env: Env, chatId: number, input: string, r
 	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, DOMAINS.impresora, input);
 
 	if (resolution.kind === 'not-found') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches));
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 
@@ -1363,12 +1387,16 @@ async function handleStockAgregarReply(env: Env, userId: string, chatId: number,
 
 	if (resolution.kind === 'not-found') {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches));
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 
@@ -1448,12 +1476,16 @@ async function handleReportesCrearIpReply(
 
 	if (resolution.kind === 'not-found') {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches));
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 
@@ -1584,6 +1616,7 @@ async function handleConfirmReportesCrear(env: Env, userId: string, chatId: numb
 			env.TELEGRAM_BOT_TOKEN,
 			chatId,
 			`Creé un reporte correctivo para ${ip}. Quedó pendiente.\nDetalle: ${detalle}\n# de reporte: ${numeroReporte}`,
+			{ reply_markup: keyboard([menuButtonRow()]) },
 		);
 		return undefined;
 	}
@@ -1602,6 +1635,7 @@ async function handleConfirmReportesCrear(env: Env, userId: string, chatId: numb
 		env.TELEGRAM_BOT_TOKEN,
 		chatId,
 		`Creé un reporte de limpieza para ${ip}. Quedó pendiente.\n# de reporte: ${numeroReporte}`,
+		{ reply_markup: keyboard([menuButtonRow()]) },
 	);
 	return undefined;
 }
@@ -1677,7 +1711,9 @@ async function beginReporteUpdate(env: Env, userId: string, chatId: number, ip: 
 	const openEstados = isTinta ? ['pendiente de pedido', 'esperando entrega'] : ['pendiente', 'en proceso'];
 	if (!openEstados.includes(estado)) {
 		const colorSuffix = color ? ` (${color})` : '';
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `El reporte de ${ip}${colorSuffix} ya no está abierto.`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `El reporte de ${ip}${colorSuffix} ya no está abierto.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 
@@ -1732,11 +1768,15 @@ async function handleReportesActualizarReply(env: Env, userId: string, chatId: n
 	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, DOMAINS.impresora, input);
 
 	if (resolution.kind === 'not-found') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches));
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 
@@ -1744,7 +1784,9 @@ async function handleReportesActualizarReply(env: Env, userId: string, chatId: n
 	const openReports = await findOpenReportsByIp(accessToken, env.SHEET_ID, ip);
 
 	if (openReports.length === 0) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No hay reportes pendientes para ${ip}.`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No hay reportes pendientes para ${ip}.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 	if (openReports.length === 1) {
@@ -1905,7 +1947,9 @@ async function handleStockPedirTap(env: Env, callbackQuery: any, colorId: string
 		detail: `Reporte de tinta creado (${colorId})`,
 	});
 
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Creé un reporte de tinta para ${ip} (${colorId}). Quedó pendiente de pedido.`);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Creé un reporte de tinta para ${ip} (${colorId}). Quedó pendiente de pedido.`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
 }
 
 async function handleStockUsarTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
@@ -1927,7 +1971,9 @@ async function handleStockUsarTap(env: Env, callbackQuery: any, colorId: string,
 	if (!consumed) {
 		// A race since the follow-up message was sent (someone else consumed it
 		// first) -- tell the user clearly rather than silently "succeeding".
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No había stock disponible de ${modelo} ${colorId} al confirmar. No desconté nada.`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No había stock disponible de ${modelo} ${colorId} al confirmar. No desconté nada.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 
@@ -1941,7 +1987,9 @@ async function handleStockUsarTap(env: Env, callbackQuery: any, colorId: string,
 	});
 
 	const originText = originatedForThisPrinter ? ' (la unidad originada para esta impresora)' : '';
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Usé una unidad de stock de ${modelo} ${colorId}${originText} para ${ip}.`);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Usé una unidad de stock de ${modelo} ${colorId}${originText} para ${ip}.`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
 }
 
 async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> {
@@ -2188,19 +2236,19 @@ export default {
 			try {
 				if (consultarDomain) {
 					if (isCancelWord(message.text)) {
-						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.');
+						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.', { reply_markup: keyboard([menuButtonRow()]) });
 					} else {
 						await handleConsultar(env, chatId, consultarDomain, message.text.trim(), role);
 					}
 				} else if (isTonerListarPrompt) {
 					if (isCancelWord(message.text)) {
-						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.');
+						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.', { reply_markup: keyboard([menuButtonRow()]) });
 					} else {
 						await handleTonerListarReply(env, chatId, message.text.trim(), role);
 					}
 				} else if (isReportesActualizarPrompt) {
 					if (isCancelWord(message.text)) {
-						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.');
+						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.', { reply_markup: keyboard([menuButtonRow()]) });
 					} else {
 						await handleReportesActualizarReply(env, userId, chatId, message.text.trim(), role);
 					}
@@ -2208,7 +2256,7 @@ export default {
 					await handleFlowReply(env, userId, chatId, message, role);
 				}
 			} catch (err) {
-				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR);
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR, { reply_markup: keyboard([menuButtonRow()]) });
 				console.error(err);
 			}
 			return new Response('ok');
@@ -2319,7 +2367,7 @@ export default {
 			} else if (command === '/menu') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 			} else if (command === '/consultar' || command === '/editar') {
-				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, DEPRECATION_NOTICE);
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, DEPRECATION_NOTICE, { reply_markup: keyboard([menuButtonRow()]) });
 			} else if (!command.startsWith('/')) {
 				// No leading slash: treat the whole message as an equipo control
 				// number and consult it directly, no /ce needed.
@@ -2339,7 +2387,7 @@ export default {
 				}
 			}
 		} catch (err) {
-			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR);
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR, { reply_markup: keyboard([menuButtonRow()]) });
 			console.error(err);
 		}
 

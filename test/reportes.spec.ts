@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+	createLimpiezaReport,
+	createMantenimientoReport,
 	createTintaReport,
 	ensureReportesSheet,
 	findAllReports,
+	findOpenReportsByIp,
 	findOpenTintaReportsByIp,
 	getReporteRow,
+	recordCierre,
 	recordEntrega,
+	recordInicio,
 	recordLevantamiento,
 	type CreateTintaReportEntry,
 } from '../src/reportes';
@@ -193,6 +198,93 @@ describe('reportes.ts', () => {
 		});
 	});
 
+	describe('createLimpiezaReport', () => {
+		it('appends a row with TIPO=limpieza, DESCRIPCION="Limpieza General", ESTADO="pendiente", and # REPORTE PROVEEDOR left blank', async () => {
+			fetchSpy.mockResolvedValueOnce(metadataWith(['Reportes'])).mockResolvedValueOnce(appendResponse("'Reportes'!A2:J2"));
+
+			await createLimpiezaReport(TOKEN, SHEET_ID, { ip: '172.16.1.028' });
+
+			const [, init] = fetchSpy.mock.calls[1];
+			const body = JSON.parse((init as RequestInit).body as string);
+			const [fecha, ip, tipo, color, descripcion, estado, fechaLevantamiento, numeroReporte, fechaEntrega, notas] = body.values[0];
+			expect(fecha).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+			expect(ip).toBe('172.16.1.028');
+			expect(tipo).toBe('limpieza');
+			expect(color).toBe('');
+			expect(descripcion).toBe('Limpieza General');
+			expect(estado).toBe('pendiente');
+			expect(fechaLevantamiento).toBe('');
+			expect(numeroReporte).toBe('');
+			expect(fechaEntrega).toBe('');
+			expect(notas).toBe('');
+		});
+
+		it('returns the created row identity, parsed from the append response updatedRange', async () => {
+			fetchSpy.mockResolvedValueOnce(metadataWith(['Reportes'])).mockResolvedValueOnce(appendResponse("'Reportes'!A9:J9"));
+
+			const created = await createLimpiezaReport(TOKEN, SHEET_ID, { ip: '172.16.1.028' });
+
+			expect(created.rowNumber).toBe(9);
+		});
+
+		it('throws (does not swallow) when the append request fails', async () => {
+			fetchSpy.mockResolvedValueOnce(metadataWith(['Reportes'])).mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
+
+			await expect(createLimpiezaReport(TOKEN, SHEET_ID, { ip: '172.16.1.028' })).rejects.toThrow();
+		});
+	});
+
+	describe('createMantenimientoReport', () => {
+		it('appends a row with TIPO=mantenimiento, DESCRIPCION=the given detalle, ESTADO="pendiente"', async () => {
+			fetchSpy.mockResolvedValueOnce(metadataWith(['Reportes'])).mockResolvedValueOnce(appendResponse("'Reportes'!A2:J2"));
+
+			await createMantenimientoReport(TOKEN, SHEET_ID, { ip: '172.16.1.028', detalle: 'ADF presenta fallas' });
+
+			const [, init] = fetchSpy.mock.calls[1];
+			const body = JSON.parse((init as RequestInit).body as string);
+			const [, ip, tipo, color, descripcion, estado, , numeroReporte] = body.values[0];
+			expect(ip).toBe('172.16.1.028');
+			expect(tipo).toBe('mantenimiento');
+			expect(color).toBe('');
+			expect(descripcion).toBe('ADF presenta fallas');
+			expect(estado).toBe('pendiente');
+			expect(numeroReporte).toBe('');
+		});
+
+		it('throws (does not swallow) when the append request fails', async () => {
+			fetchSpy.mockResolvedValueOnce(metadataWith(['Reportes'])).mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
+
+			await expect(createMantenimientoReport(TOKEN, SHEET_ID, { ip: '172.16.1.028', detalle: 'x' })).rejects.toThrow();
+		});
+	});
+
+	describe('findOpenReportsByIp', () => {
+		it('excludes "entregado" tinta rows and "cerrado" limpieza/mantenimiento rows, includes everything else, across mixed TIPOs for the same IP', async () => {
+			fetchSpy.mockResolvedValue(
+				valuesResponse([
+					HEADER,
+					['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'pendiente de pedido', '', '', '', ''],
+					['2026-09-01', '172.16.1.028', 'tinta', 'rosa', 'd3', 'entregado', '2026-09-02', 'PROV-2', '2026-09-03', ''],
+					['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'pendiente', '', '', '', ''],
+					['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'cerrado', '2026-09-02', '', '2026-09-03', ''],
+					['2026-09-01', '172.16.1.028', 'mantenimiento', '', 'ADF', 'en proceso', '2026-09-02', '', '', ''],
+					['2026-09-01', '10.0.0.5', 'tinta', 'negro', 'd4', 'pendiente de pedido', '', '', '', ''],
+				]),
+			);
+
+			const found = await findOpenReportsByIp(TOKEN, SHEET_ID, '172.16.1.028');
+
+			expect(found).toHaveLength(3);
+			expect(found.map((f) => f.row[2])).toEqual(['tinta', 'limpieza', 'mantenimiento']);
+		});
+
+		it('returns an empty array when there are no open reports for the IP', async () => {
+			fetchSpy.mockResolvedValue(valuesResponse([HEADER]));
+
+			expect(await findOpenReportsByIp(TOKEN, SHEET_ID, '172.16.1.028')).toEqual([]);
+		});
+	});
+
 	describe('recordLevantamiento', () => {
 		it('writes FECHA LEVANTAMIENTO/# REPORTE PROVEEDOR and sets ESTADO=esperando entrega when the row is pendiente de pedido', async () => {
 			fetchSpy
@@ -282,6 +374,117 @@ describe('reportes.ts', () => {
 				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
 
 			await expect(recordEntrega(TOKEN, SHEET_ID, 2, { fecha: '2026-09-06' })).rejects.toThrow();
+		});
+	});
+
+	describe('recordInicio', () => {
+		it('writes FECHA LEVANTAMIENTO (reused as "fecha de inicio") and sets ESTADO=en proceso when the row is pendiente', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(
+					valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'pendiente', '', '', '', '']]),
+				)
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			await recordInicio(TOKEN, SHEET_ID, 2, { fecha: '2026-09-05' });
+
+			const [url, init] = fetchSpy.mock.calls[1];
+			expect(url).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values:batchUpdate`);
+			const body = JSON.parse((init as RequestInit).body as string);
+			expect(body.data).toEqual(
+				expect.arrayContaining([
+					{ range: "'Reportes'!G2", values: [['2026-09-05']] },
+					{ range: "'Reportes'!F2", values: [['en proceso']] },
+				]),
+			);
+		});
+
+		it('throws and writes nothing when the row is not pendiente (defense in depth)', async () => {
+			fetchSpy.mockResolvedValueOnce(
+				valuesResponse([
+					HEADER,
+					['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'en proceso', '2026-09-02', '', '', ''],
+				]),
+			);
+
+			await expect(recordInicio(TOKEN, SHEET_ID, 2, { fecha: '2026-09-05' })).rejects.toThrow();
+
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('throws when the batchUpdate write fails', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(
+					valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'pendiente', '', '', '', '']]),
+				)
+				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
+
+			await expect(recordInicio(TOKEN, SHEET_ID, 2, { fecha: '2026-09-05' })).rejects.toThrow();
+		});
+	});
+
+	describe('recordCierre', () => {
+		it('writes FECHA ENTREGA (reused as "fecha de cierre") and sets ESTADO=cerrado when the row is en proceso', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(
+					valuesResponse([
+						HEADER,
+						['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'en proceso', '2026-09-02', '', '', ''],
+					]),
+				)
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			await recordCierre(TOKEN, SHEET_ID, 2, { fecha: '2026-09-06' });
+
+			const body = JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string);
+			expect(body.data).toEqual(
+				expect.arrayContaining([
+					{ range: "'Reportes'!I2", values: [['2026-09-06']] },
+					{ range: "'Reportes'!F2", values: [['cerrado']] },
+				]),
+			);
+			expect(body.data).not.toEqual(expect.arrayContaining([{ range: "'Reportes'!J2", values: [[expect.anything()]] }]));
+		});
+
+		it('also writes NOTAS when observaciones are given', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(
+					valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'mantenimiento', '', 'ADF', 'en proceso', '2026-09-02', '', '', '']]),
+				)
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			await recordCierre(TOKEN, SHEET_ID, 2, { fecha: '2026-09-06', observaciones: 'Se reemplazó el rodillo' });
+
+			const body = JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string);
+			expect(body.data).toEqual(
+				expect.arrayContaining([
+					{ range: "'Reportes'!I2", values: [['2026-09-06']] },
+					{ range: "'Reportes'!F2", values: [['cerrado']] },
+					{ range: "'Reportes'!J2", values: [['Se reemplazó el rodillo']] },
+				]),
+			);
+		});
+
+		it('throws and writes nothing when the row is not en proceso (defense in depth)', async () => {
+			fetchSpy.mockResolvedValueOnce(
+				valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'pendiente', '', '', '', '']]),
+			);
+
+			await expect(recordCierre(TOKEN, SHEET_ID, 2, { fecha: '2026-09-06' })).rejects.toThrow();
+
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('throws when the batchUpdate write fails', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(
+					valuesResponse([
+						HEADER,
+						['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'en proceso', '2026-09-02', '', '', ''],
+					]),
+				)
+				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
+
+			await expect(recordCierre(TOKEN, SHEET_ID, 2, { fecha: '2026-09-06' })).rejects.toThrow();
 		});
 	});
 

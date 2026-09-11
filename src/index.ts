@@ -7,8 +7,8 @@ import { logAction } from './audit';
 import { findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
 import { addStockUnit, consumeStockUnit, countAvailable, findAllStockUnits } from './stock';
 import {
+	createCorrectivoReport,
 	createLimpiezaReport,
-	createMantenimientoReport,
 	createTintaReport,
 	findAllReports,
 	findOpenReportsByIp,
@@ -117,7 +117,7 @@ const REPORTE_LEVANTAMIENTO_PROMPT = 'Escribe el # de reporte del proveedor:';
 const REPORTE_ENTREGA_PROMPT = 'Escribe la fecha de entrega (YYYY-MM-DD):';
 const REPORTE_ENTREGA_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
-// limpieza/mantenimiento's "Actualizar reporte" prompts -- inicio/cierre mirror
+// limpieza/correctivo's "Actualizar reporte" prompts -- inicio/cierre mirror
 // tinta's levantamiento/entrega shape above, reusing REPORTE_ENTREGA_DATE_PATTERN's
 // validation convention for both (cierre additionally accepts trailing free-text
 // observaciones after the date -- see parseCierreReply below).
@@ -126,9 +126,12 @@ const REPORTE_CIERRE_PROMPT = 'Escribe la fecha de cierre (YYYY-MM-DD). Si quer�
 
 // Reportes' Crear flow reuses TONER_CREAR_IP_PROMPT's exact text (defined above) --
 // it's the same "resolve this printer" question, no need for a second near-identical
-// string. The mantenimiento motivo's free-text detail prompt is its own, since
+// string. The correctivo motivo's free-text detail prompt is its own, since
 // nothing else in the file asks this.
-const REPORTE_MANTENIMIENTO_DETALLE_PROMPT = 'Escribe brevemente qué se va a revisar/reparar:';
+const REPORTE_CORRECTIVO_DETALLE_PROMPT = 'Escribe brevemente qué se va a revisar/reparar:';
+// # de reporte is typed by hand (there's no external system generating it) --
+// asked last for both limpieza/correctivo motivos, right before Confirmar/Cancelar.
+const REPORTE_NUMERO_PROMPT = 'Escribe el # de reporte:';
 
 // Agregar stock asks only for the printer identifier -- MODELO is resolved
 // from its Impresora row (same as everywhere else it's needed), never typed.
@@ -750,7 +753,11 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
 				return;
 			}
-			await handleReportesCrearDetalleReply(env, userId, chatId, flow, message.text as string);
+			if (flow.reporteCrearStage === 'detalle') {
+				await handleReportesCrearDetalleReply(env, userId, chatId, flow, message.text as string);
+			} else {
+				await handleReportesCrearNumeroReply(env, userId, chatId, flow, message.text as string);
+			}
 		}
 		return;
 	}
@@ -1092,8 +1099,8 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	// reporteCrear alike via this one shared confirm handler, reached from
 	// several entry points that already checked role on the way in (kind f/v
 	// for edit, the Crear prompt for create/toner, kind b for delete, the
-	// Actualizar reporte flow for reporte, the Mantenimiento motivo tap for
-	// reporteCrear). 'stock' has no confirm step -- its color-pick button
+	// Actualizar reporte flow for reporte, either motivo tap for reporteCrear).
+	// 'stock' has no confirm step -- its color-pick button
 	// writes directly (handleStockAgregarColorTap), so it never reaches here.
 	// Never trust that the entry point checked correctly -- re-derive the
 	// required role from flow.kind here too, right before the real Sheets
@@ -1404,14 +1411,14 @@ async function handleReportesCrearPrompt(env: Env, userId: string, chatId: numbe
 	await putFlow(env.FLOW_KV, userId, flow);
 }
 
-// Both motivo buttons carry the resolved ip themselves (kind 'rcl'/'rcm'), same
+// Both motivo buttons carry the resolved ip themselves (kind 'rcl'/'rcc'), same
 // "the tap carries what it needs" reasoning as stockAgregarColorKeyboard's 'ks'.
 function reportesCrearMotivoKeyboard(ip: string): InlineKeyboardMarkup {
 	// Explicit ❌ Cancelar alongside ◀ Menú, same reasoning as
 	// stockAgregarColorKeyboard's identical addition.
 	return keyboard([
-		[button('Limpieza General', encodeCb(['rcl', ip]))],
-		[button('Mantenimiento Preventivo y Correctivo', encodeCb(['rcm', ip]))],
+		[button('Limpieza G. y Mantenimiento', encodeCb(['rcl', ip]))],
+		[button('Correctivo', encodeCb(['rcc', ip]))],
 		[button('❌ Cancelar', encodeCb(['x']))],
 		menuButtonRow(),
 	]);
@@ -1419,9 +1426,8 @@ function reportesCrearMotivoKeyboard(ip: string): InlineKeyboardMarkup {
 
 /** The only reply step at 'ip' -- resolves the typed identifier to one printer
  * (same resolveIdentifier tiers as everywhere else), then hands off to the 2
- * motivo buttons. No FlowState survives past this point until Mantenimiento's
- * tap starts its own 'detalle' step -- Limpieza's tap writes directly, same as
- * handleStockAgregarReply's color buttons. */
+ * motivo buttons. No FlowState survives past this point until a motivo tap
+ * starts its own 'detalle' (Correctivo only) or 'numero' step. */
 async function handleReportesCrearIpReply(
 	env: Env,
 	userId: string,
@@ -1458,37 +1464,54 @@ async function handleReportesCrearIpReply(
 	});
 }
 
-// Tapping "Limpieza General" writes directly, no confirm step -- same "tap = write"
-// reasoning as handleStockAgregarColorTap: there's nothing further to capture, so a
-// redundant Confirmar/Cancelar would only add a step without adding a real decision.
+/** Starts the 'numero' step directly for the tapped motivo -- shared by both
+ * "Limpieza G. y Mantenimiento" (rcl) and "Correctivo" (rcc, after its own
+ * 'detalle' step below), since the # de reporte is always the last thing
+ * asked for either motivo, right before the Confirmar/Cancelar summary. */
+async function beginReportesCrearNumero(
+	env: Env,
+	userId: string,
+	chatId: number,
+	ip: string,
+	motivo: 'limpieza' | 'correctivo',
+	detalle?: string,
+): Promise<void> {
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_NUMERO_PROMPT, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'reporteCrear',
+		domain: 'impresora',
+		key: ip,
+		reporteCrearStage: 'numero',
+		reporteCrearMotivo: motivo,
+		reporteCrearDetalle: detalle,
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+// Tapping "Limpieza G. y Mantenimiento" has no further detail to type -- goes
+// straight to the 'numero' step (the # de reporte, asked last for both motivos).
 async function handleReportesCrearLimpiezaTap(env: Env, callbackQuery: any, ip: string): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
-	const userLabel = userLabelFor(callbackQuery.from);
-
-	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	await createLimpiezaReport(accessToken, env.SHEET_ID, { ip });
-	await logAction(accessToken, env.SHEET_ID, {
-		userId,
-		userLabel,
-		action: 'crear',
-		domain: 'reportes',
-		key: ip,
-		detail: 'Reporte de limpieza general creado',
-	});
-
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Creé un reporte de limpieza general para ${ip}. Quedó pendiente.`);
+	await beginReportesCrearNumero(env, userId, chatId, ip, 'limpieza');
 }
 
-// Tapping "Mantenimiento Preventivo y Correctivo" starts the 'detalle' step: one
-// more force_reply (free text, since the detail varies too much for a button
-// catalog), then the standard Confirmar/Cancelar summary every other free-text
-// flow in this file uses before writing.
-async function handleReportesCrearMantenimientoTap(env: Env, callbackQuery: any, ip: string): Promise<void> {
+// Tapping "Correctivo" starts the 'detalle' step: one more force_reply (free
+// text, since the detail varies too much for a button catalog), then falls
+// through to 'numero' too (see handleReportesCrearDetalleReply below).
+async function handleReportesCrearCorrectivoTap(env: Env, callbackQuery: any, ip: string): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
 
-	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_MANTENIMIENTO_DETALLE_PROMPT, {
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CORRECTIVO_DETALLE_PROMPT, {
 		reply_markup: { force_reply: true },
 	});
 	const promptMessageId = await extractSentMessageId(promptResponse);
@@ -1500,6 +1523,7 @@ async function handleReportesCrearMantenimientoTap(env: Env, callbackQuery: any,
 		domain: 'impresora',
 		key: ip,
 		reporteCrearStage: 'detalle',
+		reporteCrearMotivo: 'correctivo',
 		chatId,
 		promptMessageId,
 		createdAt: now,
@@ -1514,43 +1538,84 @@ async function handleReportesCrearDetalleReply(env: Env, userId: string, chatId:
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe brevemente qué se va a revisar/reparar.');
 		return;
 	}
+	await beginReportesCrearNumero(env, userId, chatId, flow.key, 'correctivo', detalle);
+}
 
-	await putFlow(env.FLOW_KV, userId, { ...flow, value: detalle });
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Crear reporte de mantenimiento para ${flow.key}?\nDetalle: ${detalle}`, {
+/** The last reply step for both motivos -- the # de reporte, typed by hand
+ * (there's no external system generating it). Any non-empty text is
+ * accepted, same tolerance as tinta's levantamiento # de reporte proveedor. */
+async function handleReportesCrearNumeroReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const numeroReporte = text.trim();
+	if (!numeroReporte) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe el # de reporte.');
+		return;
+	}
+
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: numeroReporte });
+
+	const lines =
+		flow.reporteCrearMotivo === 'correctivo'
+			? [`¿Crear reporte correctivo para ${flow.key}?`, `Detalle: ${flow.reporteCrearDetalle}`, `# de reporte: ${numeroReporte}`]
+			: [`¿Crear reporte de limpieza para ${flow.key}?`, `# de reporte: ${numeroReporte}`];
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'), {
 		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
 	});
 }
 
 async function handleConfirmReportesCrear(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
 	const ip = flow.key;
-	const detalle = flow.value!;
+	const numeroReporte = flow.value!;
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 
-	await createMantenimientoReport(accessToken, env.SHEET_ID, { ip, detalle });
+	if (flow.reporteCrearMotivo === 'correctivo') {
+		const detalle = flow.reporteCrearDetalle!;
+		await createCorrectivoReport(accessToken, env.SHEET_ID, { ip, detalle, numeroReporte });
+		await logAction(accessToken, env.SHEET_ID, {
+			userId,
+			userLabel,
+			action: 'crear',
+			domain: 'reportes',
+			key: ip,
+			detail: `Reporte correctivo creado: ${detalle} (# ${numeroReporte})`,
+		});
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			`Creé un reporte correctivo para ${ip}. Quedó pendiente.\nDetalle: ${detalle}\n# de reporte: ${numeroReporte}`,
+		);
+		return undefined;
+	}
+
+	await createLimpiezaReport(accessToken, env.SHEET_ID, { ip, numeroReporte });
 	await logAction(accessToken, env.SHEET_ID, {
 		userId,
 		userLabel,
 		action: 'crear',
 		domain: 'reportes',
 		key: ip,
-		detail: `Reporte de mantenimiento creado: ${detalle}`,
+		detail: `Reporte de limpieza creado (# ${numeroReporte})`,
 	});
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Creé un reporte de mantenimiento para ${ip}. Quedó pendiente.\nDetalle: ${detalle}`);
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`Creé un reporte de limpieza para ${ip}. Quedó pendiente.\n# de reporte: ${numeroReporte}`,
+	);
 	return undefined;
 }
 
-// COLOR is a tinta-only concept -- blank for limpieza/mantenimiento, so this
-// falls back to DESCRIPCION (e.g. "Limpieza General", or the mantenimiento
-// detalle) rather than rendering a bare " — " with nothing between the dashes.
+// COLOR is a tinta-only concept -- blank for limpieza/correctivo, so this
+// falls back to DESCRIPCION (e.g. "Limpieza G. y Mantenimiento", or the
+// correctivo detalle) rather than rendering a bare " — " with nothing between the dashes.
 function reporteLineLabel(row: string[]): string {
 	const [fecha, ip, , color, descripcion, estado] = row;
 	return `${fecha} — ${ip} — ${color || descripcion} — ${estado}`;
 }
 
 // Reportes' Listar mirrors buildStockListarPage's shape -- a global listing
-// (any TIPO, forward-compatible with mantenimiento/reparacion once those
-// exist), most-recent-first, 10/page.
+// (any TIPO: tinta, limpieza, or correctivo), most-recent-first, 10/page.
 async function buildReportesListarPage(env: Env, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	const chronological = await findAllReports(accessToken, env.SHEET_ID);
@@ -1585,7 +1650,7 @@ async function handleReportesListar(env: Env, chatId: number, role: Role): Promi
 // Same tappable pick-list shape as ambiguousMatchesKeyboard, adjusted for
 // reports (label = COLOR + ESTADO, target = the report's own rowNumber
 // rather than a domain row's key) instead of domain rows.
-// Same COLOR-blank-for-limpieza/mantenimiento fallback as reporteLineLabel.
+// Same COLOR-blank-for-limpieza/correctivo fallback as reporteLineLabel.
 function reportesAmbiguousKeyboard(ip: string, reports: FoundReporteRow[]): InlineKeyboardMarkup {
 	const rows = reports.map((r) => [button(`${r.row[3] || r.row[4]} — ${r.row[5]}`, encodeCb(['rr', ip, String(r.rowNumber)]))]);
 	return keyboard([...rows, menuButtonRow()]);
@@ -1595,10 +1660,10 @@ function reportesAmbiguousKeyboard(ip: string, reports: FoundReporteRow[]): Inli
  * Sends the next force_reply for whichever step the selected report is
  * currently at and stores a 'reporte'-kind flow carrying its rowNumber/color
  * forward to the confirm step. Branches by the report's TIPO first, since
- * tinta and limpieza/mantenimiento use different ESTADO vocabularies
- * (TintaEstado vs MantenimientoEstado) sharing the same ESTADO column:
+ * tinta and limpieza/correctivo use different ESTADO vocabularies
+ * (TintaEstado vs VisitaEstado) sharing the same ESTADO column:
  * tinta goes pendiente de pedido -> levantamiento prompt, esperando entrega ->
- * entrega prompt; limpieza/mantenimiento goes pendiente -> inicio prompt, en
+ * entrega prompt; limpieza/correctivo goes pendiente -> inicio prompt, en
  * proceso -> cierre prompt. The report's terminal ESTADO ('entregado'/
  * 'cerrado') shouldn't reach here (findOpenReportsByIp already excludes it)
  * but is guarded anyway, same defense-in-depth spirit as the rest of this file.
@@ -1989,11 +2054,11 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				await handleReportesCrearLimpiezaTap(env, callbackQuery, letter);
 			}
-		} else if (kind === 'rcm' && letter) {
+		} else if (kind === 'rcc' && letter) {
 			if (!hasRole(role, ACTION_ROLE.crear)) {
 				alert = insufficientRoleAlert();
 			} else {
-				await handleReportesCrearMantenimientoTap(env, callbackQuery, letter);
+				await handleReportesCrearCorrectivoTap(env, callbackQuery, letter);
 			}
 		} else if (kind === 'kl') {
 			if (!hasRole(role, ACTION_ROLE.listar)) {

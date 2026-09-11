@@ -4,17 +4,17 @@ import type { DomainId } from './domains';
  * Which guided flow is in flight: editing a field, creating a new ip-libre
  * row, deleting one, capturing a new toner reading ('toner' -- see
  * tonerStage/tonerTipo below), advancing ANY open report (tinta's
- * levantamiento/entrega, or limpieza/mantenimiento's inicio/cierre) through
+ * levantamiento/entrega, or limpieza/correctivo's inicio/cierre) through
  * "Actualizar reporte" ('reporte' -- see reporteStage/reporteRowNumber/
  * reporteColor below), resolving a printer for a manual Stock seed
  * ('stock' -- a single force_reply for the printer identifier; once
  * resolved, no FlowState survives -- cartridge color and the write itself
  * happen via a direct button tap, same as the low-stock follow-up's
- * Pedir/Usar buttons), or creating a new limpieza/mantenimiento report
- * ('reporteCrear' -- see reporteCrearStage below: same "resolve printer via
- * force_reply, then a direct button tap" shape as 'stock' for the ip step,
- * plus one extra force_reply + Confirmar/Cancelar step for mantenimiento's
- * free-text detalle).
+ * Pedir/Usar buttons), or creating a new limpieza/correctivo report
+ * ('reporteCrear' -- see reporteCrearStage below: 'ip' resolves the printer,
+ * then a motivo button starts 'detalle' (correctivo only) or 'numero'
+ * (both motivos end here -- the # de reporte is asked last, right before
+ * the Confirmar/Cancelar summary)).
  */
 export type FlowKind = 'edit' | 'create' | 'delete' | 'toner' | 'reporte' | 'stock' | 'reporteCrear';
 
@@ -25,7 +25,7 @@ export type TonerStage = 'ip' | 'values';
  * 'reporte' only). Two distinct lifecycles share this one flow: tinta's
  * 'levantamiento' (captures the proveedor's report number, ESTADO pendiente
  * de pedido -> esperando entrega) and 'entrega' (captures the delivery date,
- * ESTADO esperando entrega -> entregado); limpieza/mantenimiento's 'inicio'
+ * ESTADO esperando entrega -> entregado); limpieza/correctivo's 'inicio'
  * (captures the fecha de inicio, ESTADO pendiente -> en proceso) and 'cierre'
  * (captures the fecha de cierre + optional observaciones, ESTADO en proceso
  * -> cerrado). Which pair applies is decided by the selected report's TIPO,
@@ -34,10 +34,13 @@ export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre';
 
 /** Which step of the Reportes "Crear reporte" flow is in progress (kind
  * 'reporteCrear' only): 'ip' resolves the printer (mirrors tonerStage 'ip');
- * once resolved, a direct button tap either writes a limpieza report right
- * away or starts the 'detalle' step, which force_replies for mantenimiento's
- * free-text detail before its own Confirmar/Cancelar step. */
-export type ReporteCrearStage = 'ip' | 'detalle';
+ * once resolved, a motivo button tap (Limpieza G. y Mantenimiento / Correctivo)
+ * either goes straight to 'numero' (limpieza has no further detail to type)
+ * or starts 'detalle' first (correctivo's free-text detail, e.g. "ADF
+ * presenta fallas") before falling through to 'numero' too. Both motivos
+ * converge on 'numero' -- the # de reporte (typed by hand) is always the
+ * last thing asked, right before the Confirmar/Cancelar summary. */
+export type ReporteCrearStage = 'ip' | 'detalle' | 'numero';
 
 /**
  * KV-backed guided flow state (edit/create/delete), one active flow per user.
@@ -51,7 +54,7 @@ export interface FlowState {
 	kind: FlowKind;
 	domain: DomainId;
 	/** 'edit'/'delete': the existing row's key. 'create': unused until the new value is captured.
-	 * 'reporteCrear': unused at stage 'ip'; the resolved printer's IP once stage 'detalle' begins. */
+	 * 'reporteCrear': unused at stage 'ip'; the resolved printer's IP from stage 'detalle' onward. */
 	key: string;
 	/** 'edit' only. */
 	fieldId?: string;
@@ -64,7 +67,9 @@ export interface FlowState {
 	 * 'reporte' (stage 'cierre' only): the raw reply text ("YYYY-MM-DD" or
 	 * "YYYY-MM-DD observaciones..."), re-parsed at confirm time (same reasoning
 	 * as 'toner' stage 'values' above).
-	 * 'reporteCrear' (stage 'detalle' only): the free-text mantenimiento detalle.
+	 * 'reporteCrear' (stage 'numero' only): the # de reporte, typed by hand.
+	 * (correctivo's detalle, captured one stage earlier, lives in
+	 * reporteCrearDetalle instead -- see its own doc comment for why.)
 	 */
 	value?: string;
 	/** 'toner' only: which step of the Crear flow is in progress. */
@@ -86,10 +91,21 @@ export interface FlowState {
 	reporteRowNumber?: number;
 	/** 'reporte' only: the report's COLOR, carried forward for display and to
 	 * close the loop into Stock (addStockUnit) once entrega is recorded.
-	 * Always blank for limpieza/mantenimiento (COLOR is a tinta-only concept). */
+	 * Always blank for limpieza/correctivo (COLOR is a tinta-only concept). */
 	reporteColor?: string;
 	/** 'reporteCrear' only: which step of "Crear reporte" is in progress. */
 	reporteCrearStage?: ReporteCrearStage;
+	/** 'reporteCrear' only: which motivo was tapped ('limpieza' or
+	 * 'correctivo'), carried forward from the motivo-pick step so the later
+	 * 'numero' stage and the confirm step know which create* function to call
+	 * and how to word the summary. */
+	reporteCrearMotivo?: 'limpieza' | 'correctivo';
+	/** 'reporteCrear' only, correctivo motivo: the free-text detalle, captured
+	 * at stage 'detalle' and carried forward through stage 'numero' -- kept in
+	 * its own field (rather than in `value`) since 'numero' needs to overwrite
+	 * `value` with the # de reporte while still remembering the detalle for
+	 * the confirm-step summary and the final createCorrectivoReport call. */
+	reporteCrearDetalle?: string;
 	createdAt: number;
 	expiresAt: number;
 }

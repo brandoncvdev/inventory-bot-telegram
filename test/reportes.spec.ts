@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+	createCorrectivoReport,
 	createLimpiezaReport,
-	createMantenimientoReport,
 	createTintaReport,
 	ensureReportesSheet,
 	findAllReports,
@@ -199,10 +199,10 @@ describe('reportes.ts', () => {
 	});
 
 	describe('createLimpiezaReport', () => {
-		it('appends a row with TIPO=limpieza, DESCRIPCION="Limpieza General", ESTADO="pendiente", and # REPORTE PROVEEDOR left blank', async () => {
+		it('appends a row with TIPO=limpieza, DESCRIPCION="Limpieza G. y Mantenimiento", ESTADO="pendiente", and the hand-typed # de reporte in # REPORTE PROVEEDOR', async () => {
 			fetchSpy.mockResolvedValueOnce(metadataWith(['Reportes'])).mockResolvedValueOnce(appendResponse("'Reportes'!A2:J2"));
 
-			await createLimpiezaReport(TOKEN, SHEET_ID, { ip: '172.16.1.028' });
+			await createLimpiezaReport(TOKEN, SHEET_ID, { ip: '172.16.1.028', numeroReporte: 'R-001' });
 
 			const [, init] = fetchSpy.mock.calls[1];
 			const body = JSON.parse((init as RequestInit).body as string);
@@ -211,10 +211,10 @@ describe('reportes.ts', () => {
 			expect(ip).toBe('172.16.1.028');
 			expect(tipo).toBe('limpieza');
 			expect(color).toBe('');
-			expect(descripcion).toBe('Limpieza General');
+			expect(descripcion).toBe('Limpieza G. y Mantenimiento');
 			expect(estado).toBe('pendiente');
 			expect(fechaLevantamiento).toBe('');
-			expect(numeroReporte).toBe('');
+			expect(numeroReporte).toBe('R-001');
 			expect(fechaEntrega).toBe('');
 			expect(notas).toBe('');
 		});
@@ -222,7 +222,7 @@ describe('reportes.ts', () => {
 		it('returns the created row identity, parsed from the append response updatedRange', async () => {
 			fetchSpy.mockResolvedValueOnce(metadataWith(['Reportes'])).mockResolvedValueOnce(appendResponse("'Reportes'!A9:J9"));
 
-			const created = await createLimpiezaReport(TOKEN, SHEET_ID, { ip: '172.16.1.028' });
+			const created = await createLimpiezaReport(TOKEN, SHEET_ID, { ip: '172.16.1.028', numeroReporte: 'R-001' });
 
 			expect(created.rowNumber).toBe(9);
 		});
@@ -230,44 +230,46 @@ describe('reportes.ts', () => {
 		it('throws (does not swallow) when the append request fails', async () => {
 			fetchSpy.mockResolvedValueOnce(metadataWith(['Reportes'])).mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
 
-			await expect(createLimpiezaReport(TOKEN, SHEET_ID, { ip: '172.16.1.028' })).rejects.toThrow();
+			await expect(createLimpiezaReport(TOKEN, SHEET_ID, { ip: '172.16.1.028', numeroReporte: 'R-001' })).rejects.toThrow();
 		});
 	});
 
-	describe('createMantenimientoReport', () => {
-		it('appends a row with TIPO=mantenimiento, DESCRIPCION=the given detalle, ESTADO="pendiente"', async () => {
+	describe('createCorrectivoReport', () => {
+		it('appends a row with TIPO=correctivo, DESCRIPCION=the given detalle, ESTADO="pendiente", and the hand-typed # de reporte', async () => {
 			fetchSpy.mockResolvedValueOnce(metadataWith(['Reportes'])).mockResolvedValueOnce(appendResponse("'Reportes'!A2:J2"));
 
-			await createMantenimientoReport(TOKEN, SHEET_ID, { ip: '172.16.1.028', detalle: 'ADF presenta fallas' });
+			await createCorrectivoReport(TOKEN, SHEET_ID, { ip: '172.16.1.028', detalle: 'ADF presenta fallas', numeroReporte: 'R-002' });
 
 			const [, init] = fetchSpy.mock.calls[1];
 			const body = JSON.parse((init as RequestInit).body as string);
 			const [, ip, tipo, color, descripcion, estado, , numeroReporte] = body.values[0];
 			expect(ip).toBe('172.16.1.028');
-			expect(tipo).toBe('mantenimiento');
+			expect(tipo).toBe('correctivo');
 			expect(color).toBe('');
 			expect(descripcion).toBe('ADF presenta fallas');
 			expect(estado).toBe('pendiente');
-			expect(numeroReporte).toBe('');
+			expect(numeroReporte).toBe('R-002');
 		});
 
 		it('throws (does not swallow) when the append request fails', async () => {
 			fetchSpy.mockResolvedValueOnce(metadataWith(['Reportes'])).mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
 
-			await expect(createMantenimientoReport(TOKEN, SHEET_ID, { ip: '172.16.1.028', detalle: 'x' })).rejects.toThrow();
+			await expect(
+				createCorrectivoReport(TOKEN, SHEET_ID, { ip: '172.16.1.028', detalle: 'x', numeroReporte: 'R-003' }),
+			).rejects.toThrow();
 		});
 	});
 
 	describe('findOpenReportsByIp', () => {
-		it('excludes "entregado" tinta rows and "cerrado" limpieza/mantenimiento rows, includes everything else, across mixed TIPOs for the same IP', async () => {
+		it('excludes "entregado" tinta rows and "cerrado" limpieza/correctivo rows, includes everything else, across mixed TIPOs for the same IP', async () => {
 			fetchSpy.mockResolvedValue(
 				valuesResponse([
 					HEADER,
 					['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'pendiente de pedido', '', '', '', ''],
 					['2026-09-01', '172.16.1.028', 'tinta', 'rosa', 'd3', 'entregado', '2026-09-02', 'PROV-2', '2026-09-03', ''],
-					['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'pendiente', '', '', '', ''],
-					['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'cerrado', '2026-09-02', '', '2026-09-03', ''],
-					['2026-09-01', '172.16.1.028', 'mantenimiento', '', 'ADF', 'en proceso', '2026-09-02', '', '', ''],
+					['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'pendiente', '', '', '', ''],
+					['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'cerrado', '2026-09-02', '', '2026-09-03', ''],
+					['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF', 'en proceso', '2026-09-02', '', '', ''],
 					['2026-09-01', '10.0.0.5', 'tinta', 'negro', 'd4', 'pendiente de pedido', '', '', '', ''],
 				]),
 			);
@@ -275,7 +277,7 @@ describe('reportes.ts', () => {
 			const found = await findOpenReportsByIp(TOKEN, SHEET_ID, '172.16.1.028');
 
 			expect(found).toHaveLength(3);
-			expect(found.map((f) => f.row[2])).toEqual(['tinta', 'limpieza', 'mantenimiento']);
+			expect(found.map((f) => f.row[2])).toEqual(['tinta', 'limpieza', 'correctivo']);
 		});
 
 		it('returns an empty array when there are no open reports for the IP', async () => {
@@ -381,7 +383,10 @@ describe('reportes.ts', () => {
 		it('writes FECHA LEVANTAMIENTO (reused as "fecha de inicio") and sets ESTADO=en proceso when the row is pendiente', async () => {
 			fetchSpy
 				.mockResolvedValueOnce(
-					valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'pendiente', '', '', '', '']]),
+					valuesResponse([
+						HEADER,
+						['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'pendiente', '', '', '', ''],
+					]),
 				)
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
 
@@ -402,7 +407,7 @@ describe('reportes.ts', () => {
 			fetchSpy.mockResolvedValueOnce(
 				valuesResponse([
 					HEADER,
-					['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'en proceso', '2026-09-02', '', '', ''],
+					['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'en proceso', '2026-09-02', '', '', ''],
 				]),
 			);
 
@@ -414,7 +419,10 @@ describe('reportes.ts', () => {
 		it('throws when the batchUpdate write fails', async () => {
 			fetchSpy
 				.mockResolvedValueOnce(
-					valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'pendiente', '', '', '', '']]),
+					valuesResponse([
+						HEADER,
+						['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'pendiente', '', '', '', ''],
+					]),
 				)
 				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
 
@@ -428,7 +436,7 @@ describe('reportes.ts', () => {
 				.mockResolvedValueOnce(
 					valuesResponse([
 						HEADER,
-						['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'en proceso', '2026-09-02', '', '', ''],
+						['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'en proceso', '2026-09-02', '', '', ''],
 					]),
 				)
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
@@ -448,7 +456,7 @@ describe('reportes.ts', () => {
 		it('also writes NOTAS when observaciones are given', async () => {
 			fetchSpy
 				.mockResolvedValueOnce(
-					valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'mantenimiento', '', 'ADF', 'en proceso', '2026-09-02', '', '', '']]),
+					valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF', 'en proceso', '2026-09-02', '', '', '']]),
 				)
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
 
@@ -466,7 +474,10 @@ describe('reportes.ts', () => {
 
 		it('throws and writes nothing when the row is not en proceso (defense in depth)', async () => {
 			fetchSpy.mockResolvedValueOnce(
-				valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'pendiente', '', '', '', '']]),
+				valuesResponse([
+					HEADER,
+					['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'pendiente', '', '', '', ''],
+				]),
 			);
 
 			await expect(recordCierre(TOKEN, SHEET_ID, 2, { fecha: '2026-09-06' })).rejects.toThrow();
@@ -479,7 +490,7 @@ describe('reportes.ts', () => {
 				.mockResolvedValueOnce(
 					valuesResponse([
 						HEADER,
-						['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza General', 'en proceso', '2026-09-02', '', '', ''],
+						['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'en proceso', '2026-09-02', '', '', ''],
 					]),
 				)
 				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));

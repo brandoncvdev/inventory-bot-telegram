@@ -18,17 +18,19 @@ const REPORTES_RANGE = `${quoteSheetName(REPORTES_SHEET_TITLE)}!A:J`;
 /** Column letters -- kept local rather than a generic columnLetter(index) call, same
  * reasoning as stock.ts's COL map (this is a hand-rolled, non-DomainConfig tab).
  *
- * COLUMN REUSE (deliberate, not an oversight): limpieza/mantenimiento reports never
+ * COLUMN REUSE (deliberate, not an oversight): limpieza/correctivo reports never
  * get their own dedicated columns -- the sheet may already exist in production with
  * these exact header strings, so no header text changes and no columns are added.
  * FECHA_LEVANTAMIENTO ("FECHA LEVANTAMIENTO") holds the proveedor's levantamiento
  * date for tinta, but semantically means "fecha de inicio" (the técnico's visit) for
- * limpieza/mantenimiento -- see recordInicio. FECHA_ENTREGA ("FECHA ENTREGA") holds
+ * limpieza/correctivo -- see recordInicio. FECHA_ENTREGA ("FECHA ENTREGA") holds
  * tinta's delivery date, but semantically means "fecha de cierre" for
- * limpieza/mantenimiento -- see recordCierre. NOTAS is currently always blank for
- * tinta; limpieza/mantenimiento use it to store optional cierre observaciones.
- * NUMERO_REPORTE ("# REPORTE PROVEEDOR") stays blank for limpieza/mantenimiento --
- * it's tinta-only (there's no proveedor involved). */
+ * limpieza/correctivo -- see recordCierre. NOTAS is currently always blank for
+ * tinta; limpieza/correctivo use it to store optional cierre observaciones.
+ * NUMERO_REPORTE ("# REPORTE PROVEEDOR") holds the proveedor's report number for
+ * tinta, but for limpieza/correctivo it holds the hand-typed "# de reporte" asked
+ * at the end of creation (see createLimpiezaReport/createCorrectivoReport) -- an
+ * odd header name for that case, but it's the only unused column left. */
 const COL = {
 	ESTADO: 'F',
 	FECHA_LEVANTAMIENTO: 'G',
@@ -38,28 +40,28 @@ const COL = {
 } as const;
 
 /**
- * TIPO is one of tinta | limpieza | mantenimiento in the schema. 'reparacion' was
- * reserved column-compatible space for a future change but was never implemented --
- * it's now superseded: 'mantenimiento' (Mantenimiento Preventivo y Correctivo)
- * explicitly covers corrective fixes too, so a separate 'reparacion' value isn't
- * needed.
+ * TIPO is one of tinta | limpieza | correctivo in the schema. 'mantenimiento' /
+ * 'reparacion' were both tried and discarded as names for the 2nd/3rd values during
+ * this feature's design -- 'limpieza' covers "Limpieza G. y Mantenimiento" (routine,
+ * no further detail needed) and 'correctivo' covers fault-fix visits (free-text
+ * detalle, since it varies too much for a fixed catalog).
  */
-export type ReporteTipo = 'tinta' | 'limpieza' | 'mantenimiento';
+export type ReporteTipo = 'tinta' | 'limpieza' | 'correctivo';
 
 /** A tinta report's ESTADO moves through exactly these three states, in order, never
  * skipping or going backward: pendiente de pedido -> esperando entrega -> entregado. */
 export type TintaEstado = 'pendiente de pedido' | 'esperando entrega' | 'entregado';
 
-/** A limpieza/mantenimiento report's ESTADO moves through exactly these three states,
+/** A limpieza/correctivo report's ESTADO moves through exactly these three states,
  * in order, never skipping or going backward: pendiente -> en proceso -> cerrado.
  * Distinct vocabulary from TintaEstado on purpose -- these two lifecycles are never
  * mixed, but they do share the same underlying ESTADO column (see COL's doc comment
  * on column reuse) and the same 'reporte' FlowState kind in index.ts. */
-export type MantenimientoEstado = 'pendiente' | 'en proceso' | 'cerrado';
+export type VisitaEstado = 'pendiente' | 'en proceso' | 'cerrado';
 
 /** Either lifecycle's ESTADO vocabulary -- used where a function must accept either
  * (e.g. requireReporteState, shared by both lifecycles' record* functions). */
-type ReporteEstado = TintaEstado | MantenimientoEstado;
+type ReporteEstado = TintaEstado | VisitaEstado;
 
 export interface CreateTintaReportEntry {
 	ip: string;
@@ -136,7 +138,7 @@ function parseAppendedRowNumber(updatedRange: string): number {
 /**
  * Ensures the sheet exists, then appends one already-fully-built report row and
  * parses back its identity. Shared by createTintaReport/createLimpiezaReport/
- * createMantenimientoReport -- each just builds a different `row` shape and defers
+ * createCorrectivoReport -- each just builds a different `row` shape and defers
  * the actual sheet-existence + append + rowNumber-parsing mechanics here.
  */
 async function appendReporteRow(accessToken: string, sheetId: string, row: string[]): Promise<FoundReporteRow> {
@@ -174,41 +176,49 @@ export async function createTintaReport(accessToken: string, sheetId: string, en
 
 export interface CreateLimpiezaReportEntry {
 	ip: string;
+	/** The # de reporte, typed by hand at the end of creation (there's no external
+	 * system generating it) -- written into # REPORTE PROVEEDOR (see COL's doc
+	 * comment on why that reused, oddly-named-for-this-case column is the only
+	 * unused one left). */
+	numeroReporte: string;
 }
 
 /**
- * Appends one "Limpieza General" report row: FECHA=today, TIPO=limpieza,
- * DESCRIPCION='Limpieza General' (fixed, there's no further detail to capture at
- * creation -- a single button tap), ESTADO='pendiente'. COLOR and # REPORTE
- * PROVEEDOR stay blank -- both are tinta-only concepts.
+ * Appends one "Limpieza G. y Mantenimiento" report row: FECHA=today, TIPO=limpieza,
+ * DESCRIPCION='Limpieza G. y Mantenimiento' (fixed, there's no further detail to
+ * capture -- a single button tap plus the # de reporte), ESTADO='pendiente'. COLOR
+ * stays blank -- it's a tinta-only concept.
  */
 export async function createLimpiezaReport(
 	accessToken: string,
 	sheetId: string,
 	entry: CreateLimpiezaReportEntry,
 ): Promise<FoundReporteRow> {
-	const row = [todayInMexicoCity(), entry.ip, 'limpieza', '', 'Limpieza General', 'pendiente', '', '', '', ''];
+	const row = [todayInMexicoCity(), entry.ip, 'limpieza', '', 'Limpieza G. y Mantenimiento', 'pendiente', '', entry.numeroReporte, '', ''];
 	return appendReporteRow(accessToken, sheetId, row);
 }
 
-export interface CreateMantenimientoReportEntry {
+export interface CreateCorrectivoReportEntry {
 	ip: string;
 	/** Free-text detail of what will be checked/repaired (e.g. "ADF presenta
 	 * fallas") -- varies too much to be a catalog, so it's typed rather than picked. */
 	detalle: string;
+	/** Same hand-typed # de reporte as CreateLimpiezaReportEntry -- see its doc
+	 * comment for why it's stored in # REPORTE PROVEEDOR. */
+	numeroReporte: string;
 }
 
 /**
- * Appends one "Mantenimiento Preventivo y Correctivo" report row: FECHA=today,
- * TIPO=mantenimiento, DESCRIPCION=the given free-text detalle, ESTADO='pendiente'.
- * Same COLOR/# REPORTE PROVEEDOR blanking as createLimpiezaReport.
+ * Appends one "Correctivo" report row: FECHA=today, TIPO=correctivo,
+ * DESCRIPCION=the given free-text detalle, ESTADO='pendiente'. Same COLOR
+ * blanking as createLimpiezaReport.
  */
-export async function createMantenimientoReport(
+export async function createCorrectivoReport(
 	accessToken: string,
 	sheetId: string,
-	entry: CreateMantenimientoReportEntry,
+	entry: CreateCorrectivoReportEntry,
 ): Promise<FoundReporteRow> {
-	const row = [todayInMexicoCity(), entry.ip, 'mantenimiento', '', entry.detalle, 'pendiente', '', '', '', ''];
+	const row = [todayInMexicoCity(), entry.ip, 'correctivo', '', entry.detalle, 'pendiente', '', entry.numeroReporte, '', ''];
 	return appendReporteRow(accessToken, sheetId, row);
 }
 
@@ -241,8 +251,8 @@ export async function findOpenTintaReportsByIp(accessToken: string, sheetId: str
 }
 
 /** TIPO-aware "is this report closed?" check: tinta's terminal ESTADO is
- * 'entregado', limpieza/mantenimiento's is 'cerrado' -- two different ESTADO
- * vocabularies (TintaEstado vs MantenimientoEstado) sharing one ESTADO column. */
+ * 'entregado', limpieza/correctivo's is 'cerrado' -- two different ESTADO
+ * vocabularies (TintaEstado vs VisitaEstado) sharing one ESTADO column. */
 function isReporteClosed(tipo: string, estado: string): boolean {
 	return tipo === 'tinta' ? estado === 'entregado' : estado === 'cerrado';
 }
@@ -252,7 +262,7 @@ function isReporteClosed(tipo: string, estado: string): boolean {
  * TIPO-agnostic generalization of findOpenTintaReportsByIp (kept as-is above for
  * its existing tinta-only callers), driving index.ts's shared "Actualizar reporte"
  * entry point so the pick-list / single-match resolution works across tinta,
- * limpieza, and mantenimiento reports alike. Multiple can legitimately coexist for
+ * limpieza, and correctivo reports alike. Multiple can legitimately coexist for
  * one IP (any mix of TIPOs) -- the caller disambiguates when there's more than one.
  */
 export async function findOpenReportsByIp(accessToken: string, sheetId: string, ip: string): Promise<FoundReporteRow[]> {
@@ -327,7 +337,7 @@ export async function recordEntrega(accessToken: string, sheetId: string, rowNum
 }
 
 /**
- * Records the fecha de inicio (visita del técnico) for a limpieza/mantenimiento
+ * Records the fecha de inicio (visita del técnico) for a limpieza/correctivo
  * report and advances ESTADO to 'en proceso'. Writes into FECHA_LEVANTAMIENTO --
  * see COL's doc comment on why that reused column semantically means "fecha de
  * inicio" here, not levantamiento. Same re-validation defense-in-depth as
@@ -345,7 +355,7 @@ export async function recordInicio(accessToken: string, sheetId: string, rowNumb
 
 /**
  * Records the fecha de cierre (and optional observaciones) for a limpieza/
- * mantenimiento report and advances ESTADO to 'cerrado' (terminal). Writes into
+ * correctivo report and advances ESTADO to 'cerrado' (terminal). Writes into
  * FECHA_ENTREGA -- see COL's doc comment on why that reused column semantically
  * means "fecha de cierre" here, not entrega. Observaciones, when given, go into
  * the NOTAS column (also reused -- see COL) and are simply omitted from the write

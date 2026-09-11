@@ -10,8 +10,8 @@ import { logAction } from '../src/audit';
 import { findTonerReadingsByIp, logTonerReading } from '../src/toner';
 import { addStockUnit, consumeStockUnit, countAvailable, findAllStockUnits } from '../src/stock';
 import {
+	createCorrectivoReport,
 	createLimpiezaReport,
-	createMantenimientoReport,
 	createTintaReport,
 	findAllReports,
 	findOpenReportsByIp,
@@ -68,7 +68,7 @@ vi.mock('../src/stock', () => ({
 vi.mock('../src/reportes', () => ({
 	createTintaReport: vi.fn(),
 	createLimpiezaReport: vi.fn(),
-	createMantenimientoReport: vi.fn(),
+	createCorrectivoReport: vi.fn(),
 	findOpenReportsByIp: vi.fn(),
 	recordLevantamiento: vi.fn(),
 	recordEntrega: vi.fn(),
@@ -293,7 +293,7 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(findAllStockUnits).mockReset().mockResolvedValue([]);
 		vi.mocked(createTintaReport).mockReset().mockResolvedValue({ rowNumber: 2, row: [] });
 		vi.mocked(createLimpiezaReport).mockReset().mockResolvedValue({ rowNumber: 2, row: [] });
-		vi.mocked(createMantenimientoReport).mockReset().mockResolvedValue({ rowNumber: 2, row: [] });
+		vi.mocked(createCorrectivoReport).mockReset().mockResolvedValue({ rowNumber: 2, row: [] });
 		vi.mocked(findOpenReportsByIp).mockReset().mockResolvedValue([]);
 		vi.mocked(recordLevantamiento).mockReset().mockResolvedValue(undefined);
 		vi.mocked(recordEntrega).mockReset().mockResolvedValue(undefined);
@@ -2004,9 +2004,9 @@ describe('telegram inventory bot webhook', () => {
 				expect(text.indexOf('172.16.1.099')).toBeLessThan(text.indexOf('172.16.1.028'));
 			});
 
-			it('a limpieza/mantenimiento row (blank COLOR) shows its DESCRIPCION instead of a blank dash', async () => {
+			it('a limpieza/correctivo row (blank COLOR) shows its DESCRIPCION instead of a blank dash', async () => {
 				vi.mocked(findAllReports).mockResolvedValue([
-					['2026-09-01', '172.16.1.028', 'mantenimiento', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''],
+					['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''],
 				]);
 
 				await runWebhook(telegramUpdate(111111111, 1, '/lr'));
@@ -2234,11 +2234,11 @@ describe('telegram inventory bot webhook', () => {
 				expect(bodyOf(0)).toMatchObject({ show_alert: true });
 			});
 
-			describe('limpieza/mantenimiento lifecycle (inicio -> cierre), generalized from tinta', () => {
-				it('exactly one open mantenimiento report in "pendiente" prompts for the fecha de inicio', async () => {
+			describe('limpieza/correctivo lifecycle (inicio -> cierre), generalized from tinta', () => {
+				it('exactly one open correctivo report in "pendiente" prompts for the fecha de inicio', async () => {
 					vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.028', '', '', '', '', '', '', '']] });
 					vi.mocked(findOpenReportsByIp).mockResolvedValue([
-						{ rowNumber: 9, row: ['2026-09-01', '172.16.1.028', 'mantenimiento', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''] },
+						{ rowNumber: 9, row: ['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''] },
 					]);
 					fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 701 } }));
 
@@ -2357,13 +2357,13 @@ describe('telegram inventory bot webhook', () => {
 			});
 
 			describe('mixed-TIPO "Actualizar reporte" resolution', () => {
-				it('a mixed-TIPO ambiguous pick-list (one tinta + one mantenimiento) still disambiguates correctly', async () => {
+				it('a mixed-TIPO ambiguous pick-list (one tinta + one correctivo) still disambiguates correctly', async () => {
 					vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.028', '', '', '', '', '', '', '']] });
 					vi.mocked(findOpenReportsByIp).mockResolvedValue([
 						{ rowNumber: 5, row: ['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'pendiente de pedido', '', '', '', ''] },
 						{
 							rowNumber: 9,
-							row: ['2026-09-01', '172.16.1.028', 'mantenimiento', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''],
+							row: ['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''],
 						},
 					]);
 
@@ -2373,16 +2373,16 @@ describe('telegram inventory bot webhook', () => {
 					// 2 report entries + the trailing Menú row button.
 					expect(buttons).toHaveLength(3);
 					expect(putFlow).not.toHaveBeenCalled();
-					// The mantenimiento entry's button falls back to DESCRIPCION since
+					// The correctivo entry's button falls back to DESCRIPCION since
 					// COLOR is blank -- no bare " — pendiente" with a dangling dash.
 					expect(buttons.map((b: { text: string }) => b.text)).toContain('ADF presenta fallas — pendiente');
 				});
 
-				it('tapping the mantenimiento entry from a mixed-TIPO pick list continues to the inicio prompt', async () => {
+				it('tapping the correctivo entry from a mixed-TIPO pick list continues to the inicio prompt', async () => {
 					vi.mocked(findOpenReportsByIp).mockResolvedValue([
 						{
 							rowNumber: 9,
-							row: ['2026-09-01', '172.16.1.028', 'mantenimiento', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''],
+							row: ['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''],
 						},
 					]);
 					fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 701 } }));
@@ -2396,7 +2396,8 @@ describe('telegram inventory bot webhook', () => {
 
 		describe('Crear reporte', () => {
 			const REPORTES_CREAR_IP_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora:';
-			const REPORTE_MANTENIMIENTO_DETALLE_PROMPT = 'Escribe brevemente qué se va a revisar/reparar:';
+			const REPORTE_CORRECTIVO_DETALLE_PROMPT = 'Escribe brevemente qué se va a revisar/reparar:';
+			const REPORTE_NUMERO_PROMPT = 'Escribe el # de reporte:';
 
 			function printerRow(overrides: { ip?: string } = {}) {
 				return DOMAINS.impresora.fields.map((f) => (f.id === 'ip' ? (overrides.ip ?? '172.16.1.099') : ''));
@@ -2460,7 +2461,7 @@ describe('telegram inventory bot webhook', () => {
 				expect(sentTexts()).toEqual(['Creación cancelada.']);
 			});
 
-			it('a found printer shows "Limpieza General"/"Mantenimiento..." buttons and clears the flow (no more force_reply pending)', async () => {
+			it('a found printer shows "Limpieza G. y Mantenimiento"/"Correctivo" buttons and clears the flow (no more force_reply pending)', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingReporteCrearFlow());
 				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [printerRow({ ip: '172.16.1.099' })] });
 
@@ -2468,55 +2469,31 @@ describe('telegram inventory bot webhook', () => {
 
 				const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
 				expect(buttons.map((b: { text: string }) => b.text)).toEqual([
-					'Limpieza General',
-					'Mantenimiento Preventivo y Correctivo',
+					'Limpieza G. y Mantenimiento',
+					'Correctivo',
 					'❌ Cancelar',
 					'◀ Menú',
 				]);
 				expect(buttons[0].callback_data).toBe(encodeCb(['rcl', '172.16.1.099']));
-				expect(buttons[1].callback_data).toBe(encodeCb(['rcm', '172.16.1.099']));
+				expect(buttons[1].callback_data).toBe(encodeCb(['rcc', '172.16.1.099']));
 				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
 			});
 
-			describe('Limpieza General (direct write)', () => {
-				it('tapping it creates a limpieza report, logs audit, confirms -- no confirm step', async () => {
-					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rcl', '172.16.1.099']), { first_name: 'Ana' }));
-
-					expect(createLimpiezaReport).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, { ip: '172.16.1.099' });
-					expect(logAction).toHaveBeenCalledWith(
-						'fake-access-token',
-						testEnv.SHEET_ID,
-						expect.objectContaining({ action: 'crear', domain: 'reportes', key: '172.16.1.099' }),
-					);
-					expect(sentTexts()[0]).toContain('172.16.1.099');
-				});
-
-				it('a viewer tapping it gets an insufficient-role alert and nothing is created', async () => {
-					await runWebhook(
-						telegramCallback(333333333, 1, 60, encodeCb(['rcl', '172.16.1.099'])),
-						undefined,
-						envWithRoles('333333333:viewer'),
-					);
-
-					expect(createLimpiezaReport).not.toHaveBeenCalled();
-					expect(bodyOf(0)).toMatchObject({ show_alert: true });
-				});
-			});
-
-			describe('Mantenimiento Preventivo y Correctivo (detalle -> Confirmar/Cancelar)', () => {
-				it('tapping it sends the detalle force_reply prompt and stores a reporteCrear flow carrying the ip', async () => {
+			describe('Limpieza G. y Mantenimiento (straight to numero)', () => {
+				it('tapping it sends the # de reporte force_reply prompt and stores a reporteCrear flow carrying the ip+motivo', async () => {
 					fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 802 } }));
 
-					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rcm', '172.16.1.099'])));
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rcl', '172.16.1.099'])));
 
-					expect(bodyOf(0).text).toBe(REPORTE_MANTENIMIENTO_DETALLE_PROMPT);
+					expect(bodyOf(0).text).toBe(REPORTE_NUMERO_PROMPT);
 					expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
 					expect(putFlow).toHaveBeenCalledWith(
 						testEnv.FLOW_KV,
 						'111111111',
 						expect.objectContaining({
 							kind: 'reporteCrear',
-							reporteCrearStage: 'detalle',
+							reporteCrearStage: 'numero',
+							reporteCrearMotivo: 'limpieza',
 							key: '172.16.1.099',
 							promptMessageId: 802,
 						}),
@@ -2525,7 +2502,7 @@ describe('telegram inventory bot webhook', () => {
 
 				it('a viewer tapping it gets an insufficient-role alert and no flow is stored', async () => {
 					await runWebhook(
-						telegramCallback(333333333, 1, 60, encodeCb(['rcm', '172.16.1.099'])),
+						telegramCallback(333333333, 1, 60, encodeCb(['rcl', '172.16.1.099'])),
 						undefined,
 						envWithRoles('333333333:viewer'),
 					);
@@ -2534,49 +2511,234 @@ describe('telegram inventory bot webhook', () => {
 					expect(bodyOf(0)).toMatchObject({ show_alert: true });
 				});
 
-				it('a valid detalle reply shows a Confirmar/Cancelar summary and does not write yet', async () => {
-					vi.mocked(getFlow).mockResolvedValue(pendingReporteCrearFlow({ reporteCrearStage: 'detalle', key: '172.16.1.099' }));
+				it('a valid # de reporte reply shows a Confirmar/Cancelar summary and does not write yet', async () => {
+					vi.mocked(getFlow).mockResolvedValue(
+						pendingReporteCrearFlow({ reporteCrearStage: 'numero', reporteCrearMotivo: 'limpieza', key: '172.16.1.099' }),
+					);
 
-					await runWebhook(telegramReply(111111111, 1, 'ADF presenta fallas', 801));
+					await runWebhook(telegramReply(111111111, 1, 'R-001', 801));
 
-					expect(createMantenimientoReport).not.toHaveBeenCalled();
+					expect(createLimpiezaReport).not.toHaveBeenCalled();
 					const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
 					expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
-					expect(bodyOf(0).text).toContain('ADF presenta fallas');
+					expect(bodyOf(0).text).toContain('R-001');
 				});
 
-				it('replying "cancelar" at the detalle step clears the flow without writing', async () => {
-					vi.mocked(getFlow).mockResolvedValue(pendingReporteCrearFlow({ reporteCrearStage: 'detalle', key: '172.16.1.099' }));
+				it('an empty # de reporte reply is rejected, no flow change', async () => {
+					vi.mocked(getFlow).mockResolvedValue(
+						pendingReporteCrearFlow({ reporteCrearStage: 'numero', reporteCrearMotivo: 'limpieza', key: '172.16.1.099' }),
+					);
+
+					await runWebhook(telegramReply(111111111, 1, '   ', 801));
+
+					expect(putFlow).not.toHaveBeenCalled();
+					expect(createLimpiezaReport).not.toHaveBeenCalled();
+				});
+
+				it('replying "cancelar" at the numero step clears the flow without writing', async () => {
+					vi.mocked(getFlow).mockResolvedValue(
+						pendingReporteCrearFlow({ reporteCrearStage: 'numero', reporteCrearMotivo: 'limpieza', key: '172.16.1.099' }),
+					);
 
 					await runWebhook(telegramReply(111111111, 1, 'cancelar', 801));
 
 					expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
-					expect(createMantenimientoReport).not.toHaveBeenCalled();
+					expect(createLimpiezaReport).not.toHaveBeenCalled();
+					expect(sentTexts()).toEqual(['Creación cancelada.']);
+				});
+
+				it('Confirmar calls createLimpiezaReport with the ip+numeroReporte, logs audit, clears the flow', async () => {
+					vi.mocked(getFlow).mockResolvedValue(
+						pendingReporteCrearFlow({
+							reporteCrearStage: 'numero',
+							reporteCrearMotivo: 'limpieza',
+							key: '172.16.1.099',
+							value: 'R-001',
+						}),
+					);
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y']), { first_name: 'Ana' }));
+
+					expect(createLimpiezaReport).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
+						ip: '172.16.1.099',
+						numeroReporte: 'R-001',
+					});
+					expect(logAction).toHaveBeenCalledWith(
+						'fake-access-token',
+						testEnv.SHEET_ID,
+						expect.objectContaining({ action: 'crear', domain: 'reportes', key: '172.16.1.099' }),
+					);
+					expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+					expect(sentTexts()[0]).toContain('R-001');
+				});
+
+				it('a viewer cannot confirm (role re-checked at confirm time, defense in depth)', async () => {
+					vi.mocked(getFlow).mockResolvedValue(
+						pendingReporteCrearFlow({
+							reporteCrearStage: 'numero',
+							reporteCrearMotivo: 'limpieza',
+							key: '172.16.1.099',
+							value: 'R-001',
+						}),
+					);
+
+					await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['y'])), undefined, envWithRoles('333333333:viewer'));
+
+					expect(createLimpiezaReport).not.toHaveBeenCalled();
+					expect(bodyOf(0)).toMatchObject({ show_alert: true });
+				});
+			});
+
+			describe('Correctivo (detalle -> numero -> Confirmar/Cancelar)', () => {
+				it('tapping it sends the detalle force_reply prompt and stores a reporteCrear flow carrying the ip+motivo', async () => {
+					fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 802 } }));
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rcc', '172.16.1.099'])));
+
+					expect(bodyOf(0).text).toBe(REPORTE_CORRECTIVO_DETALLE_PROMPT);
+					expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+					expect(putFlow).toHaveBeenCalledWith(
+						testEnv.FLOW_KV,
+						'111111111',
+						expect.objectContaining({
+							kind: 'reporteCrear',
+							reporteCrearStage: 'detalle',
+							reporteCrearMotivo: 'correctivo',
+							key: '172.16.1.099',
+							promptMessageId: 802,
+						}),
+					);
+				});
+
+				it('a viewer tapping it gets an insufficient-role alert and no flow is stored', async () => {
+					await runWebhook(
+						telegramCallback(333333333, 1, 60, encodeCb(['rcc', '172.16.1.099'])),
+						undefined,
+						envWithRoles('333333333:viewer'),
+					);
+
+					expect(putFlow).not.toHaveBeenCalled();
+					expect(bodyOf(0)).toMatchObject({ show_alert: true });
+				});
+
+				it('a valid detalle reply advances to the # de reporte force_reply prompt, no write yet', async () => {
+					fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 803 } }));
+					vi.mocked(getFlow).mockResolvedValue(
+						pendingReporteCrearFlow({ reporteCrearStage: 'detalle', reporteCrearMotivo: 'correctivo', key: '172.16.1.099' }),
+					);
+
+					await runWebhook(telegramReply(111111111, 1, 'ADF presenta fallas', 801));
+
+					expect(createCorrectivoReport).not.toHaveBeenCalled();
+					expect(bodyOf(0).text).toBe(REPORTE_NUMERO_PROMPT);
+					expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+					expect(putFlow).toHaveBeenCalledWith(
+						testEnv.FLOW_KV,
+						'111111111',
+						expect.objectContaining({
+							kind: 'reporteCrear',
+							reporteCrearStage: 'numero',
+							reporteCrearMotivo: 'correctivo',
+							reporteCrearDetalle: 'ADF presenta fallas',
+							key: '172.16.1.099',
+							promptMessageId: 803,
+						}),
+					);
+				});
+
+				it('an empty detalle reply is rejected, no flow change', async () => {
+					vi.mocked(getFlow).mockResolvedValue(
+						pendingReporteCrearFlow({ reporteCrearStage: 'detalle', reporteCrearMotivo: 'correctivo', key: '172.16.1.099' }),
+					);
+
+					await runWebhook(telegramReply(111111111, 1, '   ', 801));
+
+					expect(putFlow).not.toHaveBeenCalled();
+				});
+
+				it('replying "cancelar" at the detalle step clears the flow without writing', async () => {
+					vi.mocked(getFlow).mockResolvedValue(
+						pendingReporteCrearFlow({ reporteCrearStage: 'detalle', reporteCrearMotivo: 'correctivo', key: '172.16.1.099' }),
+					);
+
+					await runWebhook(telegramReply(111111111, 1, 'cancelar', 801));
+
+					expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+					expect(createCorrectivoReport).not.toHaveBeenCalled();
+					expect(sentTexts()).toEqual(['Creación cancelada.']);
+				});
+
+				it('a valid # de reporte reply (after detalle) shows a Confirmar/Cancelar summary with both detalle and número, does not write yet', async () => {
+					vi.mocked(getFlow).mockResolvedValue(
+						pendingReporteCrearFlow({
+							reporteCrearStage: 'numero',
+							reporteCrearMotivo: 'correctivo',
+							reporteCrearDetalle: 'ADF presenta fallas',
+							key: '172.16.1.099',
+						}),
+					);
+
+					await runWebhook(telegramReply(111111111, 1, 'R-002', 801));
+
+					expect(createCorrectivoReport).not.toHaveBeenCalled();
+					const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
+					expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
+					expect(bodyOf(0).text).toContain('ADF presenta fallas');
+					expect(bodyOf(0).text).toContain('R-002');
+				});
+
+				it('replying "cancelar" at the numero step clears the flow without writing', async () => {
+					vi.mocked(getFlow).mockResolvedValue(
+						pendingReporteCrearFlow({
+							reporteCrearStage: 'numero',
+							reporteCrearMotivo: 'correctivo',
+							reporteCrearDetalle: 'ADF presenta fallas',
+							key: '172.16.1.099',
+						}),
+					);
+
+					await runWebhook(telegramReply(111111111, 1, 'cancelar', 801));
+
+					expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+					expect(createCorrectivoReport).not.toHaveBeenCalled();
 					expect(sentTexts()).toEqual(['Creación cancelada.']);
 				});
 
 				it('tapping the "Cancelar" button on the Confirmar/Cancelar summary clears the flow without writing', async () => {
 					vi.mocked(getFlow).mockResolvedValue(
-						pendingReporteCrearFlow({ reporteCrearStage: 'detalle', key: '172.16.1.099', value: 'ADF presenta fallas' }),
+						pendingReporteCrearFlow({
+							reporteCrearStage: 'numero',
+							reporteCrearMotivo: 'correctivo',
+							reporteCrearDetalle: 'ADF presenta fallas',
+							key: '172.16.1.099',
+							value: 'R-002',
+						}),
 					);
 
 					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['x'])));
 
 					expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
-					expect(createMantenimientoReport).not.toHaveBeenCalled();
+					expect(createCorrectivoReport).not.toHaveBeenCalled();
 					expect(sentTexts()[0]).toBe('Creación cancelada.');
 				});
 
-				it('Confirmar calls createMantenimientoReport with the ip+detalle, logs audit, clears the flow', async () => {
+				it('Confirmar calls createCorrectivoReport with the ip+detalle+numeroReporte, logs audit, clears the flow', async () => {
 					vi.mocked(getFlow).mockResolvedValue(
-						pendingReporteCrearFlow({ reporteCrearStage: 'detalle', key: '172.16.1.099', value: 'ADF presenta fallas' }),
+						pendingReporteCrearFlow({
+							reporteCrearStage: 'numero',
+							reporteCrearMotivo: 'correctivo',
+							reporteCrearDetalle: 'ADF presenta fallas',
+							key: '172.16.1.099',
+							value: 'R-002',
+						}),
 					);
 
 					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
 
-					expect(createMantenimientoReport).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
+					expect(createCorrectivoReport).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
 						ip: '172.16.1.099',
 						detalle: 'ADF presenta fallas',
+						numeroReporte: 'R-002',
 					});
 					expect(logAction).toHaveBeenCalledWith(
 						'fake-access-token',
@@ -2588,12 +2750,18 @@ describe('telegram inventory bot webhook', () => {
 
 				it('a viewer cannot confirm (role re-checked at confirm time, defense in depth)', async () => {
 					vi.mocked(getFlow).mockResolvedValue(
-						pendingReporteCrearFlow({ reporteCrearStage: 'detalle', key: '172.16.1.099', value: 'ADF presenta fallas' }),
+						pendingReporteCrearFlow({
+							reporteCrearStage: 'numero',
+							reporteCrearMotivo: 'correctivo',
+							reporteCrearDetalle: 'ADF presenta fallas',
+							key: '172.16.1.099',
+							value: 'R-002',
+						}),
 					);
 
 					await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['y'])), undefined, envWithRoles('333333333:viewer'));
 
-					expect(createMantenimientoReport).not.toHaveBeenCalled();
+					expect(createCorrectivoReport).not.toHaveBeenCalled();
 					expect(bodyOf(0)).toMatchObject({ show_alert: true });
 				});
 			});

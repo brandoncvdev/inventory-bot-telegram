@@ -412,6 +412,107 @@ describe('telegram inventory bot webhook', () => {
 		});
 	});
 
+	describe('multi-key consultar (comma/space-separated batch lookup)', () => {
+		it('space-separated keys (e.g. "/ce EQ-01 EQ-02") resolve both -- regression: parts[1] alone would silently drop everything after the first word', async () => {
+			const eq1 = ['EQ-01', 'Juan', '10.0.0.1', 'h1', 'd1', 's1'];
+			const eq2 = ['EQ-02', 'Ana', '10.0.0.2', 'h2', 'd2', 's2'];
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [eq1, eq2] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ce EQ-01 EQ-02'));
+
+			const body = bodyOf(0);
+			expect(body.text).toContain('coincidencias para "EQ-01 EQ-02"');
+			expect(body.reply_markup.inline_keyboard).toEqual([
+				[{ text: DOMAINS.equipo.listLabel(eq1), callback_data: encodeCb(['c', 'e', 'EQ-01']) }],
+				[{ text: DOMAINS.equipo.listLabel(eq2), callback_data: encodeCb(['c', 'e', 'EQ-02']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
+		});
+
+		it('comma-separated keys work the same way as space-separated ones', async () => {
+			const eq1 = ['EQ-01', 'Juan', '10.0.0.1', 'h1', 'd1', 's1'];
+			const eq2 = ['EQ-02', 'Ana', '10.0.0.2', 'h2', 'd2', 's2'];
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [eq1, eq2] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ce EQ-01, EQ-02'));
+
+			const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+			expect(buttons).toContainEqual({ text: DOMAINS.equipo.listLabel(eq1), callback_data: encodeCb(['c', 'e', 'EQ-01']) });
+			expect(buttons).toContainEqual({ text: DOMAINS.equipo.listLabel(eq2), callback_data: encodeCb(['c', 'e', 'EQ-02']) });
+		});
+
+		it('mixes identifier types freely across keys -- name and IP octeto resolving two different equipos', async () => {
+			const eq1 = ['EQ-01', 'Juan Perez', '10.0.0.55', 'h1', 'd1', 's1'];
+			const eq2 = ['EQ-02', 'Ana Gomez', '10.0.0.2', 'h2', 'd2', 's2'];
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [eq1, eq2] });
+
+			// "Juan" resolves by name (eq1), "2" resolves by IP last octet (eq2) --
+			// two completely different resolution tiers, same query.
+			await runWebhook(telegramUpdate(111111111, 1, '/ce Juan 2'));
+
+			const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+			expect(buttons).toContainEqual({ text: DOMAINS.equipo.listLabel(eq1), callback_data: encodeCb(['c', 'e', 'EQ-01']) });
+			expect(buttons).toContainEqual({ text: DOMAINS.equipo.listLabel(eq2), callback_data: encodeCb(['c', 'e', 'EQ-02']) });
+		});
+
+		it('the same equipo matched by two different keys is deduplicated and shown directly as a single card', async () => {
+			const eq1 = ['EQ-01', 'Juan Perez', '10.0.0.1', 'h1', 'd1', 's1'];
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [eq1] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ce EQ-01 10.0.0.1'));
+
+			const body = bodyOf(0);
+			expect(body.text).toContain('Usuario: Juan Perez');
+			expect(body.reply_markup.inline_keyboard).toEqual([
+				[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-01']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
+		});
+
+		it('one key not found alongside one that is: shows that one card, with a note about the missing key', async () => {
+			const eq1 = ['EQ-01', 'Juan Perez', '10.0.0.1', 'h1', 'd1', 's1'];
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [eq1] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ce EQ-01 EQ-99'));
+
+			const body = bodyOf(0);
+			expect(body.text).toContain('EQ-99');
+			expect(body.text).toContain('Usuario: Juan Perez');
+		});
+
+		it('when none of the keys match anything, replies not-found (no pick list, no card)', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ce EQ-97 EQ-98'));
+
+			const body = bodyOf(0);
+			expect(body.text).toContain('EQ-97 EQ-98');
+			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
+		});
+
+		it('also works through the bare no-slash equipo lookup', async () => {
+			const eq1 = ['EQ-01', 'Juan', '10.0.0.1', 'h1', 'd1', 's1'];
+			const eq2 = ['EQ-02', 'Ana', '10.0.0.2', 'h2', 'd2', 's2'];
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [eq1, eq2] });
+
+			await runWebhook(telegramUpdate(111111111, 1, 'EQ-01 EQ-02'));
+
+			const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+			expect(buttons).toContainEqual({ text: DOMAINS.equipo.listLabel(eq1), callback_data: encodeCb(['c', 'e', 'EQ-01']) });
+			expect(buttons).toContainEqual({ text: DOMAINS.equipo.listLabel(eq2), callback_data: encodeCb(['c', 'e', 'EQ-02']) });
+		});
+
+		it('a single key (the common case) behaves exactly as before -- no pick list just for one match', async () => {
+			const eq1 = ['EQ-01', 'Juan Perez', '10.0.0.1', 'h1', 'd1', 's1'];
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [eq1] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ce EQ-01'));
+
+			expect(bodyOf(0).text).toContain('Usuario: Juan Perez');
+			expect(fetchRows).toHaveBeenCalledTimes(1);
+		});
+	});
+
 	describe('consultar by name (equipo only, when the exact key lookup misses)', () => {
 		it('falls back to a name search and shows the card directly when exactly one match', async () => {
 			const row = ['EQ-07', 'Juan Perez', 'ip', 'host', 'dir', 'sub'];

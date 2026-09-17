@@ -283,14 +283,28 @@ function notFoundText(domain: DomainConfig, key: string): string {
 	return `No encontré ${domain.label.toLowerCase()} con clave "${key}".`;
 }
 
-async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig, found: FoundRow, role: Role) {
+async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig, found: FoundRow, role: Role, prefix?: string) {
 	const key = found.row[0];
-	const text = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
+	const fields = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
+	const text = prefix ? `${prefix}\n\n${fields}` : fields;
 	// Only offer the Editar shortcut to a role that could actually use it.
 	const rows = hasRole(role, ACTION_ROLE.editar)
 		? [[button('✏️ Editar', encodeCb(['v', domain.letter, key]))], menuButtonRow()]
 		: [menuButtonRow()];
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: keyboard(rows) });
+}
+
+/** Splits a consultar query into 1+ identifiers -- comma and/or whitespace
+ * both work as separators (e.g. "EQ-01, EQ-05" or "EQ-01 EQ-05" or a mix),
+ * so a batch of many equipos/servidores/impresoras can be looked up in one
+ * message without caring whether each one is a name, an IP/octeto, or a
+ * # de control. A single token (the common case) is unaffected -- see
+ * handleConsultar's early-return for keys.length <= 1. */
+function splitConsultarKeys(key: string): string[] {
+	return key
+		.split(/[,\s]+/)
+		.map((k) => k.trim())
+		.filter(Boolean);
 }
 
 async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, key: string | undefined, role: Role) {
@@ -302,21 +316,66 @@ async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, k
 	}
 
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, domain, key);
+	const keys = splitConsultarKeys(key);
 
-	if (resolution.kind === 'found') {
-		await sendConsultarCard(env, chatId, domain, resolution.row, role);
+	if (keys.length <= 1) {
+		const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, domain, key);
+
+		if (resolution.kind === 'found') {
+			await sendConsultarCard(env, chatId, domain, resolution.row, role);
+			return;
+		}
+
+		if (resolution.kind === 'ambiguous') {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Encontré ${resolution.matches.length} coincidencias para "${key}":`, {
+				reply_markup: ambiguousMatchesKeyboard(domain, resolution.matches),
+			});
+			return;
+		}
+
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
 		return;
 	}
 
-	if (resolution.kind === 'ambiguous') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Encontré ${resolution.matches.length} coincidencias para "${key}":`, {
-			reply_markup: ambiguousMatchesKeyboard(domain, resolution.matches),
-		});
+	// 2+ keys: one fetchRows instead of one per key, then the exact same
+	// tiered matching (matchIdentifier) run against that same snapshot for
+	// each key -- results are unioned (deduplicated by row key) rather than
+	// shown one reply per key, same "similar a la actual" shape the user
+	// asked for as today's single-key ambiguous list.
+	const { rows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+	const withRowNumbers = rows.map((row, index) => ({ rowNumber: index + 2, row }));
+
+	const notFoundKeys: string[] = [];
+	const seenKeys = new Set<string>();
+	const matchedRows: FoundRow[] = [];
+	for (const k of keys) {
+		const resolution = matchIdentifier(domain, withRowNumbers, k);
+		if (resolution.kind === 'not-found') {
+			notFoundKeys.push(k);
+			continue;
+		}
+		const found = resolution.kind === 'found' ? [resolution.row] : resolution.matches;
+		for (const f of found) {
+			if (seenKeys.has(f.row[0])) continue;
+			seenKeys.add(f.row[0]);
+			matchedRows.push(f);
+		}
+	}
+
+	const notFoundLine = notFoundKeys.length > 0 ? `No encontré ${domain.label.toLowerCase()} con: ${notFoundKeys.join(', ')}.` : '';
+
+	if (matchedRows.length === 0) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
 		return;
 	}
 
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
+	if (matchedRows.length === 1) {
+		await sendConsultarCard(env, chatId, domain, matchedRows[0], role, notFoundLine || undefined);
+		return;
+	}
+
+	const header = `${notFoundLine ? `${notFoundLine}\n` : ''}Encontré ${matchedRows.length} coincidencias para "${key}":`;
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, header, { reply_markup: ambiguousMatchesKeyboard(domain, matchedRows) });
 }
 
 async function handleEditar(env: Env, chatId: number, domain: DomainConfig, parts: string[], role: Role) {
@@ -520,10 +579,10 @@ async function handleTonerCrearPrompt(env: Env, userId: string, chatId: number, 
 type IdentifierResolution = { kind: 'found'; row: FoundRow } | { kind: 'not-found' } | { kind: 'ambiguous'; matches: FoundRow[] };
 
 /**
- * Resolves a user-typed identifier to exactly one row in `domain`. People
- * reach for whichever identifier they already have in front of them -- the
- * key, an IP (full or last octet), a "# Control" number, or a name -- so this
- * tries progressively fuzzier criteria until exactly one match survives:
+ * Matches a user-typed identifier against an already-fetched set of rows.
+ * People reach for whichever identifier they already have in front of them --
+ * the key, an IP (full or last octet), a "# Control" number, or a name -- so
+ * this tries progressively fuzzier criteria until exactly one match survives:
  *   1. Exact match (trimmed both sides, same tolerance as findRowByKey, since
  *      a stray space on a real cell must not silently break an otherwise-
  *      exact match) against the key field, or the domain's 'ip'/'no-control'
@@ -541,11 +600,13 @@ type IdentifierResolution = { kind: 'found'; row: FoundRow } | { kind: 'not-foun
  * matches at every tier -> not-found; 2+ matches within one tier -> ambiguous,
  * so the caller offers them as a pick list rather than guessing which one was
  * meant.
+ *
+ * Kept separate from resolveIdentifier (which fetches) so a multi-key
+ * consultar query can fetch once and match every key against that same
+ * snapshot, rather than one fetchRows per key -- see handleConsultar.
  */
-async function resolveIdentifier(accessToken: string, sheetId: string, domain: DomainConfig, input: string): Promise<IdentifierResolution> {
+function matchIdentifier(domain: DomainConfig, withRowNumbers: FoundRow[], input: string): IdentifierResolution {
 	const trimmed = input.trim();
-	const { rows } = await fetchRows(accessToken, sheetId, domain);
-	const withRowNumbers = rows.map((row, index) => ({ rowNumber: index + 2, row }));
 
 	const ipIndex = domain.fields.findIndex((f) => f.id === 'ip');
 	const noControlIndex = domain.fields.findIndex((f) => f.id === 'no-control');
@@ -570,6 +631,12 @@ async function resolveIdentifier(accessToken: string, sheetId: string, domain: D
 	}
 
 	return { kind: 'not-found' };
+}
+
+async function resolveIdentifier(accessToken: string, sheetId: string, domain: DomainConfig, input: string): Promise<IdentifierResolution> {
+	const { rows } = await fetchRows(accessToken, sheetId, domain);
+	const withRowNumbers = rows.map((row, index) => ({ rowNumber: index + 2, row }));
+	return matchIdentifier(domain, withRowNumbers, input);
 }
 
 function ambiguousMatchesKeyboard(domain: DomainConfig, matches: FoundRow[]): InlineKeyboardMarkup {
@@ -2470,7 +2537,10 @@ export default {
 				if (!route) {
 					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 				} else if (route.action === 'consultar') {
-					await handleConsultar(env, chatId, route.domain, parts[1], role);
+					// parts[1] alone would silently truncate a space-separated multi-key
+					// query (e.g. "/ce EQ-01 EQ-05") to just its first key -- join
+					// everything after the command instead.
+					await handleConsultar(env, chatId, route.domain, parts.slice(1).join(' ') || undefined, role);
 				} else if (route.action === 'editar') {
 					await handleEditar(env, chatId, route.domain, parts, role);
 				} else if (route.action === 'listar') {

@@ -926,8 +926,11 @@ async function handleConfirmToner(env: Env, userId: string, chatId: number, flow
 	}
 
 	const base = `Registré la lectura de tóner de ${ip}.`;
+	// "Agregar otra lectura" reuses the same 'tc' kind the Crear button/​/nt
+	// already use to start this exact flow -- batches of many printers/toners
+	// are the common case, so restarting shouldn't need a trip back to the menu.
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, warnings.length > 0 ? `${base}\n${warnings.join('\n')}` : base, {
-		reply_markup: keyboard([menuButtonRow()]),
+		reply_markup: keyboard([[button('➕ Agregar otra lectura', encodeCb(['tc']))], menuButtonRow()]),
 	});
 
 	if (flaggedColorIds.length > 0) {
@@ -987,8 +990,11 @@ async function handleStockAgregarColorTap(env: Env, callbackQuery: any, colorId:
 		key: ip,
 		detail: `Agregada 1 unidad de ${modelo} ${colorId}`,
 	});
+	// "Agregar otra unidad" reuses the 'kg' kind the Agregar stock button
+	// already uses to start this exact flow -- same batching reasoning as
+	// the toner reading confirm above.
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué 1 unidad de ${modelo} ${colorId} a Stock de Consumibles (origen: ${ip}).`, {
-		reply_markup: keyboard([menuButtonRow()]),
+		reply_markup: keyboard([[button('➕ Agregar otra unidad', encodeCb(['kg']))], menuButtonRow()]),
 	});
 }
 

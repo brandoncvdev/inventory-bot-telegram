@@ -1499,6 +1499,20 @@ describe('telegram inventory bot webhook', () => {
 				expect(sentTexts()[0]).not.toContain('⚠️');
 			});
 
+			it('the confirmation offers "Agregar otra lectura" (reusing the tc kind) so a batch of printers doesn\'t need the menu each time', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '80' }));
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+				const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+				expect(buttons).toEqual(
+					expect.arrayContaining([
+						{ text: '➕ Agregar otra lectura', callback_data: encodeCb(['tc']) },
+						{ text: '◀ Menú', callback_data: encodeCb(['m']) },
+					]),
+				);
+			});
+
 			it('a "bajo" NEGRO reading logs the text as-is and always warns, regardless of the numeric threshold', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: 'bajo' }));
 
@@ -1950,6 +1964,20 @@ describe('telegram inventory bot webhook', () => {
 					expect.objectContaining({ action: 'crear', domain: 'stock', key: '172.16.1.099' }),
 				);
 				expect(sentTexts()[0]).toContain('HP-2055');
+			});
+
+			it('the confirmation offers "Agregar otra unidad" (reusing the kg kind) so a batch of units doesn\'t need the menu each time', async () => {
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRow({ modelo: 'HP-2055' }) });
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['ks', 'negro', '172.16.1.099'])));
+
+				const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+				expect(buttons).toEqual(
+					expect.arrayContaining([
+						{ text: '➕ Agregar otra unidad', callback_data: encodeCb(['kg']) },
+						{ text: '◀ Menú', callback_data: encodeCb(['m']) },
+					]),
+				);
 			});
 
 			it('a viewer tapping a cartridge color gets an insufficient-role alert and nothing is added', async () => {

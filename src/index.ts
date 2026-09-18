@@ -294,15 +294,17 @@ async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig,
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: keyboard(rows) });
 }
 
-/** Splits a consultar query into 1+ identifiers -- comma and/or whitespace
- * both work as separators (e.g. "EQ-01, EQ-05" or "EQ-01 EQ-05" or a mix),
- * so a batch of many equipos/servidores/impresoras can be looked up in one
- * message without caring whether each one is a name, an IP/octeto, or a
- * # de control. A single token (the common case) is unaffected -- see
+/** Splits a consultar query into 1+ identifiers -- comma-separated only (e.g.
+ * "EQ-01, EQ-05"), so a batch of many equipos/servidores/impresoras can be
+ * looked up in one message without caring whether each one is a name, an
+ * IP/octeto, or a # de control. Whitespace alone does NOT split: a name
+ * search is often multiple words ("Juan Pérez"), so treating any space as a
+ * separator would silently break it into two bogus single-word searches. A
+ * single token (the common case, comma or not) is unaffected -- see
  * handleConsultar's early-return for keys.length <= 1. */
 function splitConsultarKeys(key: string): string[] {
 	return key
-		.split(/[,\s]+/)
+		.split(',')
 		.map((k) => k.trim())
 		.filter(Boolean);
 }

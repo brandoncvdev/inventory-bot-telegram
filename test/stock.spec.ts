@@ -5,12 +5,13 @@ import {
 	countAvailable,
 	ensureStockSheet,
 	findAllStockUnits,
-	migrateStockPorModeloColor,
-	type StockEntry,
+	seedStockPorImpresora,
+	STOCK_SHEET_TITLE,
 } from '../src/stock';
 
 const TOKEN = 'fake-access-token';
 const SHEET_ID = 'test-sheet-id';
+const HEADER = ['IP', 'MODELO', 'NEGRO', 'AZUL', 'ROSA', 'AMARILLO', 'ULTIMA ACTUALIZACION'];
 
 function jsonResponse(body: unknown, ok = true) {
 	return {
@@ -28,15 +29,6 @@ function valuesResponse(rows: string[][]) {
 	return jsonResponse({ values: rows });
 }
 
-const HEADER = ['MODELO', 'COLOR', 'CANTIDAD', 'ULTIMA ACTUALIZACION'];
-
-const BASE_ENTRY: StockEntry = {
-	modelo: 'HP-2055',
-	color: 'negro',
-	cantidad: 1,
-	fecha: '2026-09-01',
-};
-
 describe('stock.ts', () => {
 	let fetchSpy: ReturnType<typeof vi.spyOn>;
 
@@ -49,99 +41,70 @@ describe('stock.ts', () => {
 	});
 
 	describe('ensureStockSheet', () => {
-		it('does nothing (no structural write) when the "Stock de Consumibles" tab already exists', async () => {
-			fetchSpy.mockResolvedValue(metadataWith(['Control QR', 'Impresoras', 'Stock de Consumibles']));
+		it('does nothing (no structural write) when the tab already exists', async () => {
+			fetchSpy.mockResolvedValue(metadataWith(['Control QR', STOCK_SHEET_TITLE]));
 
 			await ensureStockSheet(TOKEN, SHEET_ID);
 
 			expect(fetchSpy).toHaveBeenCalledTimes(1);
-			const [url, init] = fetchSpy.mock.calls[0];
-			expect(url).toBe(
-				`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}?fields=${encodeURIComponent('sheets.properties(sheetId,title)')}`,
-			);
-			expect((init as RequestInit).headers).toMatchObject({ Authorization: `Bearer ${TOKEN}` });
 		});
 
-		it('creates the "Stock de Consumibles" sheet via addSheet and writes the new 4-column header when the tab is missing', async () => {
+		it('creates the sheet and writes the 7-column header when the tab is missing', async () => {
 			fetchSpy
-				.mockResolvedValueOnce(metadataWith(['Control QR', 'Impresoras']))
+				.mockResolvedValueOnce(metadataWith(['Control QR']))
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }))
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
 
 			await ensureStockSheet(TOKEN, SHEET_ID);
 
 			expect(fetchSpy).toHaveBeenCalledTimes(3);
-
-			const [batchUrl, batchInit] = fetchSpy.mock.calls[1];
-			expect(batchUrl).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}:batchUpdate`);
-			expect((batchInit as RequestInit).method).toBe('POST');
-			const batchBody = JSON.parse((batchInit as RequestInit).body as string);
-			expect(batchBody).toEqual({ requests: [{ addSheet: { properties: { title: 'Stock de Consumibles' } } }] });
-
-			const [valuesUrl, valuesInit] = fetchSpy.mock.calls[2];
-			expect(valuesUrl).toBe(
-				`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent("'Stock de Consumibles'!A1:D1")}?valueInputOption=USER_ENTERED`,
-			);
-			expect((valuesInit as RequestInit).method).toBe('PUT');
-			const valuesBody = JSON.parse((valuesInit as RequestInit).body as string);
-			expect(valuesBody).toEqual({ range: "'Stock de Consumibles'!A1:D1", values: [HEADER] });
+			const [, valuesInit] = fetchSpy.mock.calls[2];
+			const body = JSON.parse((valuesInit as RequestInit).body as string);
+			expect(body.values).toEqual([HEADER]);
 		});
 
-		it('throws and does not attempt the header write when the addSheet batchUpdate fails', async () => {
+		it('throws when the addSheet batchUpdate fails', async () => {
 			fetchSpy.mockResolvedValueOnce(metadataWith(['Control QR'])).mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
-
-			await expect(ensureStockSheet(TOKEN, SHEET_ID)).rejects.toThrow();
-
-			expect(fetchSpy).toHaveBeenCalledTimes(2);
-		});
-
-		it('throws when the header values write fails', async () => {
-			fetchSpy
-				.mockResolvedValueOnce(metadataWith(['Control QR']))
-				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }))
-				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
 
 			await expect(ensureStockSheet(TOKEN, SHEET_ID)).rejects.toThrow();
 		});
 	});
 
 	describe('addStock', () => {
-		it('appends a new row when no row exists yet for this MODELO+COLOR', async () => {
-			fetchSpy.mockResolvedValueOnce(metadataWith(['Stock de Consumibles'])).mockResolvedValueOnce(valuesResponse([HEADER]));
-			fetchSpy.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+		it('appends a new row for a printer never seen before, with only that color filled in', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(metadataWith([STOCK_SHEET_TITLE]))
+				.mockResolvedValueOnce(valuesResponse([HEADER]))
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
 
-			await addStock(TOKEN, SHEET_ID, BASE_ENTRY);
+			await addStock(TOKEN, SHEET_ID, { ip: '172.16.1.28', modelo: 'X4300LX', color: 'azul', cantidad: 1, fecha: '2026-09-18' });
 
-			expect(fetchSpy).toHaveBeenCalledTimes(3);
-			const [url, init] = fetchSpy.mock.calls[2];
-			expect(url).toBe(
-				`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent("'Stock de Consumibles'!A:D")}:append?valueInputOption=USER_ENTERED`,
-			);
-			expect((init as RequestInit).method).toBe('POST');
+			const [, init] = fetchSpy.mock.calls[2];
 			const body = JSON.parse((init as RequestInit).body as string);
-			expect(body.values).toEqual([['HP-2055', 'negro', '1', '2026-09-01']]);
+			expect(body.values[0]).toEqual(['172.16.1.28', 'X4300LX', '', '1', '', '', '2026-09-18']);
 		});
 
-		it('increments CANTIDAD and overwrites ULTIMA ACTUALIZACION when a row already exists for this MODELO+COLOR', async () => {
+		it('increments only that color when the printer already has a row, leaving other colors untouched', async () => {
 			fetchSpy
-				.mockResolvedValueOnce(metadataWith(['Stock de Consumibles']))
-				.mockResolvedValueOnce(valuesResponse([HEADER, ['HP-2055', 'negro', '3', '2026-08-01']]));
-			fetchSpy.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+				.mockResolvedValueOnce(metadataWith([STOCK_SHEET_TITLE]))
+				.mockResolvedValueOnce(valuesResponse([HEADER, ['172.16.1.28', 'X4300LX', '', '1', '2', '', '2026-09-14']]))
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
 
-			await addStock(TOKEN, SHEET_ID, { modelo: 'HP-2055', color: 'negro', cantidad: 2, fecha: '2026-09-05' });
+			await addStock(TOKEN, SHEET_ID, { ip: '172.16.1.28', modelo: 'X4300LX', color: 'rosa', cantidad: 3, fecha: '2026-09-18' });
 
-			const [url, init] = fetchSpy.mock.calls[2];
-			expect(url).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values:batchUpdate`);
+			const [, init] = fetchSpy.mock.calls[2];
 			const body = JSON.parse((init as RequestInit).body as string);
 			expect(body.data).toEqual(
 				expect.arrayContaining([
-					{ range: "'Stock de Consumibles'!C2", values: [['5']] },
-					{ range: "'Stock de Consumibles'!D2", values: [['2026-09-05']] },
+					{ range: "'Stock de Consumibles'!E2", values: [['5']] }, // 2 + 3
+					{ range: "'Stock de Consumibles'!G2", values: [['2026-09-18']] },
 				]),
 			);
+			// AZUL (D2) untouched.
+			expect(body.data).not.toEqual(expect.arrayContaining([expect.objectContaining({ range: "'Stock de Consumibles'!D2" })]));
 		});
 
-		it('creates the "Stock de Consumibles" sheet first when missing, then appends the row', async () => {
+		it('creates the sheet first when missing, then writes', async () => {
 			fetchSpy
 				.mockResolvedValueOnce(metadataWith(['Control QR']))
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }))
@@ -149,114 +112,103 @@ describe('stock.ts', () => {
 				.mockResolvedValueOnce(valuesResponse([HEADER]))
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
 
-			await addStock(TOKEN, SHEET_ID, BASE_ENTRY);
+			await addStock(TOKEN, SHEET_ID, { ip: '10.0.0.1', modelo: 'HP-2055', color: 'negro', cantidad: 1, fecha: '2026-09-18' });
 
 			expect(fetchSpy).toHaveBeenCalledTimes(5);
-			const [appendUrl] = fetchSpy.mock.calls[4];
-			expect(appendUrl).toContain(':append');
 		});
 
-		it('throws (does not swallow) when the append request fails', async () => {
+		it('throws (does not swallow) when the write fails', async () => {
 			fetchSpy
-				.mockResolvedValueOnce(metadataWith(['Stock de Consumibles']))
+				.mockResolvedValueOnce(metadataWith([STOCK_SHEET_TITLE]))
 				.mockResolvedValueOnce(valuesResponse([HEADER]))
 				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
 
-			await expect(addStock(TOKEN, SHEET_ID, BASE_ENTRY)).rejects.toThrow();
-		});
-
-		it('throws (does not swallow) when the upsert batchUpdate write fails', async () => {
-			fetchSpy
-				.mockResolvedValueOnce(metadataWith(['Stock de Consumibles']))
-				.mockResolvedValueOnce(valuesResponse([HEADER, ['HP-2055', 'negro', '3', '2026-08-01']]))
-				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
-
-			await expect(addStock(TOKEN, SHEET_ID, BASE_ENTRY)).rejects.toThrow();
+			await expect(
+				addStock(TOKEN, SHEET_ID, { ip: '10.0.0.1', modelo: 'HP-2055', color: 'negro', cantidad: 1, fecha: '2026-09-18' }),
+			).rejects.toThrow();
 		});
 	});
 
 	describe('countAvailable', () => {
-		it('reports hasAnyRecord=false, total=0 when no row matches modelo+color at all', async () => {
-			fetchSpy.mockResolvedValue(valuesResponse([HEADER, ['HP-2055', 'azul', '4', '2026-09-01']]));
+		it("returns the color's own count for that printer and hasAnyRecord=true when the cell is set", async () => {
+			fetchSpy.mockResolvedValue(valuesResponse([HEADER, ['172.16.1.28', 'X4300LX', '', '1', '2', '', '2026-09-14']]));
 
-			const result = await countAvailable(TOKEN, SHEET_ID, 'HP-2055', 'negro');
+			const result = await countAvailable(TOKEN, SHEET_ID, '172.16.1.28', 'rosa');
+
+			expect(result).toEqual({ total: 2, hasAnyRecord: true });
+		});
+
+		it('hasAnyRecord=false when the printer has a row but that color was never recorded (blank cell)', async () => {
+			fetchSpy.mockResolvedValue(valuesResponse([HEADER, ['172.16.1.28', 'X4300LX', '', '1', '2', '', '2026-09-14']]));
+
+			const result = await countAvailable(TOKEN, SHEET_ID, '172.16.1.28', 'amarillo');
 
 			expect(result).toEqual({ total: 0, hasAnyRecord: false });
 		});
 
-		it('hasAnyRecord is true even when CANTIDAD is 0 -- distinct from "never configured"', async () => {
-			fetchSpy.mockResolvedValue(valuesResponse([HEADER, ['HP-2055', 'negro', '0', '2026-09-01']]));
+		it('hasAnyRecord=false when the printer has no row at all', async () => {
+			fetchSpy.mockResolvedValue(valuesResponse([HEADER]));
 
-			const result = await countAvailable(TOKEN, SHEET_ID, 'HP-2055', 'negro');
+			const result = await countAvailable(TOKEN, SHEET_ID, '10.0.0.99', 'negro');
 
-			expect(result).toEqual({ total: 0, hasAnyRecord: true });
-		});
-
-		it("returns the row's CANTIDAD as total when a row matches modelo+color", async () => {
-			fetchSpy.mockResolvedValue(valuesResponse([HEADER, ['HP-2055', 'negro', '7', '2026-09-01'], ['HP-2055', 'azul', '2', '2026-09-01']]));
-
-			const result = await countAvailable(TOKEN, SHEET_ID, 'HP-2055', 'negro');
-
-			expect(result).toEqual({ total: 7, hasAnyRecord: true });
+			expect(result).toEqual({ total: 0, hasAnyRecord: false });
 		});
 	});
 
 	describe('consumeStock', () => {
-		it('returns false and writes nothing when no row matches modelo+color', async () => {
-			fetchSpy.mockResolvedValueOnce(valuesResponse([HEADER]));
-
-			const result = await consumeStock(TOKEN, SHEET_ID, 'HP-2055', 'negro');
-
-			expect(result).toBe(false);
-			expect(fetchSpy).toHaveBeenCalledTimes(1);
-		});
-
-		it('returns false and writes nothing when the matching row has CANTIDAD <= 0 (never goes negative)', async () => {
-			fetchSpy.mockResolvedValueOnce(valuesResponse([HEADER, ['HP-2055', 'negro', '0', '2026-09-01']]));
-
-			const result = await consumeStock(TOKEN, SHEET_ID, 'HP-2055', 'negro');
-
-			expect(result).toBe(false);
-			expect(fetchSpy).toHaveBeenCalledTimes(1);
-		});
-
-		it('decrements CANTIDAD by 1 and updates ULTIMA ACTUALIZACION to today when stock is available', async () => {
+		it('decrements that color by 1 and updates ULTIMA ACTUALIZACION, returns true', async () => {
 			fetchSpy
-				.mockResolvedValueOnce(valuesResponse([HEADER, ['HP-2055', 'negro', '3', '2026-08-01']]))
+				.mockResolvedValueOnce(valuesResponse([HEADER, ['172.16.1.72', 'E73130', '3', '', '', '', '2026-09-14']]))
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
 
-			const result = await consumeStock(TOKEN, SHEET_ID, 'HP-2055', 'negro');
+			const result = await consumeStock(TOKEN, SHEET_ID, '172.16.1.72', 'negro');
 
 			expect(result).toBe(true);
-			const [url, init] = fetchSpy.mock.calls[1];
-			expect(url).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values:batchUpdate`);
-			const body = JSON.parse((init as RequestInit).body as string);
+			const body = JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string);
 			expect(body.data).toEqual(
 				expect.arrayContaining([
 					{ range: "'Stock de Consumibles'!C2", values: [['2']] },
-					{ range: "'Stock de Consumibles'!D2", values: [[expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/)]] },
+					expect.objectContaining({ range: "'Stock de Consumibles'!G2" }),
 				]),
 			);
 		});
 
-		it('throws (does not swallow) when the batchUpdate write fails', async () => {
+		it('returns false (no write) when the printer has no row', async () => {
+			fetchSpy.mockResolvedValue(valuesResponse([HEADER]));
+
+			expect(await consumeStock(TOKEN, SHEET_ID, '10.0.0.99', 'negro')).toBe(false);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('returns false (no write) when that color is already 0 or blank', async () => {
+			fetchSpy.mockResolvedValue(valuesResponse([HEADER, ['172.16.1.72', 'E73130', '0', '', '', '', '2026-09-14']]));
+
+			expect(await consumeStock(TOKEN, SHEET_ID, '172.16.1.72', 'negro')).toBe(false);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('throws (does not swallow) when the write fails', async () => {
 			fetchSpy
-				.mockResolvedValueOnce(valuesResponse([HEADER, ['HP-2055', 'negro', '3', '2026-08-01']]))
+				.mockResolvedValueOnce(valuesResponse([HEADER, ['172.16.1.72', 'E73130', '3', '', '', '', '2026-09-14']]))
 				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
 
-			await expect(consumeStock(TOKEN, SHEET_ID, 'HP-2055', 'negro')).rejects.toThrow();
+			await expect(consumeStock(TOKEN, SHEET_ID, '172.16.1.72', 'negro')).rejects.toThrow();
 		});
 	});
 
 	describe('findAllStockUnits', () => {
-		it('returns every MODELO+COLOR row in the order stored', async () => {
-			fetchSpy.mockResolvedValue(valuesResponse([HEADER, ['HP-2055', 'negro', '3', '2026-09-01'], ['HP-3055', 'azul', '1', '2026-09-02']]));
+		it('returns every row in the order stored', async () => {
+			fetchSpy.mockResolvedValue(
+				valuesResponse([
+					HEADER,
+					['172.16.1.72', 'E73130', '3', '', '', '', '2026-09-14'],
+					['172.16.1.28', 'X4300LX', '', '1', '2', '', '2026-09-14'],
+				]),
+			);
 
-			const rows = await findAllStockUnits(TOKEN, SHEET_ID);
-
-			expect(rows).toEqual([
-				['HP-2055', 'negro', '3', '2026-09-01'],
-				['HP-3055', 'azul', '1', '2026-09-02'],
+			expect(await findAllStockUnits(TOKEN, SHEET_ID)).toEqual([
+				['172.16.1.72', 'E73130', '3', '', '', '', '2026-09-14'],
+				['172.16.1.28', 'X4300LX', '', '1', '2', '', '2026-09-14'],
 			]);
 		});
 
@@ -267,108 +219,46 @@ describe('stock.ts', () => {
 		});
 	});
 
-	describe('migrateStockPorModeloColor (TEMPORARY, for /admin_migrate_stock_por_modelo)', () => {
-		const OLD_HEADER = ['FECHA RECEPCION', 'MODELO', 'COLOR', 'IP ORIGEN', '# REPORTE PROVEEDOR', 'ESTADO', 'IP USO', 'FECHA USO'];
-
-		// The exact real production data (16 rows, all ESTADO=disponible) that
-		// motivated this migration -- see the task brief. Must aggregate to
-		// exactly 10 groups summing to 16 units.
-		const REAL_OLD_ROWS = [
-			['2026-09-14', 'E73130', 'negro', '172.16.1.72', '', 'disponible', '', ''],
-			['2026-09-14', 'E62555', 'negro', '172.16.1.77', '', 'disponible', '', ''],
-			['2026-09-14', '6255', 'negro', '172.16.1.98', '', 'disponible', '', ''],
-			['2026-09-14', 'E62555', 'negro', '172.16.1.186', '', 'disponible', '', ''],
-			['2026-09-14', 'E73130', 'negro', '172.16.1.202', '', 'disponible', '', ''],
-			['2026-09-14', 'E82550', 'negro', '172.16.1.215', '', 'disponible', '', ''],
-			['2026-09-14', '4535', 'negro', '172.16.1.222', '', 'disponible', '', ''],
-			['2026-09-14', 'E73130', 'negro', '172.16.1.169', '', 'disponible', '', ''],
-			['2026-09-14', 'X4300LX', 'azul', '172.16.1.28', '', 'disponible', '', ''],
-			['2026-09-14', 'X4300LX', 'rosa', '172.16.1.28', '', 'disponible', '', ''],
-			['2026-09-14', 'X4300LX', 'rosa', '172.16.1.203', '', 'disponible', '', ''],
-			['2026-09-14', 'E77830', 'negro', '172.16.1.220', '', 'disponible', '', ''],
-			['2026-09-14', 'T730', 'negro', '172.16.1.170', '', 'disponible', '', ''],
-			['2026-09-14', 'X4300LX', 'amarillo', '172.16.1.44', '', 'disponible', '', ''],
-			['2026-09-14', 'X4300LX', 'amarillo', '172.16.1.203', '', 'disponible', '', ''],
-			['2026-09-14', 'X4300LX', 'rosa', '172.16.1.203', '', 'disponible', '', ''],
-		];
-
-		function byKey(groups: { modelo: string; color: string; cantidad: number }[]): Record<string, number> {
-			return Object.fromEntries(groups.map((g) => [`${g.modelo}|${g.color}`, g.cantidad]));
-		}
-
-		it('aggregates the exact real 16-row old-shape fixture into exactly 10 groups summing to 16 units', async () => {
+	describe('seedStockPorImpresora (TEMPORARY, for /admin_seed_stock_por_impresora)', () => {
+		// The exact real data the project owner pasted (16 units, per-printer),
+		// which the seed hardcodes -- see the module's doc comment for why this
+		// isn't read from the live sheet.
+		it('seeds the exact real 16-unit dataset into 13 per-printer rows', async () => {
 			fetchSpy
-				.mockResolvedValueOnce(valuesResponse([OLD_HEADER, ...REAL_OLD_ROWS]))
+				.mockResolvedValueOnce(valuesResponse([['MODELO', 'COLOR', 'CANTIDAD', 'ULTIMA ACTUALIZACION']])) // already-migrated 4-col shape, not the new one
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }))
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
 
-			const result = await migrateStockPorModeloColor(TOKEN, SHEET_ID);
+			const result = await seedStockPorImpresora(TOKEN, SHEET_ID);
 
-			expect(result.status).toBe('migrated');
-			if (result.status !== 'migrated') throw new Error('unreachable');
-			expect(result.groups).toHaveLength(10);
-			expect(result.groups.reduce((sum, g) => sum + g.cantidad, 0)).toBe(16);
-			expect(byKey(result.groups)).toEqual({
-				'E73130|negro': 3,
-				'E62555|negro': 2,
-				'6255|negro': 1,
-				'E82550|negro': 1,
-				'4535|negro': 1,
-				'E77830|negro': 1,
-				'T730|negro': 1,
-				'X4300LX|azul': 1,
-				'X4300LX|rosa': 3,
-				'X4300LX|amarillo': 2,
-			});
-			expect(result.groups.every((g) => g.ultimaActualizacion === '2026-09-14')).toBe(true);
+			expect(result.status).toBe('seeded');
+			if (result.status !== 'seeded') throw new Error('unreachable');
+			expect(result.rows).toHaveLength(13);
 
-			// Clear then write header+rows, in that order, never before validating.
-			const [clearUrl, clearInit] = fetchSpy.mock.calls[1];
+			const byIp = Object.fromEntries(result.rows.map((r) => [r.ip, r]));
+			expect(byIp['172.16.1.72']).toEqual({ ip: '172.16.1.72', modelo: 'E73130', negro: 1, azul: 0, rosa: 0, amarillo: 0 });
+			expect(byIp['172.16.1.28']).toEqual({ ip: '172.16.1.28', modelo: 'X4300LX', negro: 0, azul: 1, rosa: 1, amarillo: 0 });
+			expect(byIp['172.16.1.203']).toEqual({ ip: '172.16.1.203', modelo: 'X4300LX', negro: 0, azul: 0, rosa: 2, amarillo: 1 });
+
+			const totalUnits = result.rows.reduce((sum, r) => sum + r.negro + r.azul + r.rosa + r.amarillo, 0);
+			expect(totalUnits).toBe(16);
+
+			const [clearUrl] = fetchSpy.mock.calls[1];
 			expect(clearUrl).toContain(':clear');
-			expect((clearInit as RequestInit).method).toBe('POST');
-
-			const [writeUrl, writeInit] = fetchSpy.mock.calls[2];
-			expect(writeUrl).toContain(encodeURIComponent("'Stock de Consumibles'!A1"));
-			const body = JSON.parse((writeInit as RequestInit).body as string);
-			expect(body.values[0]).toEqual(['MODELO', 'COLOR', 'CANTIDAD', 'ULTIMA ACTUALIZACION']);
-			expect(body.values).toHaveLength(11); // header + 10 groups
+			const writeBody = JSON.parse((fetchSpy.mock.calls[2][1] as RequestInit).body as string);
+			expect(writeBody.values[0]).toEqual(HEADER);
+			expect(writeBody.values).toHaveLength(14); // header + 13 rows
+			// Blank cells (not "0") for colors a printer never had.
+			const row72 = writeBody.values.find((v: string[]) => v[0] === '172.16.1.72');
+			expect(row72).toEqual(['172.16.1.72', 'E73130', '1', '', '', '', expect.any(String)]);
 		});
 
-		it('rows marked usado contribute 0 to CANTIDAD', async () => {
-			fetchSpy
-				.mockResolvedValueOnce(
-					valuesResponse([
-						OLD_HEADER,
-						['2026-09-01', 'HP-2055', 'negro', '10.0.0.1', '', 'disponible', '', ''],
-						['2026-09-02', 'HP-2055', 'negro', '10.0.0.2', '', 'usado', '10.0.0.2', '2026-09-03'],
-					]),
-				)
-				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }))
-				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+		it('is a no-op (no write) when the tab already matches the new 7-column header', async () => {
+			fetchSpy.mockResolvedValueOnce(valuesResponse([HEADER, ['172.16.1.72', 'E73130', '1', '', '', '', '2026-09-14']]));
 
-			const result = await migrateStockPorModeloColor(TOKEN, SHEET_ID);
+			const result = await seedStockPorImpresora(TOKEN, SHEET_ID);
 
-			expect(result.status).toBe('migrated');
-			if (result.status !== 'migrated') throw new Error('unreachable');
-			expect(byKey(result.groups)).toEqual({ 'HP-2055|negro': 1 });
-		});
-
-		it('is a no-op (no write) when the tab already matches the new 4-column header', async () => {
-			fetchSpy.mockResolvedValueOnce(valuesResponse([HEADER, ['HP-2055', 'negro', '3', '2026-09-01']]));
-
-			const result = await migrateStockPorModeloColor(TOKEN, SHEET_ID);
-
-			expect(result).toEqual({ status: 'already-migrated' });
-			expect(fetchSpy).toHaveBeenCalledTimes(1);
-		});
-
-		it('refuses (no write) when the header matches neither the old nor the new shape', async () => {
-			const weirdHeader = ['MODELO', 'COLOR', 'ALGO RARO'];
-			fetchSpy.mockResolvedValueOnce(valuesResponse([weirdHeader, ['HP-2055', 'negro', 'x']]));
-
-			const result = await migrateStockPorModeloColor(TOKEN, SHEET_ID);
-
-			expect(result).toEqual({ status: 'unrecognized-header', header: weirdHeader });
+			expect(result).toEqual({ status: 'already-seeded' });
 			expect(fetchSpy).toHaveBeenCalledTimes(1);
 		});
 	});

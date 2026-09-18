@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { availableStockByModeloColor, buildTonerReportCsv, latestReadingByIp } from '../src/tonerReport';
+import { buildTonerReportCsv, latestReadingByIp, stockByIp } from '../src/tonerReport';
 
 // Impresora row shape: ip, ubicacion, serie, marca, modelo, tipo, no-control, direccion.
 function printerRow(overrides: Partial<{ ip: string; ubicacion: string; modelo: string; tipo: string; noControl: string }> = {}) {
@@ -35,30 +35,34 @@ describe('tonerReport.ts', () => {
 		});
 	});
 
-	describe('availableStockByModeloColor', () => {
-		it('builds a modelo+color -> CANTIDAD map directly from the new one-row-per-combination shape', () => {
+	describe('stockByIp', () => {
+		it('builds an IP -> per-color stock map directly from the one-row-per-printer shape', () => {
 			const rows = [
-				['HP-2055', 'negro', '2', '2026-08-01'],
-				['HP-2055', 'azul', '1', '2026-08-01'],
+				['172.16.1.28', 'X4300LX', '', '1', '1', '', '2026-08-01'],
+				['172.16.1.72', 'E73130', '3', '', '', '', '2026-08-01'],
 			];
 
-			const map = availableStockByModeloColor(rows);
+			const map = stockByIp(rows);
 
-			expect(map.get('HP-2055|negro')).toBe(2);
-			expect(map.get('HP-2055|azul')).toBe(1);
+			expect(map.get('172.16.1.28')).toEqual({ negro: 0, azul: 1, rosa: 1, amarillo: 0 });
+			expect(map.get('172.16.1.72')).toEqual({ negro: 3, azul: 0, rosa: 0, amarillo: 0 });
 		});
 
 		it('returns an empty map for no stock rows', () => {
-			expect(availableStockByModeloColor([]).size).toBe(0);
+			expect(stockByIp([]).size).toBe(0);
 		});
 
-		it('last row wins if two rows somehow share the same modelo+color key (defensive, never throws)', () => {
+		it('skips rows with no IP', () => {
+			expect(stockByIp([['', 'X4300LX', '1', '', '', '', '2026-08-01']]).size).toBe(0);
+		});
+
+		it('last row wins if two rows somehow share the same IP (defensive, never throws)', () => {
 			const rows = [
-				['HP-2055', 'negro', '2', '2026-08-01'],
-				['HP-2055', 'negro', '5', '2026-08-02'],
+				['172.16.1.72', 'E73130', '2', '', '', '', '2026-08-01'],
+				['172.16.1.72', 'E73130', '5', '', '', '', '2026-08-02'],
 			];
 
-			expect(availableStockByModeloColor(rows).get('HP-2055|negro')).toBe(5);
+			expect(stockByIp(rows).get('172.16.1.72')?.negro).toBe(5);
 		});
 	});
 
@@ -143,10 +147,10 @@ describe('tonerReport.ts', () => {
 			expect(csv.indexOf('NO-READING-A')).toBeLessThan(csv.indexOf('NO-READING-B'));
 		});
 
-		it("includes the stock count for the printer's modelo+color next to its level", () => {
+		it("includes the stock count for the printer's own row next to its level", () => {
 			const printers = [printerRow({ ip: '10.0.0.1', modelo: 'HP-2055' })];
 			const readings = latestReadingByIp([['2026-09-01', '10.0.0.1', '15', '', '', '']]);
-			const stock = availableStockByModeloColor([['HP-2055', 'negro', '1', '2026-09-01']]);
+			const stock = stockByIp([['10.0.0.1', 'HP-2055', '1', '', '', '', '2026-09-01']]);
 
 			const csv = buildTonerReportCsv(printers, readings, stock);
 			const line = csv.split('\n').find((l) => l.includes('10.0.0.1'))!;

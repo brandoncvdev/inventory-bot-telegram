@@ -35,23 +35,31 @@ export function latestReadingByIp(allReadings: string[][]): Map<string, LatestRe
 	return byIp;
 }
 
+export interface PrinterStock {
+	negro: number;
+	azul: number;
+	rosa: number;
+	amarillo: number;
+}
+
 /**
- * Builds a MODELO+COLOR -> CANTIDAD map directly from "Stock de Consumibles"
- * -- each row already IS one MODELO+COLOR combination with its own CANTIDAD
- * now (no more per-unit ESTADO to count), computed once here for every
- * combination the report needs instead of once per printer/channel (which
- * would mean a separate fetchRows per printer -- see index.ts's
- * handleTonerReporte). Defensive against two rows somehow sharing the same
- * key (shouldn't happen with addStock's upsert, but never throw): last one wins.
+ * Builds an IP -> per-color stock map directly from "Stock de Consumibles"
+ * -- one row per printer now (see stock.ts's module doc comment), so each
+ * printer's own counts are a direct lookup, no cross-printer aggregation
+ * needed at all. Computed once here for every printer the report needs,
+ * instead of once per printer/channel (which would mean a separate
+ * fetchRows per printer -- see index.ts's handleTonerInformePrompt).
+ * Defensive against two rows somehow sharing the same IP (shouldn't happen
+ * with addStock's upsert, but never throw): last one wins.
  */
-export function availableStockByModeloColor(allStockUnits: string[][]): Map<string, number> {
-	const counts = new Map<string, number>();
+export function stockByIp(allStockUnits: string[][]): Map<string, PrinterStock> {
+	const byIp = new Map<string, PrinterStock>();
 	for (const row of allStockUnits) {
-		const [modelo, color, cantidad] = row;
-		const key = `${modelo}|${color}`;
-		counts.set(key, Number(cantidad));
+		const [ip, , negro, azul, rosa, amarillo] = row;
+		if (!ip) continue;
+		byIp.set(ip, { negro: Number(negro) || 0, azul: Number(azul) || 0, rosa: Number(rosa) || 0, amarillo: Number(amarillo) || 0 });
 	}
-	return counts;
+	return byIp;
 }
 
 /** Sort key for a toner level: lower = more urgent. Numeric values compare
@@ -102,7 +110,11 @@ interface PrinterInfo {
  * the shape Excel/Numbers reliably auto-detect for accented headers
  * (Ubicación, etc.) regardless of platform/version.
  */
-export function buildTonerReportCsv(impresoraRows: string[][], readings: Map<string, LatestReading>, stock: Map<string, number>): string {
+export function buildTonerReportCsv(
+	impresoraRows: string[][],
+	readings: Map<string, LatestReading>,
+	stock: Map<string, PrinterStock>,
+): string {
 	const printers: PrinterInfo[] = impresoraRows.map((row) => ({
 		ip: row[0],
 		ubicacion: row[UBICACION_INDEX] ?? '',
@@ -111,7 +123,9 @@ export function buildTonerReportCsv(impresoraRows: string[][], readings: Map<str
 		tipo: printerTipo(row),
 	}));
 
-	const stockFor = (modelo: string, color: string) => stock.get(`${modelo}|${color}`) ?? 0;
+	// Each printer's own row now (see stock.ts) -- a direct per-IP lookup,
+	// no cross-printer aggregation needed.
+	const stockFor = (ip: string, color: keyof PrinterStock) => stock.get(ip)?.[color] ?? 0;
 
 	const withReading = printers.filter((p) => readings.has(p.ip));
 	const withoutReading = printers.filter((p) => !readings.has(p.ip));
@@ -140,7 +154,7 @@ export function buildTonerReportCsv(impresoraRows: string[][], readings: Map<str
 	lines.push(csvRow(['IP', 'Ubicación', 'Modelo', '# Control', 'Negro', 'Stock Negro', 'Fecha lectura']));
 	for (const p of bn) {
 		const r = readings.get(p.ip)!;
-		lines.push(csvRow([p.ip, p.ubicacion, p.modelo, p.noControl, levelDisplay(r.negro), String(stockFor(p.modelo, 'negro')), r.fecha]));
+		lines.push(csvRow([p.ip, p.ubicacion, p.modelo, p.noControl, levelDisplay(r.negro), String(stockFor(p.ip, 'negro')), r.fecha]));
 	}
 	lines.push('');
 
@@ -171,13 +185,13 @@ export function buildTonerReportCsv(impresoraRows: string[][], readings: Map<str
 				p.modelo,
 				p.noControl,
 				levelDisplay(r.negro),
-				String(stockFor(p.modelo, 'negro')),
+				String(stockFor(p.ip, 'negro')),
 				levelDisplay(r.azul),
-				String(stockFor(p.modelo, 'azul')),
+				String(stockFor(p.ip, 'azul')),
 				levelDisplay(r.rosa),
-				String(stockFor(p.modelo, 'rosa')),
+				String(stockFor(p.ip, 'rosa')),
 				levelDisplay(r.amarillo),
-				String(stockFor(p.modelo, 'amarillo')),
+				String(stockFor(p.ip, 'amarillo')),
 				r.fecha,
 			]),
 		);

@@ -5,8 +5,8 @@ import { findInsertionIndex, isValidIpv4 } from './ip';
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
 import { findAllTonerReadings, findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
-import { addStock, consumeStock, countAvailable, findAllStockUnits, migrateStockPorModeloColor } from './stock';
-import { availableStockByModeloColor, buildTonerReportCsv, latestReadingByIp } from './tonerReport';
+import { addStock, consumeStock, countAvailable, findAllStockUnits, seedStockPorImpresora } from './stock';
+import { buildTonerReportCsv, latestReadingByIp, stockByIp } from './tonerReport';
 import {
 	createCorrectivoReport,
 	createLimpiezaReport,
@@ -930,10 +930,10 @@ async function sendLowStockFollowUps(
 
 	for (const colorId of flaggedColorIds) {
 		try {
-			const availability = await countAvailable(accessToken, env.SHEET_ID, modelo, colorId);
+			const availability = await countAvailable(accessToken, env.SHEET_ID, ip, colorId);
 			if (!availability.hasAnyRecord) continue;
 
-			const text = `Hay ${availability.total} unidad(es) disponible(s) de ${modelo} ${colorId} en Stock de Consumibles.`;
+			const text = `Hay ${availability.total} unidad(es) de ${colorId} en stock para esta impresora (${modelo}).`;
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: stockFollowUpKeyboard(colorId, ip) });
 		} catch (err) {
 			console.error('Failed to build low-stock follow-up:', ip, colorId, err);
@@ -1048,7 +1048,7 @@ async function handleStockAgregarColorTap(env: Env, callbackQuery: any, colorId:
 	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
 	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
 
-	await addStock(accessToken, env.SHEET_ID, { modelo, color: colorId, cantidad: 1, fecha: todayInMexicoCity() });
+	await addStock(accessToken, env.SHEET_ID, { ip, modelo, color: colorId, cantidad: 1, fecha: todayInMexicoCity() });
 	await logAction(accessToken, env.SHEET_ID, {
 		userId,
 		userLabel,
@@ -1106,11 +1106,11 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 			detail: `Entrega ${color}: ${fechaEntrega}`,
 		});
 
-		// Close the loop back into Stock: +1 to the (MODELO, COLOR) running count.
+		// Close the loop back into Stock: +1 to this printer's own color count.
 		const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
 		const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
 		const direccion = printerFound?.row[DIRECCION_FIELD_INDEX] ?? '';
-		await addStock(accessToken, env.SHEET_ID, { modelo, color, cantidad: 1, fecha: fechaEntrega });
+		await addStock(accessToken, env.SHEET_ID, { ip, modelo, color, cantidad: 1, fecha: fechaEntrega });
 
 		await clearFlow(env.FLOW_KV, userId);
 
@@ -1339,7 +1339,7 @@ async function handleTonerInformePrompt(env: Env, chatId: number, role: Role): P
 		findAllStockUnits(accessToken, env.SHEET_ID),
 	]);
 
-	const csv = buildTonerReportCsv(impresoraRows, latestReadingByIp(allReadings), availableStockByModeloColor(allStockUnits));
+	const csv = buildTonerReportCsv(impresoraRows, latestReadingByIp(allReadings), stockByIp(allStockUnits));
 	const filename = `informe-toner-${todayInMexicoCity()}.csv`;
 	await sendDocument(env.TELEGRAM_BOT_TOKEN, chatId, filename, csv, { caption: 'Informe de tóner' });
 }
@@ -1386,20 +1386,32 @@ async function handleListar(env: Env, chatId: number, domain: DomainConfig) {
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
 }
 
+const STOCK_COLOR_LABELS: { id: string; label: string; index: number }[] = [
+	{ id: 'negro', label: 'Negro', index: 2 },
+	{ id: 'azul', label: 'Azul', index: 3 },
+	{ id: 'rosa', label: 'Rosa', index: 4 },
+	{ id: 'amarillo', label: 'Amarillo', index: 5 },
+];
+
+// One row per printer (IP) now -- only the colors that actually have a
+// nonzero count are listed, so a B/N printer's line doesn't show three
+// "Azul: 0, Rosa: 0, Amarillo: 0" that never apply to it.
 function stockLineLabel(row: string[]): string {
-	const [modelo, color, cantidad, ultimaActualizacion] = row;
-	return `${modelo} ${color} — ${cantidad} — ${ultimaActualizacion}`;
+	const [ip, modelo, , , , , ultimaActualizacion] = row;
+	const nonZero = STOCK_COLOR_LABELS.filter(({ index }) => Number(row[index]) > 0).map(({ label, index }) => `${label}: ${row[index]}`);
+	const colores = nonZero.length > 0 ? nonZero.join(', ') : 'sin stock';
+	return `${ip} (${modelo}) — ${colores} — ${ultimaActualizacion}`;
 }
 
 // Stock's Listar mirrors buildTonerListarPage's shape -- same 10/page +
 // ⏮◀▶⏭ + menuButtonRow() shape, plain text lines since there's no per-row
-// detail screen to tap into. One row per MODELO+COLOR now (a snapshot, not a
+// detail screen to tap into. One row per printer (IP) now (a snapshot, not a
 // ledger), so "most recent" means most recently *changed* -- sort by ULTIMA
 // ACTUALIZACION descending rather than assuming append order.
 async function buildStockListarPage(env: Env, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	const allRows = await findAllStockUnits(accessToken, env.SHEET_ID);
-	const mostRecentFirst = [...allRows].sort((a, b) => (b[3] ?? '').localeCompare(a[3] ?? ''));
+	const mostRecentFirst = [...allRows].sort((a, b) => (b[6] ?? '').localeCompare(a[6] ?? ''));
 
 	const totalPages = Math.max(1, Math.ceil(mostRecentFirst.length / PAGE_SIZE));
 	const currentPage = Math.min(Math.max(page, 1), totalPages);
@@ -2149,7 +2161,7 @@ async function handleStockUsarConfirmTap(env: Env, callbackQuery: any, colorId: 
 	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
 	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
 
-	const consumed = await consumeStock(accessToken, env.SHEET_ID, modelo, colorId);
+	const consumed = await consumeStock(accessToken, env.SHEET_ID, ip, colorId);
 	if (!consumed) {
 		// A race since the follow-up message was sent (someone else consumed it
 		// first, or it was already at 0) -- tell the user clearly rather than
@@ -2556,38 +2568,35 @@ export default {
 						`Escribí ${writtenCount} lectura(s) de tóner.${failedCount > 0 ? ` Fallaron ${failedCount}.` : ''}`,
 					);
 				}
-			} else if (command === '/admin_migrate_stock_por_modelo') {
-				// TEMPORARY: one-time data migration. Moves "Stock de Consumibles"
-				// from the old per-physical-unit ledger (FECHA RECEPCION, MODELO,
-				// COLOR, IP ORIGEN, # REPORTE PROVEEDOR, ESTADO, IP USO, FECHA USO) to
-				// the new per-MODELO+COLOR snapshot (MODELO, COLOR, CANTIDAD, ULTIMA
-				// ACTUALIZACION). Idempotent: safe to run more than once (a no-op
-				// once already migrated). Remove this branch once run in production
-				// and confirmed. See migrateStockPorModeloColor's doc comment for the
-				// exact aggregation rules.
+			} else if (command === '/admin_seed_stock_por_impresora') {
+				// TEMPORARY: one-time data seed. Writes "Stock de Consumibles" in the
+				// per-printer (IP) shape (IP, MODELO, NEGRO, AZUL, ROSA, AMARILLO,
+				// ULTIMA ACTUALIZACION) from the real, known-good original 16-unit
+				// dataset -- NOT a transformation of whatever is currently in the
+				// sheet, since an earlier migration already collapsed that data down
+				// to a per-MODELO+COLOR pool (losing which IP each unit belonged to).
+				// Idempotent: safe to run more than once (a no-op once already
+				// seeded). Remove this branch once run in production and confirmed.
+				// See seedStockPorImpresora's doc comment for the exact source data.
 				if (!hasRole(role, 'admin')) {
 					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
 				} else {
 					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-					const result = await migrateStockPorModeloColor(accessToken, env.SHEET_ID);
+					const result = await seedStockPorImpresora(accessToken, env.SHEET_ID);
 
-					if (result.status === 'already-migrated') {
+					if (result.status === 'already-seeded') {
 						await sendMessage(
 							env.TELEGRAM_BOT_TOKEN,
 							chatId,
-							'"Stock de Consumibles" ya está en el formato nuevo (MODELO, COLOR, CANTIDAD, ULTIMA ACTUALIZACION). No hice ningún cambio.',
-						);
-					} else if (result.status === 'unrecognized-header') {
-						await sendMessage(
-							env.TELEGRAM_BOT_TOKEN,
-							chatId,
-							`No reconozco el encabezado actual de "Stock de Consumibles": ${JSON.stringify(result.header)}. No hice ningún cambio -- revísalo a mano.`,
+							'"Stock de Consumibles" ya está en el formato por impresora (IP, MODELO, NEGRO, AZUL, ROSA, AMARILLO, ULTIMA ACTUALIZACION). No hice ningún cambio.',
 						);
 					} else {
-						const totalUnidades = result.groups.reduce((sum, g) => sum + g.cantidad, 0);
+						const totalUnidades = result.rows.reduce((sum, r) => sum + r.negro + r.azul + r.rosa + r.amarillo, 0);
 						const lines = [
-							`Migré "Stock de Consumibles" al formato nuevo: ${result.groups.length} combinación(es) MODELO+COLOR, ${totalUnidades} unidad(es) en total.`,
-							...result.groups.map((g) => `• ${g.modelo} ${g.color}: ${g.cantidad} (últ. actualización ${g.ultimaActualizacion})`),
+							`Sembré "Stock de Consumibles" en el formato por impresora: ${result.rows.length} impresora(s), ${totalUnidades} unidad(es) en total.`,
+							...result.rows.map(
+								(r) => `• ${r.ip} (${r.modelo}): negro=${r.negro}, azul=${r.azul}, rosa=${r.rosa}, amarillo=${r.amarillo}`,
+							),
 						];
 						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'));
 					}

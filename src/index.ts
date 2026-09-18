@@ -4,8 +4,9 @@ import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type Do
 import { findInsertionIndex, isValidIpv4 } from './ip';
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
-import { findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
+import { findAllTonerReadings, findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
 import { addStockUnit, consumeStockUnit, countAvailable, findAllStockUnits } from './stock';
+import { availableStockByModeloColor, buildTonerReportCsv, latestReadingByIp } from './tonerReport';
 import {
 	createCorrectivoReport,
 	createLimpiezaReport,
@@ -26,6 +27,7 @@ import {
 	editMessageText,
 	encodeCb,
 	keyboard,
+	sendDocument,
 	sendMessage,
 	type InlineKeyboardButton,
 	type InlineKeyboardMarkup,
@@ -200,6 +202,7 @@ function tonerActionMenuKeyboard(role: Role): InlineKeyboardMarkup {
 	const buttons: InlineKeyboardButton[] = [];
 	if (hasRole(role, ACTION_ROLE.listar)) buttons.push(button('Listar', encodeCb(['tl'])));
 	if (hasRole(role, ACTION_ROLE.crear)) buttons.push(button('Crear', encodeCb(['tc'])));
+	if (hasRole(role, ACTION_ROLE.listar)) buttons.push(button('📊 Informe', encodeCb(['ti'])));
 	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
 }
 
@@ -1330,6 +1333,34 @@ async function buildTonerListarPage(env: Env, ip: string, page: number): Promise
 	return { text, markup: keyboard([...(navRow.length > 0 ? [navRow] : []), menuButtonRow()]) };
 }
 
+/**
+ * Builds and sends the "Informe de tóner" CSV: every impresora's most
+ * recent reading, grouped B/N vs Color and sorted by urgency, plus stock
+ * counts and a "sin lecturas" section -- see tonerReport.ts for the actual
+ * report logic. Fetches each of the 3 source tabs exactly once (impresora
+ * rows, every toner reading, every stock unit) regardless of how many
+ * printers exist, then does all the grouping/sorting/counting in memory.
+ * Sent as a document (not a message) since this can easily be too much
+ * text for a normal Telegram bubble once there are many printers.
+ */
+async function handleTonerInformePrompt(env: Env, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.listar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const [{ rows: impresoraRows }, allReadings, allStockUnits] = await Promise.all([
+		fetchRows(accessToken, env.SHEET_ID, DOMAINS.impresora),
+		findAllTonerReadings(accessToken, env.SHEET_ID),
+		findAllStockUnits(accessToken, env.SHEET_ID),
+	]);
+
+	const csv = buildTonerReportCsv(impresoraRows, latestReadingByIp(allReadings), availableStockByModeloColor(allStockUnits));
+	const filename = `informe-toner-${todayInMexicoCity()}.csv`;
+	await sendDocument(env.TELEGRAM_BOT_TOKEN, chatId, filename, csv, { caption: 'Informe de tóner' });
+}
+
 async function handleTonerListarPrompt(env: Env, chatId: number, role: Role): Promise<void> {
 	if (!hasRole(role, ACTION_ROLE.listar)) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
@@ -2318,6 +2349,12 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				await handleTonerListarPrompt(env, chatId, role);
 			}
+		} else if (kind === 'ti') {
+			if (!hasRole(role, ACTION_ROLE.listar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleTonerInformePrompt(env, chatId, role);
+			}
 		} else if (kind === 'tp' && rest[0]) {
 			// rest here is [ip, page] -- 'tp' has no domain letter, so `letter`
 			// itself holds the ip and rest[0] the page (decodeCb's 2nd part).
@@ -2516,6 +2553,8 @@ export default {
 				await handleTonerCrearPrompt(env, userId, chatId, role);
 			} else if (command === '/lt') {
 				await handleTonerListarPrompt(env, chatId, role);
+			} else if (command === '/it') {
+				await handleTonerInformePrompt(env, chatId, role);
 			} else if (command === '/ur') {
 				await handleReportesActualizarPrompt(env, chatId, role);
 			} else if (command === '/lr') {

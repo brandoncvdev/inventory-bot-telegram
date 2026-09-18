@@ -88,6 +88,28 @@ export async function editMessageText(
 	return callTelegramApi(botToken, 'editMessageText', { chat_id: chatId, message_id: messageId, text, ...extra });
 }
 
+/**
+ * Uploads a small in-memory file (e.g. a generated CSV report) as a
+ * document. Unlike every other call in this file, sendDocument can't be
+ * plain JSON -- Telegram's multipart upload requires an actual multipart/
+ * form-data body, so this builds its own FormData/Blob instead of going
+ * through callTelegramApi.
+ */
+export async function sendDocument(
+	botToken: string,
+	chatId: number,
+	filename: string,
+	content: string,
+	options?: { caption?: string; mimeType?: string },
+): Promise<Response> {
+	const form = new FormData();
+	form.append('chat_id', String(chatId));
+	if (options?.caption) form.append('caption', options.caption);
+	form.append('document', new Blob([content], { type: options?.mimeType ?? 'text/csv' }), filename);
+
+	return fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, { method: 'POST', body: form });
+}
+
 export async function answerCallbackQuery(
 	botToken: string,
 	callbackQueryId: string,

@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ensureTonerSheet, findTonerReadingsByIp, isLowToner, logTonerReading, type TonerReadingEntry } from '../src/toner';
+import {
+	ensureTonerSheet,
+	findAllTonerReadings,
+	findTonerReadingsByIp,
+	isLowToner,
+	logTonerReading,
+	type TonerReadingEntry,
+} from '../src/toner';
 
 const TOKEN = 'fake-access-token';
 const SHEET_ID = 'test-sheet-id';
@@ -196,6 +203,35 @@ describe('toner.ts', () => {
 			fetchSpy.mockResolvedValue(jsonResponse({ values: [['FECHA', 'IP']] }));
 
 			expect(await findTonerReadingsByIp(TOKEN, SHEET_ID, '10.0.0.1')).toEqual([]);
+		});
+	});
+
+	describe('findAllTonerReadings', () => {
+		it('returns every row in the order stored (chronological, oldest first), regardless of IP', async () => {
+			fetchSpy.mockResolvedValue(
+				jsonResponse({
+					values: [
+						['FECHA', 'IP', 'NEGRO %', 'AZUL %', 'ROSA %', 'AMARILLO %', 'CAPTURADO POR'],
+						['2026-08-01', '172.16.1.099', '80', '', '', '', 'Juan'],
+						['2026-08-01', '172.16.1.028', '92', '32', '27', '93', 'Juan'],
+						['2026-09-01', '172.16.1.099', '60', '', '', '', 'Ana'],
+					],
+				}),
+			);
+
+			const rows = await findAllTonerReadings(TOKEN, SHEET_ID);
+
+			expect(rows).toEqual([
+				['2026-08-01', '172.16.1.099', '80', '', '', '', 'Juan'],
+				['2026-08-01', '172.16.1.028', '92', '32', '27', '93', 'Juan'],
+				['2026-09-01', '172.16.1.099', '60', '', '', '', 'Ana'],
+			]);
+		});
+
+		it('returns an empty array when the tab has no data rows', async () => {
+			fetchSpy.mockResolvedValue(jsonResponse({ values: [['FECHA', 'IP']] }));
+
+			expect(await findAllTonerReadings(TOKEN, SHEET_ID)).toEqual([]);
 		});
 	});
 

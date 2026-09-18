@@ -7,7 +7,7 @@ import { DOMAINS, type DomainId } from '../src/domains';
 import { encodeCb } from '../src/telegram';
 import { clearFlow, getFlow, putFlow, type FlowState } from '../src/state';
 import { logAction } from '../src/audit';
-import { findTonerReadingsByIp, logTonerReading } from '../src/toner';
+import { findAllTonerReadings, findTonerReadingsByIp, logTonerReading } from '../src/toner';
 import { addStockUnit, consumeStockUnit, countAvailable, findAllStockUnits } from '../src/stock';
 import {
 	createCorrectivoReport,
@@ -43,6 +43,7 @@ vi.mock('../src/audit', () => ({
 vi.mock('../src/toner', () => ({
 	logTonerReading: vi.fn(),
 	findTonerReadingsByIp: vi.fn(),
+	findAllTonerReadings: vi.fn(),
 	// isLowToner is a pure function with its own dedicated tests (toner.spec.ts)
 	// -- reuse the real implementation here rather than re-mocking its logic.
 	isLowToner: (value: number | 'bien' | 'bajo', threshold = 20) => {
@@ -287,6 +288,7 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(logAction).mockReset().mockResolvedValue(undefined);
 		vi.mocked(logTonerReading).mockReset().mockResolvedValue(undefined);
 		vi.mocked(findTonerReadingsByIp).mockReset().mockResolvedValue([]);
+		vi.mocked(findAllTonerReadings).mockReset().mockResolvedValue([]);
 		vi.mocked(addStockUnit).mockReset().mockResolvedValue(undefined);
 		vi.mocked(countAvailable).mockReset().mockResolvedValue({ total: 0, fromThisIp: undefined, hasAnyRecord: false });
 		vi.mocked(consumeStockUnit).mockReset().mockResolvedValue(true);
@@ -319,6 +321,13 @@ describe('telegram inventory bot webhook', () => {
 	function bodyOf(callIndex: number) {
 		const [, init] = fetchSpy.mock.calls[callIndex];
 		return JSON.parse((init as RequestInit).body as string);
+	}
+
+	// sendDocument (unlike every other Telegram call in this file) posts
+	// multipart/form-data, not JSON -- bodyOf's JSON.parse would throw on it.
+	function documentBodyOf(callIndex: number) {
+		const [, init] = fetchSpy.mock.calls[callIndex];
+		return (init as RequestInit).body as FormData;
 	}
 
 	it('rejects a request without the correct webhook secret', async () => {
@@ -1325,7 +1334,7 @@ describe('telegram inventory bot webhook', () => {
 			expect(rows.flat()).toContainEqual({ text: 'Lecturas de Tóner', callback_data: encodeCb(['d', 't']) });
 		});
 
-		it('tapping it opens a 2-action selector (Listar/Crear), fetching no token', async () => {
+		it('tapping it opens a 3-action selector (Listar/Crear/Informe), fetching no token', async () => {
 			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['d', 't'])));
 
 			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
@@ -1334,16 +1343,17 @@ describe('telegram inventory bot webhook', () => {
 					{ text: 'Listar', callback_data: encodeCb(['tl']) },
 					{ text: 'Crear', callback_data: encodeCb(['tc']) },
 				],
+				[{ text: '📊 Informe', callback_data: encodeCb(['ti']) }],
 				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 			]);
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});
 
-		it('a viewer only sees Listar, not Crear', async () => {
+		it('a viewer sees Listar and Informe (both listar-gated), not Crear', async () => {
 			await runWebhook(telegramCallback(333333333, 1, 77, encodeCb(['d', 't'])), undefined, envWithRoles('333333333:viewer'));
 
 			const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
-			expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Listar']);
+			expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Listar', '📊 Informe']);
 		});
 
 		describe('Crear', () => {
@@ -1881,6 +1891,57 @@ describe('telegram inventory bot webhook', () => {
 
 				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
 				expect(bodyOf(0).text).toContain('página 2 de 2');
+			});
+		});
+
+		describe('Informe', () => {
+			function printerRow(overrides: { ip?: string; modelo?: string; tipo?: string; ubicacion?: string; noControl?: string } = {}) {
+				return DOMAINS.impresora.fields.map((f) => {
+					if (f.id === 'ip') return overrides.ip ?? '172.16.1.099';
+					if (f.id === 'modelo') return overrides.modelo ?? 'HP-2055';
+					if (f.id === 'tipo') return overrides.tipo ?? 'B/N';
+					if (f.id === 'ubicacion') return overrides.ubicacion ?? 'Piso 1';
+					if (f.id === 'no-control') return overrides.noControl ?? 'CTRL-1';
+					return '';
+				});
+			}
+
+			it('/it and the 📊 Informe button both fetch impresoras/lecturas/stock once and send a CSV document', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [printerRow()] });
+				vi.mocked(findAllTonerReadings).mockResolvedValue([['2026-09-01', '172.16.1.099', '15', '', '', '', 'Ana']]);
+				vi.mocked(findAllStockUnits).mockResolvedValue([]);
+
+				await runWebhook(telegramUpdate(111111111, 1, '/it'));
+
+				expect(fetchRows).toHaveBeenCalledTimes(1);
+				expect(findAllTonerReadings).toHaveBeenCalledTimes(1);
+				expect(findAllStockUnits).toHaveBeenCalledTimes(1);
+				expect(calledMethods()).toEqual(['sendDocument']);
+
+				const form = documentBodyOf(0);
+				expect(form.get('chat_id')).toBe('1');
+				expect(form.get('caption')).toBe('Informe de tóner');
+				const doc = form.get('document') as File;
+				expect(doc.name).toMatch(/^informe-toner-\d{4}-\d{2}-\d{2}\.csv$/);
+				const csv = await doc.text();
+				expect(csv).toContain('172.16.1.099');
+				expect(csv).toContain('15%');
+			});
+
+			it('tapping the 📊 Informe button does the same thing as /it', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['ti'])));
+
+				expect(calledMethods()).toEqual(['sendDocument', 'answerCallbackQuery']);
+			});
+
+			it('a viewer can request the informe (viewer+, same as Listar)', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+
+				await runWebhook(telegramUpdate(333333333, 1, '/it'), undefined, envWithRoles('333333333:viewer'));
+
+				expect(calledMethods()).toEqual(['sendDocument']);
 			});
 		});
 	});

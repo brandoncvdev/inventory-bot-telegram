@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { answerCallbackQuery, decodeCb, editMessageText, encodeCb, sendMessage } from '../src/telegram';
+import { answerCallbackQuery, decodeCb, editMessageText, encodeCb, sendDocument, sendMessage } from '../src/telegram';
 
 function jsonResponse(body: unknown, ok = true) {
 	return {
@@ -92,6 +92,43 @@ describe('telegram.ts', () => {
 			expect(url).toBe('https://api.telegram.org/botbot-token/editMessageText');
 			const body = JSON.parse((init as RequestInit).body as string);
 			expect(body).toEqual({ chat_id: 42, message_id: 99, text: 'actualizado' });
+		});
+	});
+
+	describe('sendDocument', () => {
+		let fetchSpy: ReturnType<typeof vi.spyOn>;
+
+		beforeEach(() => {
+			fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ ok: true }));
+		});
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		it('POSTs a multipart/form-data body with chat_id and the file content as "document"', async () => {
+			await sendDocument('bot-token', 42, 'informe.csv', 'a,b\n1,2');
+
+			const [url, init] = fetchSpy.mock.calls[0];
+			expect(url).toBe('https://api.telegram.org/botbot-token/sendDocument');
+			expect((init as RequestInit).method).toBe('POST');
+			const form = (init as RequestInit).body as FormData;
+			expect(form.get('chat_id')).toBe('42');
+			const doc = form.get('document') as File;
+			expect(doc.name).toBe('informe.csv');
+			expect(await doc.text()).toBe('a,b\n1,2');
+		});
+
+		it('includes caption when provided, omits it otherwise', async () => {
+			await sendDocument('bot-token', 42, 'informe.csv', 'a,b');
+
+			const formWithoutCaption = (fetchSpy.mock.calls[0][1] as RequestInit).body as FormData;
+			expect(formWithoutCaption.get('caption')).toBeNull();
+
+			await sendDocument('bot-token', 42, 'informe.csv', 'a,b', { caption: 'Informe de tóner' });
+
+			const formWithCaption = (fetchSpy.mock.calls[1][1] as RequestInit).body as FormData;
+			expect(formWithCaption.get('caption')).toBe('Informe de tóner');
 		});
 	});
 

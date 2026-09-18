@@ -124,6 +124,22 @@ export async function findTonerReadingsByIp(accessToken: string, sheetId: string
 }
 
 /**
+ * Fetches every row of the "Lecturas de Tóner" tab, in the order stored --
+ * append-only, chronological, oldest first (same shape as reportes.ts's
+ * findAllReports / stock.ts's findAllStockUnits). Used by the toner report
+ * (tonerReport.ts) to derive each printer's most recent reading in one pass.
+ */
+export async function findAllTonerReadings(accessToken: string, sheetId: string): Promise<string[][]> {
+	const range = encodeURIComponent(TONER_RANGE);
+	const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}`, {
+		headers: { Authorization: `Bearer ${accessToken}` },
+	});
+	const data = (await res.json()) as { values?: string[][] };
+	const [, ...rows] = data.values || [];
+	return rows;
+}
+
+/**
  * True when a reading counts as low enough to warn about / offer a stock
  * follow-up for. A qualitative "bajo" reading (some B/N units never give a
  * percentage) always counts as low; "bien" never does, regardless of

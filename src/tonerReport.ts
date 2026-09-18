@@ -1,0 +1,193 @@
+import { DOMAINS } from './domains';
+
+const TIPO_INDEX = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
+const MODELO_INDEX = DOMAINS.impresora.fields.findIndex((f) => f.id === 'modelo');
+const UBICACION_INDEX = DOMAINS.impresora.fields.findIndex((f) => f.id === 'ubicacion');
+const NO_CONTROL_INDEX = DOMAINS.impresora.fields.findIndex((f) => f.id === 'no-control');
+
+/** Same "unset/anything but COLOR = B/N" fallback used throughout the toner
+ * feature (the TIPO seed may not have reached every printer yet). */
+function printerTipo(row: string[]): 'B/N' | 'COLOR' {
+	return (row[TIPO_INDEX] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
+}
+
+export interface LatestReading {
+	fecha: string;
+	negro: string;
+	azul?: string;
+	rosa?: string;
+	amarillo?: string;
+}
+
+/**
+ * Reduces an append-only, chronological "Lecturas de Tóner" row set down to
+ * the single most recent reading per IP -- later rows for the same IP
+ * overwrite earlier ones in the map, so one forward pass naturally lands on
+ * the last (most recent) reading for every printer.
+ */
+export function latestReadingByIp(allReadings: string[][]): Map<string, LatestReading> {
+	const byIp = new Map<string, LatestReading>();
+	for (const row of allReadings) {
+		const [fecha, ip, negro, azul, rosa, amarillo] = row;
+		if (!ip) continue;
+		byIp.set(ip, { fecha: fecha ?? '', negro, azul: azul || undefined, rosa: rosa || undefined, amarillo: amarillo || undefined });
+	}
+	return byIp;
+}
+
+/**
+ * Reduces the "Stock de Consumibles" ledger down to a count of `disponible`
+ * units per MODELO+COLOR -- same aggregation stock.ts's countAvailable does
+ * per call, computed once here for every combination the report needs
+ * instead of once per printer/channel (which would mean a separate
+ * fetchRows per printer -- see index.ts's handleTonerReporte).
+ */
+export function availableStockByModeloColor(allStockUnits: string[][]): Map<string, number> {
+	const counts = new Map<string, number>();
+	for (const row of allStockUnits) {
+		const [, modelo, color, , , estado] = row;
+		if (estado !== 'disponible') continue;
+		const key = `${modelo}|${color}`;
+		counts.set(key, (counts.get(key) ?? 0) + 1);
+	}
+	return counts;
+}
+
+/** Sort key for a toner level: lower = more urgent. Numeric values compare
+ * directly; the qualitative "bajo" some B/N units report (no percentage
+ * available) sorts as the single most urgent value of all (0), "bien" as
+ * the least urgent (101, above any real percentage). No reading for that
+ * channel at all sorts last. */
+function levelSortValue(raw: string | undefined): number {
+	if (!raw) return Number.POSITIVE_INFINITY;
+	if (raw === 'bajo') return 0;
+	if (raw === 'bien') return 101;
+	const n = Number(raw);
+	return Number.isFinite(n) ? n : Number.POSITIVE_INFINITY;
+}
+
+function levelDisplay(raw: string | undefined): string {
+	if (!raw) return '(sin dato)';
+	if (raw === 'bajo' || raw === 'bien') return raw;
+	return `${raw}%`;
+}
+
+function csvEscape(value: string): string {
+	return /[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+function csvRow(values: string[]): string {
+	return values.map(csvEscape).join(',');
+}
+
+interface PrinterInfo {
+	ip: string;
+	ubicacion: string;
+	modelo: string;
+	noControl: string;
+	tipo: 'B/N' | 'COLOR';
+}
+
+/**
+ * Builds the full "Informe de tóner" CSV: printers with at least one
+ * reading are split into two sections (Blanco y Negro, then Color), each
+ * sorted ascending by toner urgency -- lowest/most urgent level first, so
+ * whoever needs restocking soonest is always at the top. Color printers
+ * sort by their single worst channel (the one that would actually block
+ * printing first). A third section lists printers with NO reading at all --
+ * arguably the most urgent gap of all (no visibility, not just low toner),
+ * sorted by IP for stability. A UTF-8 BOM is prepended so Excel renders
+ * accented headers (Ubicación, etc.) correctly instead of as mojibake.
+ */
+export function buildTonerReportCsv(impresoraRows: string[][], readings: Map<string, LatestReading>, stock: Map<string, number>): string {
+	const printers: PrinterInfo[] = impresoraRows.map((row) => ({
+		ip: row[0],
+		ubicacion: row[UBICACION_INDEX] ?? '',
+		modelo: row[MODELO_INDEX] ?? '',
+		noControl: row[NO_CONTROL_INDEX] ?? '',
+		tipo: printerTipo(row),
+	}));
+
+	const stockFor = (modelo: string, color: string) => stock.get(`${modelo}|${color}`) ?? 0;
+
+	const withReading = printers.filter((p) => readings.has(p.ip));
+	const withoutReading = printers.filter((p) => !readings.has(p.ip));
+
+	const bn = withReading
+		.filter((p) => p.tipo === 'B/N')
+		.sort((a, b) => levelSortValue(readings.get(a.ip)!.negro) - levelSortValue(readings.get(b.ip)!.negro));
+
+	const colorPrinters = withReading
+		.filter((p) => p.tipo === 'COLOR')
+		.sort((a, b) => {
+			const ra = readings.get(a.ip)!;
+			const rb = readings.get(b.ip)!;
+			const worst = (r: LatestReading) =>
+				Math.min(levelSortValue(r.negro), levelSortValue(r.azul), levelSortValue(r.rosa), levelSortValue(r.amarillo));
+			return worst(ra) - worst(rb);
+		});
+
+	const sinLecturas = [...withoutReading].sort((a, b) => a.ip.localeCompare(b.ip));
+
+	const lines: string[] = [];
+	lines.push(csvRow(['Informe de tóner', new Date().toISOString().slice(0, 10)]));
+	lines.push('');
+
+	lines.push(csvRow(['IMPRESORAS BLANCO Y NEGRO']));
+	lines.push(csvRow(['IP', 'Ubicación', 'Modelo', '# Control', 'Negro', 'Stock Negro', 'Fecha lectura']));
+	for (const p of bn) {
+		const r = readings.get(p.ip)!;
+		lines.push(csvRow([p.ip, p.ubicacion, p.modelo, p.noControl, levelDisplay(r.negro), String(stockFor(p.modelo, 'negro')), r.fecha]));
+	}
+	lines.push('');
+
+	lines.push(csvRow(['IMPRESORAS A COLOR']));
+	lines.push(
+		csvRow([
+			'IP',
+			'Ubicación',
+			'Modelo',
+			'# Control',
+			'Negro',
+			'Stock Negro',
+			'Azul',
+			'Stock Azul',
+			'Rosa',
+			'Stock Rosa',
+			'Amarillo',
+			'Stock Amarillo',
+			'Fecha lectura',
+		]),
+	);
+	for (const p of colorPrinters) {
+		const r = readings.get(p.ip)!;
+		lines.push(
+			csvRow([
+				p.ip,
+				p.ubicacion,
+				p.modelo,
+				p.noControl,
+				levelDisplay(r.negro),
+				String(stockFor(p.modelo, 'negro')),
+				levelDisplay(r.azul),
+				String(stockFor(p.modelo, 'azul')),
+				levelDisplay(r.rosa),
+				String(stockFor(p.modelo, 'rosa')),
+				levelDisplay(r.amarillo),
+				String(stockFor(p.modelo, 'amarillo')),
+				r.fecha,
+			]),
+		);
+	}
+	lines.push('');
+
+	lines.push(csvRow(['SIN LECTURAS REGISTRADAS']));
+	lines.push(csvRow(['IP', 'Ubicación', 'Modelo', '# Control', 'Tipo']));
+	for (const p of sinLecturas) {
+		lines.push(csvRow([p.ip, p.ubicacion, p.modelo, p.noControl, p.tipo]));
+	}
+
+	// Leading UTF-8 BOM so Excel renders accented headers (Ubicación, etc.)
+	// correctly instead of as mojibake.
+	return `﻿${lines.join('\n')}`;
+}

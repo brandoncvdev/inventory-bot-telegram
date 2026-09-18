@@ -1923,7 +1923,9 @@ describe('telegram inventory bot webhook', () => {
 				expect(form.get('caption')).toBe('Informe de tóner');
 				const doc = form.get('document') as File;
 				expect(doc.name).toMatch(/^informe-toner-\d{4}-\d{2}-\d{2}\.csv$/);
-				const csv = await doc.text();
+				// UTF-16LE+BOM (see sendDocument) -- doc.text() always assumes UTF-8
+				// and would garble it.
+				const csv = new TextDecoder('utf-16le').decode(await doc.arrayBuffer());
 				expect(csv).toContain('172.16.1.099');
 				expect(csv).toContain('15%');
 			});

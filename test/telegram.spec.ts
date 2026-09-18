@@ -116,7 +116,22 @@ describe('telegram.ts', () => {
 			expect(form.get('chat_id')).toBe('42');
 			const doc = form.get('document') as File;
 			expect(doc.name).toBe('informe.csv');
-			expect(await doc.text()).toBe('a,b\n1,2');
+			// Encoded as UTF-16LE+BOM (see encodeUtf16LeWithBom) -- decode that way
+			// rather than doc.text(), which always assumes UTF-8 and would garble it.
+			const bytes = new Uint8Array(await doc.arrayBuffer());
+			expect(bytes[0]).toBe(0xff);
+			expect(bytes[1]).toBe(0xfe);
+			// TextDecoder strips the BOM automatically when decoding.
+			expect(new TextDecoder('utf-16le').decode(bytes)).toBe('a,b\n1,2');
+		});
+
+		it('encodes accented characters (á, é, í, ó, ú, ñ) correctly -- the reason for UTF-16LE over UTF-8', async () => {
+			await sendDocument('bot-token', 42, 'informe.csv', 'Ubicación,Informe de tóner,mañana');
+
+			const form = (fetchSpy.mock.calls[0][1] as RequestInit).body as FormData;
+			const doc = form.get('document') as File;
+			const bytes = new Uint8Array(await doc.arrayBuffer());
+			expect(new TextDecoder('utf-16le').decode(bytes)).toBe('Ubicación,Informe de tóner,mañana');
 		});
 
 		it('includes caption when provided, omits it otherwise', async () => {

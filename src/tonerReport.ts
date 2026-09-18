@@ -96,8 +96,10 @@ interface PrinterInfo {
  * sort by their single worst channel (the one that would actually block
  * printing first). A third section lists printers with NO reading at all --
  * arguably the most urgent gap of all (no visibility, not just low toner),
- * sorted by IP for stability. A UTF-8 BOM is prepended so Excel renders
- * accented headers (Ubicación, etc.) correctly instead of as mojibake.
+ * sorted by IP for stability. Returns plain text (no BOM/encoding here) --
+ * telegram.ts's sendDocument takes care of encoding this as UTF-16LE+BOM,
+ * the shape Excel/Numbers reliably auto-detect for accented headers
+ * (Ubicación, etc.) regardless of platform/version.
  */
 export function buildTonerReportCsv(impresoraRows: string[][], readings: Map<string, LatestReading>, stock: Map<string, number>): string {
 	const printers: PrinterInfo[] = impresoraRows.map((row) => ({
@@ -187,7 +189,5 @@ export function buildTonerReportCsv(impresoraRows: string[][], readings: Map<str
 		lines.push(csvRow([p.ip, p.ubicacion, p.modelo, p.noControl, p.tipo]));
 	}
 
-	// Leading UTF-8 BOM so Excel renders accented headers (Ubicación, etc.)
-	// correctly instead of as mojibake.
-	return `﻿${lines.join('\n')}`;
+	return lines.join('\n');
 }

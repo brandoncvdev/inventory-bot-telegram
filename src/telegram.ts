@@ -89,11 +89,35 @@ export async function editMessageText(
 }
 
 /**
+ * Encodes `text` as UTF-16LE with a leading BOM (FF FE). Chosen over plain
+ * UTF-8(+BOM) for sendDocument's CSV attachments because Excel/Numbers on
+ * some platforms/versions still mis-detect a UTF-8 BOM and render accented
+ * characters (á, é, ñ, ...) as mojibake, whereas a UTF-16 BOM is reliably
+ * auto-detected across Excel/Numbers regardless of platform or version --
+ * a long-standing, well-documented quirk, not something specific to this
+ * bot. charCodeAt already returns UTF-16 code units, so this is a direct
+ * byte-order write, no surrogate-pair handling needed.
+ */
+function encodeUtf16LeWithBom(text: string): Uint8Array {
+	const bytes = new Uint8Array(2 + text.length * 2);
+	bytes[0] = 0xff;
+	bytes[1] = 0xfe;
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		bytes[2 + i * 2] = code & 0xff;
+		bytes[2 + i * 2 + 1] = (code >> 8) & 0xff;
+	}
+	return bytes;
+}
+
+/**
  * Uploads a small in-memory file (e.g. a generated CSV report) as a
  * document. Unlike every other call in this file, sendDocument can't be
  * plain JSON -- Telegram's multipart upload requires an actual multipart/
  * form-data body, so this builds its own FormData/Blob instead of going
- * through callTelegramApi.
+ * through callTelegramApi. `content` is always UTF-16LE+BOM-encoded (see
+ * encodeUtf16LeWithBom) -- the only caller today is a CSV report meant to
+ * be opened in Excel/Numbers.
  */
 export async function sendDocument(
 	botToken: string,
@@ -105,7 +129,7 @@ export async function sendDocument(
 	const form = new FormData();
 	form.append('chat_id', String(chatId));
 	if (options?.caption) form.append('caption', options.caption);
-	form.append('document', new Blob([content], { type: options?.mimeType ?? 'text/csv' }), filename);
+	form.append('document', new Blob([encodeUtf16LeWithBom(content)], { type: options?.mimeType ?? 'text/csv' }), filename);
 
 	return fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, { method: 'POST', body: form });
 }

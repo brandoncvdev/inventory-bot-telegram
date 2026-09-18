@@ -159,10 +159,10 @@ describe('tonerReport.ts', () => {
 			expect(line).not.toContain('bajo%');
 		});
 
-		it('starts with a UTF-8 BOM so Excel renders accented headers correctly', () => {
+		it("returns plain text with no BOM -- encoding is sendDocument's job, not this function's", () => {
 			const csv = buildTonerReportCsv([], new Map(), new Map());
 
-			expect(csv.charCodeAt(0)).toBe(0xfeff);
+			expect(csv.charCodeAt(0)).not.toBe(0xfeff);
 			expect(csv).toContain('Ubicación');
 		});
 

@@ -236,6 +236,13 @@ export async function findAllStockUnits(accessToken: string, sheetId: string): P
 // this section (and the index.ts command that calls it) once run in
 // production and confirmed.
 
+// The real FECHA RECEPCION every one of these 16 units originally had (the
+// project owner's own pasted data) -- used as ULTIMA ACTUALIZACION below,
+// NOT the date this seed happens to run on. Using "today" instead would
+// silently discard the real capture date and make every row look like it
+// was touched on whatever day someone happened to run the command.
+const SEED_FECHA = '2026-09-14';
+
 const SEED_ORIGINAL_ROWS: { modelo: string; color: string; ip: string }[] = [
 	{ modelo: 'E73130', color: 'negro', ip: '172.16.1.72' },
 	{ modelo: 'E62555', color: 'negro', ip: '172.16.1.77' },
@@ -272,7 +279,11 @@ export type StockSeedResult = { status: 'already-seeded' } | { status: 'seeded';
  * the current 7-column shape (in which case it's a no-op, safe to call more
  * than once) -- it never reads or trusts whatever data rows are currently
  * there, since this seeds from the hardcoded original dataset above, not
- * from a transformation of live data.
+ * from a transformation of live data. Clears an explicit wide range
+ * (A1:Z1000, not just the bare sheet title) before writing -- the bare-title
+ * range this used on the first run left a stale column-G header ("IP USO")
+ * behind from an even earlier schema, so this is deliberately over-cleared
+ * rather than relying on that ambiguity again.
  */
 export async function seedStockPorImpresora(accessToken: string, sheetId: string): Promise<StockSeedResult> {
 	const range = encodeURIComponent(quoteSheetName(STOCK_SHEET_TITLE));
@@ -287,7 +298,6 @@ export async function seedStockPorImpresora(accessToken: string, sheetId: string
 	}
 
 	const byIp = new Map<string, StockSeedRow>();
-	const today = todayInMexicoCity();
 	for (const unit of SEED_ORIGINAL_ROWS) {
 		const seedRow = byIp.get(unit.ip) ?? { ip: unit.ip, modelo: unit.modelo, negro: 0, azul: 0, rosa: 0, amarillo: 0 };
 		seedRow[unit.color as 'negro' | 'azul' | 'rosa' | 'amarillo'] += 1;
@@ -295,7 +305,12 @@ export async function seedStockPorImpresora(accessToken: string, sheetId: string
 	}
 	const rows = [...byIp.values()];
 
-	const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}:clear`, {
+	// An explicit, generous A1:Z1000 range rather than the bare sheet-title
+	// range used previously (which left stale column-G content -- "IP USO",
+	// a header from an even earlier schema -- behind after clearing/rewriting
+	// this tab twice already). This leaves no ambiguity about what gets wiped.
+	const clearRange = `${quoteSheetName(STOCK_SHEET_TITLE)}!A1:Z1000`;
+	const clearRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(clearRange)}:clear`, {
 		method: 'POST',
 		headers: { Authorization: `Bearer ${accessToken}` },
 	});
@@ -321,7 +336,7 @@ export async function seedStockPorImpresora(accessToken: string, sheetId: string
 						r.azul ? String(r.azul) : '',
 						r.rosa ? String(r.rosa) : '',
 						r.amarillo ? String(r.amarillo) : '',
-						today,
+						SEED_FECHA,
 					]),
 				],
 			}),

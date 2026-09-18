@@ -245,12 +245,15 @@ describe('stock.ts', () => {
 
 			const [clearUrl] = fetchSpy.mock.calls[1];
 			expect(clearUrl).toContain(':clear');
+			expect(clearUrl).toContain(encodeURIComponent("'Stock de Consumibles'!A1:Z1000"));
 			const writeBody = JSON.parse((fetchSpy.mock.calls[2][1] as RequestInit).body as string);
 			expect(writeBody.values[0]).toEqual(HEADER);
 			expect(writeBody.values).toHaveLength(14); // header + 13 rows
-			// Blank cells (not "0") for colors a printer never had.
+			// Blank cells (not "0") for colors a printer never had, and the real
+			// original capture date (2026-09-14) -- not whatever day the seed
+			// happens to run on.
 			const row72 = writeBody.values.find((v: string[]) => v[0] === '172.16.1.72');
-			expect(row72).toEqual(['172.16.1.72', 'E73130', '1', '', '', '', expect.any(String)]);
+			expect(row72).toEqual(['172.16.1.72', 'E73130', '1', '', '', '', '2026-09-14']);
 		});
 
 		it('is a no-op (no write) when the tab already matches the new 7-column header', async () => {

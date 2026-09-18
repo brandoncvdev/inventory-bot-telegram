@@ -192,10 +192,8 @@ describe('stock.ts', () => {
 			expect(result).toEqual({ total: 0, hasAnyRecord: true });
 		});
 
-		it('returns the row\'s CANTIDAD as total when a row matches modelo+color', async () => {
-			fetchSpy.mockResolvedValue(
-				valuesResponse([HEADER, ['HP-2055', 'negro', '7', '2026-09-01'], ['HP-2055', 'azul', '2', '2026-09-01']]),
-			);
+		it("returns the row's CANTIDAD as total when a row matches modelo+color", async () => {
+			fetchSpy.mockResolvedValue(valuesResponse([HEADER, ['HP-2055', 'negro', '7', '2026-09-01'], ['HP-2055', 'azul', '2', '2026-09-01']]));
 
 			const result = await countAvailable(TOKEN, SHEET_ID, 'HP-2055', 'negro');
 
@@ -252,9 +250,7 @@ describe('stock.ts', () => {
 
 	describe('findAllStockUnits', () => {
 		it('returns every MODELO+COLOR row in the order stored', async () => {
-			fetchSpy.mockResolvedValue(
-				valuesResponse([HEADER, ['HP-2055', 'negro', '3', '2026-09-01'], ['HP-3055', 'azul', '1', '2026-09-02']]),
-			);
+			fetchSpy.mockResolvedValue(valuesResponse([HEADER, ['HP-2055', 'negro', '3', '2026-09-01'], ['HP-3055', 'azul', '1', '2026-09-02']]));
 
 			const rows = await findAllStockUnits(TOKEN, SHEET_ID);
 

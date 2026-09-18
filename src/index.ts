@@ -5,7 +5,7 @@ import { findInsertionIndex, isValidIpv4 } from './ip';
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
 import { findAllTonerReadings, findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
-import { addStockUnit, consumeStockUnit, countAvailable, findAllStockUnits } from './stock';
+import { addStock, consumeStock, countAvailable, findAllStockUnits, migrateStockPorModeloColor } from './stock';
 import { availableStockByModeloColor, buildTonerReportCsv, latestReadingByIp } from './tonerReport';
 import {
 	createCorrectivoReport,
@@ -13,7 +13,6 @@ import {
 	createTintaReport,
 	findAllReports,
 	findOpenReportsByIp,
-	getReporteRow,
 	recordCierre,
 	recordEntrega,
 	recordInicio,
@@ -906,12 +905,12 @@ function stockFollowUpKeyboard(colorId: string, ip: string): InlineKeyboardMarku
 
 /**
  * For each flagged (low) color, looks up Stock availability for the
- * printer's MODELO+color and -- only when at least one Stock row exists for
- * that combination at all (`hasAnyRecord`), regardless of how many are
- * currently disponible -- sends a follow-up message with "Pedir al
- * proveedor"/"Ya tengo stock" buttons. Stays silent when no Stock rows exist
- * for that MODELO+color at all: deliberate, so the feature doesn't create
- * noise before real Stock data has been populated for a given model.
+ * printer's MODELO+color and -- only when a Stock row exists for that
+ * combination at all (`hasAnyRecord`), regardless of its current CANTIDAD --
+ * sends a follow-up message with "Pedir al proveedor"/"Ya tengo stock"
+ * buttons. Stays silent when no Stock row exists for that MODELO+color at
+ * all: deliberate, so the feature doesn't create noise before real Stock
+ * data has been populated for a given model.
  *
  * Wrapped per-color in try/catch: this runs after the toner reading has
  * already been successfully recorded and confirmed, so a failure here (e.g.
@@ -931,11 +930,10 @@ async function sendLowStockFollowUps(
 
 	for (const colorId of flaggedColorIds) {
 		try {
-			const availability = await countAvailable(accessToken, env.SHEET_ID, modelo, colorId, ip);
+			const availability = await countAvailable(accessToken, env.SHEET_ID, modelo, colorId);
 			if (!availability.hasAnyRecord) continue;
 
-			const originText = availability.fromThisIp ? ` Incluye una unidad originada para esta impresora (${ip}).` : '';
-			const text = `Hay ${availability.total} unidad(es) disponible(s) de ${modelo} ${colorId} en Stock de Consumibles.${originText}`;
+			const text = `Hay ${availability.total} unidad(es) disponible(s) de ${modelo} ${colorId} en Stock de Consumibles.`;
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: stockFollowUpKeyboard(colorId, ip) });
 		} catch (err) {
 			console.error('Failed to build low-stock follow-up:', ip, colorId, err);
@@ -1037,13 +1035,10 @@ async function handleConfirmDelete(env: Env, userId: string, chatId: number, flo
 	return undefined;
 }
 
-// Adds one unit, originated for the resolved printer's IP (unlike the
-// automatic entrega-triggered addStockUnit call in handleConfirmReporte
-// below, this manual path now always knows the IP -- it's asked up front --
-// so it's worth recording for the same traceability countAvailable's
-// `fromThisIp` relies on, rather than leaving it blank). No confirm step:
-// tapping the color button is itself the confirmation, same "two-real-option
-// choice doesn't need a redundant confirm" reasoning as handleStockUsarTap.
+// Adds 1 unit to the (MODELO, COLOR) running count via addStock's upsert. No
+// confirm step: tapping the color button is itself the confirmation, same
+// "two-real-option choice doesn't need a redundant confirm" reasoning as
+// handleStockUsarTap.
 async function handleStockAgregarColorTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
@@ -1053,7 +1048,7 @@ async function handleStockAgregarColorTap(env: Env, callbackQuery: any, colorId:
 	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
 	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
 
-	await addStockUnit(accessToken, env.SHEET_ID, { modelo, color: colorId, ipOrigen: ip, fecha: todayInMexicoCity() });
+	await addStock(accessToken, env.SHEET_ID, { modelo, color: colorId, cantidad: 1, fecha: todayInMexicoCity() });
 	await logAction(accessToken, env.SHEET_ID, {
 		userId,
 		userLabel,
@@ -1099,11 +1094,6 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 	}
 
 	if (flow.reporteStage === 'entrega') {
-		// Before advancing ESTADO, read back the # REPORTE PROVEEDOR written
-		// during the earlier (separate) levantamiento flow session -- it's not
-		// carried in this FlowState, since that was a different flow entirely.
-		const beforeEntrega = await getReporteRow(accessToken, env.SHEET_ID, rowNumber);
-		const numeroReporteProveedor = beforeEntrega?.row[7] ?? '';
 		const fechaEntrega = flow.value!;
 
 		await recordEntrega(accessToken, env.SHEET_ID, rowNumber, { fecha: fechaEntrega });
@@ -1116,18 +1106,11 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 			detail: `Entrega ${color}: ${fechaEntrega}`,
 		});
 
-		// Close the loop back into Stock: one new disponible unit, originated for
-		// this printer/report.
+		// Close the loop back into Stock: +1 to the (MODELO, COLOR) running count.
 		const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
 		const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
 		const direccion = printerFound?.row[DIRECCION_FIELD_INDEX] ?? '';
-		await addStockUnit(accessToken, env.SHEET_ID, {
-			modelo,
-			color,
-			ipOrigen: ip,
-			numeroReporteProveedor,
-			fecha: fechaEntrega,
-		});
+		await addStock(accessToken, env.SHEET_ID, { modelo, color, cantidad: 1, fecha: fechaEntrega });
 
 		await clearFlow(env.FLOW_KV, userId);
 
@@ -1404,19 +1387,19 @@ async function handleListar(env: Env, chatId: number, domain: DomainConfig) {
 }
 
 function stockLineLabel(row: string[]): string {
-	const [fecha, modelo, color, ipOrigen, , estado] = row;
-	const origin = ipOrigen ? ` (origen ${ipOrigen})` : '';
-	return `${fecha} — ${modelo} ${color} — ${estado}${origin}`;
+	const [modelo, color, cantidad, ultimaActualizacion] = row;
+	return `${modelo} ${color} — ${cantidad} — ${ultimaActualizacion}`;
 }
 
-// Stock's Listar mirrors buildTonerListarPage's shape but lists every unit
-// (no per-printer filter, it's a ledger view) -- same 10/page + ⏮◀▶⏭ +
-// menuButtonRow() shape, plain text lines since there's no per-unit detail
-// screen to tap into.
+// Stock's Listar mirrors buildTonerListarPage's shape -- same 10/page +
+// ⏮◀▶⏭ + menuButtonRow() shape, plain text lines since there's no per-row
+// detail screen to tap into. One row per MODELO+COLOR now (a snapshot, not a
+// ledger), so "most recent" means most recently *changed* -- sort by ULTIMA
+// ACTUALIZACION descending rather than assuming append order.
 async function buildStockListarPage(env: Env, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const chronological = await findAllStockUnits(accessToken, env.SHEET_ID);
-	const mostRecentFirst = [...chronological].reverse();
+	const allRows = await findAllStockUnits(accessToken, env.SHEET_ID);
+	const mostRecentFirst = [...allRows].sort((a, b) => (b[3] ?? '').localeCompare(a[3] ?? ''));
 
 	const totalPages = Math.max(1, Math.ceil(mostRecentFirst.length / PAGE_SIZE));
 	const currentPage = Math.min(Math.max(page, 1), totalPages);
@@ -2098,12 +2081,12 @@ async function handleBorrarPrompt(env: Env, callbackQuery: any, domain: DomainCo
 	});
 }
 
-// The two buttons on a low-stock follow-up message (sendLowStockFollowUps
-// above) already double as the decision step -- no separate Confirmar/
-// Cancelar needed, per this project's convention that a two-real-option
-// choice doesn't need a redundant confirm. Both re-check editor+ here, same
-// defense-in-depth reasoning as every other confirm-adjacent callback in
-// this file.
+// "Pedir al proveedor" tapping this button IS the decision -- it only opens
+// a tinta report, non-destructive and easy to correct later, so no separate
+// Confirmar/Cancelar is needed here (unlike "Ya tengo stock" below, which
+// deducts real stock and does show its own confirm step). Re-checks editor+
+// here, same defense-in-depth reasoning as every other confirm-adjacent
+// callback in this file.
 async function handleStockPedirTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
@@ -2133,7 +2116,31 @@ async function handleStockPedirTap(env: Env, callbackQuery: any, colorId: string
 	});
 }
 
+// First tap on "Ya tengo stock, no hace falta pedir": shows a Confirmar/
+// Cancelar step rather than consuming immediately -- this used to consume on
+// the spot with no way to back out, which bit the project owner in practice
+// (a tap they weren't ready to commit to silently deducted stock). No
+// FlowState needed: colorId+ip travel in the Confirmar button's own
+// callback_data (kind 'sc'), same stateless shape as sp/su themselves; ❌
+// Cancelar reuses the generic 'x' kind (handleCancelFlow already tolerates
+// "no active FlowState" fine, replying a plain "Cancelado.").
 async function handleStockUsarTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
+	const chatId = callbackQuery.message.chat.id;
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Confirmas que ya tienes stock de ${modelo} ${colorId}? Se restará 1 del stock.`, {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['sc', colorId, ip])), button('❌ Cancelar', encodeCb(['x']))]]),
+	});
+}
+
+// Confirmar tap from handleStockUsarTap's screen above: the actual
+// consumeStock write happens only here. Re-resolves modelo fresh (D5: never
+// trust anything cached across the request boundary that separated the first
+// tap from this one) right before the real write.
+async function handleStockUsarConfirmTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
 	const userLabel = userLabelFor(callbackQuery.from);
@@ -2142,16 +2149,11 @@ async function handleStockUsarTap(env: Env, callbackQuery: any, colorId: string,
 	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
 	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
 
-	// Checked *before* consuming so the confirmation text can say whether the
-	// consumed unit was the one originated for this printer -- consumeStockUnit
-	// itself already prioritizes that same row internally.
-	const availabilityBefore = await countAvailable(accessToken, env.SHEET_ID, modelo, colorId, ip);
-	const originatedForThisPrinter = Boolean(availabilityBefore.fromThisIp);
-
-	const consumed = await consumeStockUnit(accessToken, env.SHEET_ID, modelo, colorId, ip);
+	const consumed = await consumeStock(accessToken, env.SHEET_ID, modelo, colorId);
 	if (!consumed) {
 		// A race since the follow-up message was sent (someone else consumed it
-		// first) -- tell the user clearly rather than silently "succeeding".
+		// first, or it was already at 0) -- tell the user clearly rather than
+		// silently "succeeding".
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No había stock disponible de ${modelo} ${colorId} al confirmar. No desconté nada.`, {
 			reply_markup: keyboard([menuButtonRow()]),
 		});
@@ -2167,8 +2169,7 @@ async function handleStockUsarTap(env: Env, callbackQuery: any, colorId: string,
 		detail: `Consumida 1 unidad de ${modelo} ${colorId}`,
 	});
 
-	const originText = originatedForThisPrinter ? ' (la unidad originada para esta impresora)' : '';
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Usé una unidad de stock de ${modelo} ${colorId}${originText} para ${ip}.`, {
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Usé una unidad de stock de ${modelo} ${colorId} para ${ip}.`, {
 		reply_markup: keyboard([menuButtonRow()]),
 	});
 }
@@ -2336,6 +2337,12 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 				alert = insufficientRoleAlert();
 			} else {
 				await handleStockUsarTap(env, callbackQuery, letter, rest[0]);
+			}
+		} else if (kind === 'sc' && letter && rest[0]) {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleStockUsarConfirmTap(env, callbackQuery, letter, rest[0]);
 			}
 		} else if (kind === 'tc') {
 			if (!hasRole(role, ACTION_ROLE.crear)) {
@@ -2548,6 +2555,42 @@ export default {
 						chatId,
 						`Escribí ${writtenCount} lectura(s) de tóner.${failedCount > 0 ? ` Fallaron ${failedCount}.` : ''}`,
 					);
+				}
+			} else if (command === '/admin_migrate_stock_por_modelo') {
+				// TEMPORARY: one-time data migration. Moves "Stock de Consumibles"
+				// from the old per-physical-unit ledger (FECHA RECEPCION, MODELO,
+				// COLOR, IP ORIGEN, # REPORTE PROVEEDOR, ESTADO, IP USO, FECHA USO) to
+				// the new per-MODELO+COLOR snapshot (MODELO, COLOR, CANTIDAD, ULTIMA
+				// ACTUALIZACION). Idempotent: safe to run more than once (a no-op
+				// once already migrated). Remove this branch once run in production
+				// and confirmed. See migrateStockPorModeloColor's doc comment for the
+				// exact aggregation rules.
+				if (!hasRole(role, 'admin')) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				} else {
+					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+					const result = await migrateStockPorModeloColor(accessToken, env.SHEET_ID);
+
+					if (result.status === 'already-migrated') {
+						await sendMessage(
+							env.TELEGRAM_BOT_TOKEN,
+							chatId,
+							'"Stock de Consumibles" ya está en el formato nuevo (MODELO, COLOR, CANTIDAD, ULTIMA ACTUALIZACION). No hice ningún cambio.',
+						);
+					} else if (result.status === 'unrecognized-header') {
+						await sendMessage(
+							env.TELEGRAM_BOT_TOKEN,
+							chatId,
+							`No reconozco el encabezado actual de "Stock de Consumibles": ${JSON.stringify(result.header)}. No hice ningún cambio -- revísalo a mano.`,
+						);
+					} else {
+						const totalUnidades = result.groups.reduce((sum, g) => sum + g.cantidad, 0);
+						const lines = [
+							`Migré "Stock de Consumibles" al formato nuevo: ${result.groups.length} combinación(es) MODELO+COLOR, ${totalUnidades} unidad(es) en total.`,
+							...result.groups.map((g) => `• ${g.modelo} ${g.color}: ${g.cantidad} (últ. actualización ${g.ultimaActualizacion})`),
+						];
+						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'));
+					}
 				}
 			} else if (command === '/nt') {
 				await handleTonerCrearPrompt(env, userId, chatId, role);

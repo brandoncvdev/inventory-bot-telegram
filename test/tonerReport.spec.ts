@@ -36,12 +36,10 @@ describe('tonerReport.ts', () => {
 	});
 
 	describe('availableStockByModeloColor', () => {
-		it('counts only "disponible" units, grouped by modelo+color', () => {
+		it('builds a modelo+color -> CANTIDAD map directly from the new one-row-per-combination shape', () => {
 			const rows = [
-				['2026-08-01', 'HP-2055', 'negro', '', '', 'disponible'],
-				['2026-08-01', 'HP-2055', 'negro', '', '', 'disponible'],
-				['2026-08-01', 'HP-2055', 'negro', '', '', 'usado'],
-				['2026-08-01', 'HP-2055', 'azul', '', '', 'disponible'],
+				['HP-2055', 'negro', '2', '2026-08-01'],
+				['HP-2055', 'azul', '1', '2026-08-01'],
 			];
 
 			const map = availableStockByModeloColor(rows);
@@ -52,6 +50,15 @@ describe('tonerReport.ts', () => {
 
 		it('returns an empty map for no stock rows', () => {
 			expect(availableStockByModeloColor([]).size).toBe(0);
+		});
+
+		it('last row wins if two rows somehow share the same modelo+color key (defensive, never throws)', () => {
+			const rows = [
+				['HP-2055', 'negro', '2', '2026-08-01'],
+				['HP-2055', 'negro', '5', '2026-08-02'],
+			];
+
+			expect(availableStockByModeloColor(rows).get('HP-2055|negro')).toBe(5);
 		});
 	});
 
@@ -139,7 +146,7 @@ describe('tonerReport.ts', () => {
 		it("includes the stock count for the printer's modelo+color next to its level", () => {
 			const printers = [printerRow({ ip: '10.0.0.1', modelo: 'HP-2055' })];
 			const readings = latestReadingByIp([['2026-09-01', '10.0.0.1', '15', '', '', '']]);
-			const stock = availableStockByModeloColor([['2026-09-01', 'HP-2055', 'negro', '', '', 'disponible']]);
+			const stock = availableStockByModeloColor([['HP-2055', 'negro', '1', '2026-09-01']]);
 
 			const csv = buildTonerReportCsv(printers, readings, stock);
 			const line = csv.split('\n').find((l) => l.includes('10.0.0.1'))!;

@@ -36,19 +36,20 @@ export function latestReadingByIp(allReadings: string[][]): Map<string, LatestRe
 }
 
 /**
- * Reduces the "Stock de Consumibles" ledger down to a count of `disponible`
- * units per MODELO+COLOR -- same aggregation stock.ts's countAvailable does
- * per call, computed once here for every combination the report needs
- * instead of once per printer/channel (which would mean a separate
- * fetchRows per printer -- see index.ts's handleTonerReporte).
+ * Builds a MODELO+COLOR -> CANTIDAD map directly from "Stock de Consumibles"
+ * -- each row already IS one MODELO+COLOR combination with its own CANTIDAD
+ * now (no more per-unit ESTADO to count), computed once here for every
+ * combination the report needs instead of once per printer/channel (which
+ * would mean a separate fetchRows per printer -- see index.ts's
+ * handleTonerReporte). Defensive against two rows somehow sharing the same
+ * key (shouldn't happen with addStock's upsert, but never throw): last one wins.
  */
 export function availableStockByModeloColor(allStockUnits: string[][]): Map<string, number> {
 	const counts = new Map<string, number>();
 	for (const row of allStockUnits) {
-		const [, modelo, color, , , estado] = row;
-		if (estado !== 'disponible') continue;
+		const [modelo, color, cantidad] = row;
 		const key = `${modelo}|${color}`;
-		counts.set(key, (counts.get(key) ?? 0) + 1);
+		counts.set(key, Number(cantidad));
 	}
 	return counts;
 }

@@ -1,17 +1,34 @@
 import { getGoogleAccessToken } from './google-auth';
+import { deleteRow, ensureHeader, fetchRows, findRowByKey, insertRow, updateCells, type CellUpdate, type FoundRow } from './sheets';
 import {
-	deleteRow,
-	ensureHeader,
-	fetchRows,
-	findRowByKey,
-	findRowsByField,
-	insertRow,
-	updateCells,
-	type CellUpdate,
-	type FoundRow,
-} from './sheets';
-import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig } from './domains';
+	aliasFor,
+	DOMAINS,
+	domainByLetter,
+	keyIndexOf,
+	keyOf,
+	resolveAlias,
+	type ActionId,
+	type DomainConfig,
+	type DomainId,
+} from './domains';
 import { findInsertionIndex, isValidIpv4 } from './ip';
+import { hasRole, parseUserRoles, type Role } from './roles';
+import { logAction } from './audit';
+import { findAllTonerReadings, findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
+import { addStock, consumeStock, countAvailable, findAllStockUnits, seedStockPorImpresora } from './stock';
+import { buildTonerReportCsv, latestReadingByIp, stockByIp } from './tonerReport';
+import {
+	createCorrectivoReport,
+	createLimpiezaReport,
+	createTintaReport,
+	findAllReports,
+	findOpenReportsByIp,
+	recordCierre,
+	recordEntrega,
+	recordInicio,
+	recordLevantamiento,
+	type FoundReporteRow,
+} from './reportes';
 import {
 	answerCallbackQuery,
 	button,
@@ -19,7 +36,9 @@ import {
 	editMessageText,
 	encodeCb,
 	keyboard,
+	sendDocument,
 	sendMessage,
+	type InlineKeyboardButton,
 	type InlineKeyboardMarkup,
 } from './telegram';
 import { clearFlow, getFlow, putFlow, type FlowKind, type FlowState } from './state';
@@ -35,13 +54,22 @@ export interface Env {
 }
 
 const DEPRECATION_NOTICE = 'Ese comando ya no existe. Usa /ce <no-control> o abre /menu.';
+// Two distinct denial messages, never conflated: NOT_ALLOWED is for a user id
+// that isn't in ALLOWED_USER_IDS at all (or was dropped for an unrecognized
+// role -- same fail-closed outcome, see roles.ts); INSUFFICIENT_ROLE is for a
+// registered user whose role is too low for the specific action attempted.
 const NOT_ALLOWED = 'No tienes permiso para usar este bot.';
+const INSUFFICIENT_ROLE = 'No tienes permiso para esa acción.';
 const GENERIC_ERROR = 'Ocurrió un error procesando tu solicitud.';
 const EDIT_EXPIRED = 'La edición expiró, vuelve a empezar.';
 const PAGE_SIZE = 10;
 const FLOW_TTL_MS = 5 * 60 * 1000;
 
 type Alert = { text: string; show_alert: true } | undefined;
+
+function insufficientRoleAlert(): Alert {
+	return { text: INSUFFICIENT_ROLE, show_alert: true };
+}
 
 const ACTION_LABELS: Record<ActionId, string> = {
 	consultar: 'Consultar',
@@ -50,7 +78,115 @@ const ACTION_LABELS: Record<ActionId, string> = {
 	crear: 'Crear',
 };
 
+// Permission matrix (single source of truth, referenced everywhere a gated
+// action is dispatched): viewer can consultar/listar; editor additionally
+// gets editar/crear. Borrar has no ActionId (it's never a top-level menu
+// action) and is gated directly against 'admin' at its two call sites below.
+const ACTION_ROLE: Record<ActionId, Role> = {
+	consultar: 'viewer',
+	listar: 'viewer',
+	editar: 'editor',
+	crear: 'editor',
+};
+
 const MENU_PROMPT = 'Elige un tipo de registro:';
+
+// Lecturas de Tóner is deliberately NOT a DomainConfig (see the big comment
+// on the handlers below) -- 't' ("tóner") is its callback-data/alias letter,
+// chosen and wired by hand alongside DOMAINS rather than inside it.
+const TONER_LETTER = 't';
+const TONER_LABEL = 'Lecturas de Tóner';
+const TONER_CREAR_IP_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora:';
+const TONER_LISTAR_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora para ver su historial:';
+const TONER_INVALID_VALUE = 'Valor inválido. Escribe';
+const LOW_TONER_THRESHOLD = 20;
+const TONER_SEED_CAPTURADO_POR = 'Migración inicial';
+
+// Reportes and Stock de Consumibles are, like Lecturas de Tóner, hand-rolled
+// rather than a DomainConfig (their own menu entries, own action selectors,
+// own aliases -- see the toner section above for the established shape).
+// Letters chosen to avoid colliding with DOMAINS' e/s/i/f and toner's t:
+// 'r' for Reportes (free), 'k' for Stock ("stocK" -- 's' was already taken by
+// Servidor).
+const REPORTES_LETTER = 'r';
+const REPORTES_LABEL = 'Reportes';
+const STOCK_LETTER = 'k';
+const STOCK_LABEL = 'Stock de Consumibles';
+
+const REPORTES_ACTUALIZAR_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora para actualizar su reporte:';
+// "Actualizar" isn't one of the 4 ACTIONS (consultar/editar/listar/crear), so
+// it has no entry in domains.ts's ACTION_LETTERS -- 'u' is introduced here
+// purely for this hand-rolled slash command, same spirit as toner's /nt /lt.
+const REPORTE_LEVANTAMIENTO_PROMPT = 'Escribe el # de reporte del proveedor:';
+// Levantamiento's FECHA is never asked -- it always defaults to today
+// (todayInMexicoCity()), the same "keep it simple" convention already used
+// everywhere else an autoStamp date is written (ip-libre, servidor): one
+// thing to type, not two, and nobody has ever needed to backdate a
+// levantamiento in practice. Entrega's date IS asked below, since it's
+// hand-written on the physical box and may legitimately be typed the day
+// after the box was actually received.
+const REPORTE_ENTREGA_PROMPT = 'Escribe la fecha de entrega (YYYY-MM-DD):';
+const REPORTE_ENTREGA_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+// limpieza/correctivo's "Actualizar reporte" prompts -- inicio/cierre mirror
+// tinta's levantamiento/entrega shape above, reusing REPORTE_ENTREGA_DATE_PATTERN's
+// validation convention for both. Only sent when the user taps "Escribir otra
+// fecha" on the date-decision screen (reporteFechaKeyboard) -- "Usar hoy"
+// skips typing entirely by feeding todayInMexicoCity() through the same reply
+// handler, per live-testing feedback that the common case never needs typing.
+const REPORTE_INICIO_PROMPT = 'Escribe la fecha de inicio (visita del técnico) en YYYY-MM-DD:';
+const REPORTE_CIERRE_FECHA_PROMPT = 'Escribe la fecha de cierre en formato YYYY-MM-DD:';
+// Observaciones is its own step now (previously typed on the same line as the
+// fecha de cierre) -- always asked, "-" is how you opt out of it.
+const REPORTE_CIERRE_OBSERVACIONES_PROMPT = 'Escribe observaciones sobre lo resuelto. Si no quieres agregar, escribe "-":';
+
+// Reportes' Crear flow reuses TONER_CREAR_IP_PROMPT's exact text (defined above) --
+// it's the same "resolve this printer" question, no need for a second near-identical
+// string. The correctivo motivo's free-text detail prompt is its own, since
+// nothing else in the file asks this.
+const REPORTE_CORRECTIVO_DETALLE_PROMPT = 'Escribe brevemente qué se va a revisar/reparar:';
+// # de reporte is typed by hand (there's no external system generating it) --
+// asked last for both limpieza/correctivo motivos, right before Confirmar/Cancelar.
+const REPORTE_NUMERO_PROMPT = 'Escribe el # de reporte:';
+
+// Agregar stock asks only for the printer identifier -- MODELO is resolved
+// from its Impresora row (same as everywhere else it's needed), never typed.
+// Cartridge color is then picked via buttons, filtered to the printer's TIPO,
+// so there's no free-text MODELO/COLOR/CANTIDAD to get wrong.
+
+// TEMPORARY: real historical readings from the user's legacy spreadsheet
+// (reviewed and approved for this one-time migration), consumed only by
+// /admin_seed_lecturas_toner. Remove alongside that command once the
+// migration is confirmed done. Already correctly split negro-only vs
+// full-color by construction -- no TIPO re-derivation needed here.
+const LECTURAS_TONER_SEED: { ip: string; negro: number; azul?: number; rosa?: number; amarillo?: number; fecha: string }[] = [
+	{ ip: '172.16.1.099', negro: 80, fecha: '2026-09-01' },
+	{ ip: '172.16.1.077', negro: 20, fecha: '2026-09-01' },
+	{ ip: '172.16.1.072', negro: 10, fecha: '2026-09-01' },
+	{ ip: '172.16.1.176', negro: 90, fecha: '2026-09-01' },
+	{ ip: '172.16.1.186', negro: 20, fecha: '2026-09-01' },
+	{ ip: '172.16.1.161', negro: 100, fecha: '2026-09-01' },
+	{ ip: '172.16.1.219', negro: 90, fecha: '2026-09-01' },
+	{ ip: '172.16.1.095', negro: 50, fecha: '2026-09-01' },
+	{ ip: '172.16.1.088', negro: 60, fecha: '2026-09-01' },
+	{ ip: '172.16.1.200', negro: 60, fecha: '2026-09-01' },
+	{ ip: '172.16.1.210', negro: 70, fecha: '2026-09-01' },
+	{ ip: '172.16.1.215', negro: 10, fecha: '2026-09-01' },
+	{ ip: '172.16.1.222', negro: 70, fecha: '2026-09-01' },
+	{ ip: '172.16.1.060', negro: 80, fecha: '2026-09-01' },
+	{ ip: '172.16.1.061', negro: 100, fecha: '2026-09-01' },
+	{ ip: '172.16.1.169', negro: 20, fecha: '2026-09-01' },
+	{ ip: '172.16.1.201', negro: 70, fecha: '2026-09-01' },
+	{ ip: '172.16.1.202', negro: 20, fecha: '2026-09-07' },
+	{ ip: '172.16.1.223', negro: 100, fecha: '2026-09-01' },
+	{ ip: '172.16.1.028', negro: 92, azul: 32, rosa: 27, amarillo: 93, fecha: '2026-08-10' },
+	{ ip: '172.16.1.086', negro: 96, azul: 37, rosa: 87, amarillo: 91, fecha: '2026-08-10' },
+	{ ip: '172.16.1.218', negro: 90, azul: 30, rosa: 30, amarillo: 75, fecha: '2026-08-10' },
+	{ ip: '172.16.1.203', negro: 47, azul: 79, rosa: 1, amarillo: 83, fecha: '2026-08-10' },
+	{ ip: '172.16.1.044', negro: 91, azul: 91, rosa: 99, amarillo: 93, fecha: '2026-08-10' },
+	{ ip: '172.16.1.170', negro: 10, azul: 90, rosa: 80, amarillo: 75, fecha: '2026-08-10' },
+	{ ip: '172.16.1.220', negro: 15, azul: 80, rosa: 99, amarillo: 55, fecha: '2026-08-10' },
+];
 
 function chunk<T>(items: T[], size: number): T[][] {
 	const rows: T[][] = [];
@@ -59,8 +195,47 @@ function chunk<T>(items: T[], size: number): T[][] {
 }
 
 function domainMenuKeyboard(): InlineKeyboardMarkup {
-	const buttons = Object.values(DOMAINS).map((d) => button(d.label, encodeCb(['d', d.letter])));
+	const buttons = [
+		...Object.values(DOMAINS).map((d) => button(d.label, encodeCb(['d', d.letter]))),
+		button(TONER_LABEL, encodeCb(['d', TONER_LETTER])),
+		button(REPORTES_LABEL, encodeCb(['d', REPORTES_LETTER])),
+		button(STOCK_LABEL, encodeCb(['d', STOCK_LETTER])),
+	];
 	return keyboard(chunk(buttons, 2));
+}
+
+// Lecturas de Tóner's own action selector, hand-rolled the same way
+// actionMenuKeyboard is for a real DomainConfig (role-filtered Listar/Crear,
+// chunked 2 per row, Menú row appended) since it isn't one.
+function tonerActionMenuKeyboard(role: Role): InlineKeyboardMarkup {
+	const buttons: InlineKeyboardButton[] = [];
+	if (hasRole(role, ACTION_ROLE.listar)) buttons.push(button('Listar', encodeCb(['tl'])));
+	if (hasRole(role, ACTION_ROLE.crear)) buttons.push(button('Crear', encodeCb(['tc'])));
+	if (hasRole(role, ACTION_ROLE.listar)) buttons.push(button('📊 Informe', encodeCb(['ti'])));
+	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
+}
+
+// Reportes' own action selector -- same hand-rolled shape as toner's, above.
+// "Listar reportes" needs no input (global listing, unlike toner's per-IP
+// history) so it's kind 'rl', not a force_reply prompt. "Actualizar reporte"
+// is editor+ (it's edit/write-shaped, not create-shaped), gated the same way
+// consultar/editar/listar/crear are via ACTION_ROLE.
+function reportesActionMenuKeyboard(role: Role): InlineKeyboardMarkup {
+	const buttons: InlineKeyboardButton[] = [];
+	if (hasRole(role, ACTION_ROLE.listar)) buttons.push(button('Listar reportes', encodeCb(['rl'])));
+	if (hasRole(role, ACTION_ROLE.editar)) buttons.push(button('Actualizar reporte', encodeCb(['ru'])));
+	if (hasRole(role, ACTION_ROLE.crear)) buttons.push(button('Crear reporte', encodeCb(['rn'])));
+	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
+}
+
+// Stock de Consumibles' own action selector, same shape. "Agregar stock" is
+// editor+, gated via ACTION_ROLE.crear since it's a create-shaped action
+// (manually seeding pre-existing inventory).
+function stockActionMenuKeyboard(role: Role): InlineKeyboardMarkup {
+	const buttons: InlineKeyboardButton[] = [];
+	if (hasRole(role, ACTION_ROLE.listar)) buttons.push(button('Listar', encodeCb(['kl'])));
+	if (hasRole(role, ACTION_ROLE.crear)) buttons.push(button('Agregar stock', encodeCb(['kg'])));
+	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
 }
 
 // Appended to end states (a card, a list, a not-found reply) so the user can
@@ -75,8 +250,13 @@ function isCancelWord(text: string): boolean {
 	return text.trim().toLowerCase() === CANCEL_WORD;
 }
 
-function actionMenuKeyboard(domain: DomainConfig): InlineKeyboardMarkup {
-	const buttons = domain.actions.map((action) => button(ACTION_LABELS[action], encodeCb(['a', aliasFor(action, domain.id)])));
+// Hide what the caller's role can't use rather than showing then erroring:
+// only render a button for an action this role is allowed to perform. Borrar
+// is never a top-level menu action for any domain (unchanged), so it never
+// appears here regardless of role.
+function actionMenuKeyboard(domain: DomainConfig, role: Role): InlineKeyboardMarkup {
+	const visibleActions = domain.actions.filter((action) => hasRole(role, ACTION_ROLE[action]));
+	const buttons = visibleActions.map((action) => button(ACTION_LABELS[action], encodeCb(['a', aliasFor(action, domain.id)])));
 	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
 }
 
@@ -86,8 +266,19 @@ function actionMenuKeyboard(domain: DomainConfig): InlineKeyboardMarkup {
 // bot asks, the user just types the number, no /ce required. Telegram's
 // editMessageText can't attach a ForceReply (only inline keyboards), so this
 // sends a fresh message rather than editing the menu in place.
+// Spelled out explicitly per domain (not a generic "escribe la clave") so the
+// prompt itself sets correct expectations -- confusion like typing a name or
+// a control number where only an exact key used to work came from prompts
+// that didn't say what else was accepted.
+const CONSULTAR_HINT: Record<DomainId, string> = {
+	equipo: 'el número de control o el nombre de usuario',
+	servidor: 'la IP o el último octeto',
+	impresora: 'la IP, el último octeto, o el # de control',
+	'ip-libre': 'la IP',
+};
+
 function consultarPromptText(domain: DomainConfig): string {
-	return `Escribe el número de control de ${domain.label.toLowerCase()}:`;
+	return `Escribe ${CONSULTAR_HINT[domain.id]}:`;
 }
 
 const CONSULTAR_PROMPT_DOMAIN: Record<string, DomainConfig> = Object.fromEntries(
@@ -104,66 +295,141 @@ function notFoundText(domain: DomainConfig, key: string): string {
 	return `No encontré ${domain.label.toLowerCase()} con clave "${key}".`;
 }
 
-async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig, found: FoundRow) {
-	const key = found.row[0];
-	const text = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, {
-		reply_markup: keyboard([[button('✏️ Editar', encodeCb(['v', domain.letter, key]))], menuButtonRow()]),
-	});
+async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig, found: FoundRow, role: Role, prefix?: string) {
+	const key = keyOf(domain, found.row);
+	const fields = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
+	const text = prefix ? `${prefix}\n\n${fields}` : fields;
+	// Only offer the Editar shortcut to a role that could actually use it.
+	const rows = hasRole(role, ACTION_ROLE.editar)
+		? [[button('✏️ Editar', encodeCb(['v', domain.letter, key]))], menuButtonRow()]
+		: [menuButtonRow()];
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: keyboard(rows) });
 }
 
-async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, key: string | undefined) {
+/** Splits a consultar query into 1+ identifiers -- comma-separated only (e.g.
+ * "EQ-01, EQ-05"), so a batch of many equipos/servidores/impresoras can be
+ * looked up in one message without caring whether each one is a name, an
+ * IP/octeto, or a # de control. Whitespace alone does NOT split: a name
+ * search is often multiple words ("Juan Pérez"), so treating any space as a
+ * separator would silently break it into two bogus single-word searches. A
+ * single token (the common case, comma or not) is unaffected -- see
+ * handleConsultar's early-return for keys.length <= 1. */
+function splitConsultarKeys(key: string): string[] {
+	return key
+		.split(',')
+		.map((k) => k.trim())
+		.filter(Boolean);
+}
+
+async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, key: string | undefined, role: Role) {
 	if (!key) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Uso: ${aliasFor('consultar', domain.id)} <clave>.`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Uso: ${aliasFor('consultar', domain.id)} <clave>.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 		return;
 	}
 
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, key);
+	const keys = splitConsultarKeys(key);
 
-	if (found) {
-		await sendConsultarCard(env, chatId, domain, found);
-		return;
-	}
+	if (keys.length <= 1) {
+		const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, domain, key);
 
-	if (domain.searchField) {
-		const matches = await findRowsByField(accessToken, env.SHEET_ID, domain, domain.searchField, key);
-
-		if (matches.length === 1) {
-			await sendConsultarCard(env, chatId, domain, matches[0]);
+		if (resolution.kind === 'found') {
+			await sendConsultarCard(env, chatId, domain, resolution.row, role);
 			return;
 		}
 
-		if (matches.length > 1) {
-			const rows = matches.map(({ row }) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, row[0]]))]);
-			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Encontré ${matches.length} coincidencias para "${key}":`, {
-				reply_markup: keyboard([...rows, menuButtonRow()]),
+		if (resolution.kind === 'ambiguous') {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Encontré ${resolution.matches.length} coincidencias para "${key}":`, {
+				reply_markup: ambiguousMatchesKeyboard(domain, resolution.matches),
 			});
 			return;
 		}
-	}
 
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
-}
-
-async function handleEditar(env: Env, chatId: number, domain: DomainConfig, parts: string[]) {
-	const key = parts[1];
-
-	if (!key) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Uso: ${aliasFor('editar', domain.id)} <clave>.`);
-		return;
-	}
-
-	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, key);
-
-	if (!found) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
 		return;
 	}
 
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué campo de ${key} quieres editar?`, {
-		reply_markup: fieldPickKeyboard(domain, key),
+	// 2+ keys: one fetchRows instead of one per key, then the exact same
+	// tiered matching (matchIdentifier) run against that same snapshot for
+	// each key -- results are unioned (deduplicated by row key) rather than
+	// shown one reply per key, same "similar a la actual" shape the user
+	// asked for as today's single-key ambiguous list.
+	const { rows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+	const withRowNumbers = rows.map((row, index) => ({ rowNumber: index + 2, row }));
+
+	const notFoundKeys: string[] = [];
+	const seenKeys = new Set<string>();
+	const matchedRows: FoundRow[] = [];
+	for (const k of keys) {
+		const resolution = matchIdentifier(domain, withRowNumbers, k);
+		if (resolution.kind === 'not-found') {
+			notFoundKeys.push(k);
+			continue;
+		}
+		const found = resolution.kind === 'found' ? [resolution.row] : resolution.matches;
+		for (const f of found) {
+			const rowKey = keyOf(domain, f.row);
+			if (seenKeys.has(rowKey)) continue;
+			seenKeys.add(rowKey);
+			matchedRows.push(f);
+		}
+	}
+
+	const notFoundLine = notFoundKeys.length > 0 ? `No encontré ${domain.label.toLowerCase()} con: ${notFoundKeys.join(', ')}.` : '';
+
+	if (matchedRows.length === 0) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+
+	if (matchedRows.length === 1) {
+		await sendConsultarCard(env, chatId, domain, matchedRows[0], role, notFoundLine || undefined);
+		return;
+	}
+
+	const header = `${notFoundLine ? `${notFoundLine}\n` : ''}Encontré ${matchedRows.length} coincidencias para "${key}":`;
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, header, { reply_markup: ambiguousMatchesKeyboard(domain, matchedRows) });
+}
+
+async function handleEditar(env: Env, chatId: number, domain: DomainConfig, parts: string[], role: Role) {
+	if (!hasRole(role, ACTION_ROLE.editar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const key = parts[1];
+
+	if (!key) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Uso: ${aliasFor('editar', domain.id)} <clave>.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, domain, key);
+
+	if (resolution.kind === 'not-found') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+
+	if (resolution.kind === 'ambiguous') {
+		// Land on the same pick list consultar uses rather than a dedicated
+		// edit-picker: the user taps the right record's consultar card, then
+		// its own Editar button. Ambiguity is rare (2+ exact/name matches),
+		// so this one extra tap beats building a second callback path.
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Encontré ${resolution.matches.length} coincidencias para "${key}", elige una:`, {
+			reply_markup: ambiguousMatchesKeyboard(domain, resolution.matches),
+		});
+		return;
+	}
+
+	const realKey = keyOf(domain, resolution.row.row);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué campo de ${realKey} quieres editar?`, {
+		reply_markup: fieldPickKeyboard(domain, realKey),
 	});
 }
 
@@ -176,6 +442,15 @@ async function extractSentMessageId(response: Response): Promise<number> {
 	return body.result?.message_id ?? 0;
 }
 
+// Telegram's callback_query.from already carries first_name and optionally
+// username -- no extra API call needed to get a human-readable USUARIO for
+// the audit log. Falls back to @username, then to just the id, if first_name
+// is absent.
+function userLabelFor(from: { id: number; first_name?: string; username?: string }): string {
+	const name = from.first_name ?? (from.username ? `@${from.username}` : undefined);
+	return name ? `${name} (id:${from.id})` : `(id:${from.id})`;
+}
+
 async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfig, key: string, fieldId: string): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
@@ -186,7 +461,9 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 	// then fails the promptMessageId check in handleFlowReply and is rejected.
 	const existing = await getFlow(env.FLOW_KV, userId);
 	if (existing) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Cancelé la edición pendiente de ${existing.key}.${existing.fieldId}.`);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Cancelé la edición pendiente de ${existing.key}.${existing.fieldId}.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
 	}
 
 	const promptResponse = await sendMessage(
@@ -213,15 +490,27 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 }
 
 function cancelMessageFor(kind: FlowKind | undefined): string {
-	if (kind === 'create') return 'Creación cancelada.';
+	// undefined only happens when there's no FlowState at all to describe --
+	// e.g. tapping ❌ Cancelar on a picker screen reached *after* the ip-step's
+	// FlowState was already cleared (stockAgregarColorKeyboard,
+	// reportesCrearMotivoKeyboard). Don't fall through to the 'edit' default
+	// below, which would wrongly say "Edición cancelada." for a creation pick.
+	if (kind === undefined) return 'Cancelado.';
+	if (kind === 'create' || kind === 'toner' || kind === 'stock' || kind === 'reporteCrear') return 'Creación cancelada.';
 	if (kind === 'delete') return 'Eliminación cancelada.';
+	if (kind === 'reporte') return 'Actualización cancelada.';
 	return 'Edición cancelada.';
 }
 
 // Tapping "Crear" (button or /nf) sends a force_reply prompt, same shape as
 // the guided-edit value prompt: the bot asks for the new IP, the reply is
 // validated (duplicate + IPv4 shape) and then confirmed before any write.
-async function handleCrearPrompt(env: Env, userId: string, chatId: number, domain: DomainConfig): Promise<void> {
+async function handleCrearPrompt(env: Env, userId: string, chatId: number, domain: DomainConfig, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
 	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe la nueva IP libre:', {
 		reply_markup: { force_reply: true },
 	});
@@ -267,10 +556,231 @@ async function handleCrearReply(env: Env, userId: string, chatId: number, flow: 
 	});
 }
 
-async function handleFlowReply(env: Env, userId: string, chatId: number, message: any): Promise<void> {
+// Lecturas de Tóner's Crear is a 3-step guided flow (kind 'toner'):
+//   1. force_reply for the printer's IP (tonerStage 'ip')
+//   2. found in Impresora -> force_reply for its value(s) (tonerStage 'values') --
+//      one NEGRO-only prompt for B/N (or unset, treated the same as B/N since
+//      the TIPO seed may not have reached every printer yet), or one
+//      space-separated NEGRO AZUL ROSA AMARILLO prompt for COLOR. A single
+//      combined prompt (rather than 4 sequential ones) keeps this flow the
+//      same shape (one FlowState, one 'value' string) as edit/create.
+//   3. Confirmar/Cancelar, same as every other guided flow.
+async function handleTonerCrearPrompt(env: Env, userId: string, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, TONER_CREAR_IP_PROMPT, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'toner',
+		// The flow concerns a specific Impresora row (key = its IP) -- 'impresora'
+		// is the correct domain here, same semantics as an edit/delete flow's key.
+		domain: 'impresora',
+		key: '',
+		tonerStage: 'ip',
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+type IdentifierResolution = { kind: 'found'; row: FoundRow } | { kind: 'not-found' } | { kind: 'ambiguous'; matches: FoundRow[] };
+
+/**
+ * Matches a user-typed identifier against an already-fetched set of rows.
+ * People reach for whichever identifier they already have in front of them --
+ * the key, an IP (full or last octet), a "# Control" number, or a name -- so
+ * this tries progressively fuzzier criteria until exactly one match survives:
+ *   1. Exact match (trimmed both sides, same tolerance as findRowByKey, since
+ *      a stray space on a real cell must not silently break an otherwise-
+ *      exact match) against the key field, or the domain's 'ip'/'no-control'
+ *      fields when it has them (equipo's key already *is* 'no-control';
+ *      impresora's key already *is* 'ip' -- checking both is a harmless
+ *      redundancy there and the only way either field gets checked on the
+ *      other domain).
+ *   2. If the domain declares a `searchField` (e.g. equipo's 'usuario'), a
+ *      case-insensitive substring match against it.
+ *   3. If the domain has an 'ip' field, the *last* dot-separated segment of
+ *      every known IP, so typing e.g. "099" finds "172.16.1.099" without
+ *      the full address.
+ * Each tier is checked in full before falling through to the next, so a
+ * later, fuzzier tier can never shadow an earlier, more specific match. Zero
+ * matches at every tier -> not-found; 2+ matches within one tier -> ambiguous,
+ * so the caller offers them as a pick list rather than guessing which one was
+ * meant.
+ *
+ * Kept separate from resolveIdentifier (which fetches) so a multi-key
+ * consultar query can fetch once and match every key against that same
+ * snapshot, rather than one fetchRows per key -- see handleConsultar.
+ */
+function matchIdentifier(domain: DomainConfig, withRowNumbers: FoundRow[], input: string): IdentifierResolution {
+	const trimmed = input.trim();
+
+	const ipIndex = domain.fields.findIndex((f) => f.id === 'ip');
+	const noControlIndex = domain.fields.findIndex((f) => f.id === 'no-control');
+	const identifierIndexes = [...new Set([keyIndexOf(domain), ipIndex, noControlIndex].filter((i) => i !== -1))];
+
+	const exact = withRowNumbers.filter(({ row }) => identifierIndexes.some((i) => (row[i] ?? '').trim() === trimmed));
+	if (exact.length === 1) return { kind: 'found', row: exact[0] };
+	if (exact.length > 1) return { kind: 'ambiguous', matches: exact };
+
+	if (domain.searchField) {
+		const searchIndex = domain.fields.findIndex((f) => f.id === domain.searchField);
+		const needle = trimmed.toLowerCase();
+		const bySearch = withRowNumbers.filter(({ row }) => (row[searchIndex] ?? '').toLowerCase().includes(needle));
+		if (bySearch.length === 1) return { kind: 'found', row: bySearch[0] };
+		if (bySearch.length > 1) return { kind: 'ambiguous', matches: bySearch };
+	}
+
+	if (ipIndex !== -1) {
+		const byOctet = withRowNumbers.filter(({ row }) => (row[ipIndex] ?? '').trim().split('.').pop() === trimmed);
+		if (byOctet.length === 1) return { kind: 'found', row: byOctet[0] };
+		if (byOctet.length > 0) return { kind: 'ambiguous', matches: byOctet };
+	}
+
+	return { kind: 'not-found' };
+}
+
+async function resolveIdentifier(accessToken: string, sheetId: string, domain: DomainConfig, input: string): Promise<IdentifierResolution> {
+	const { rows } = await fetchRows(accessToken, sheetId, domain);
+	const withRowNumbers = rows.map((row, index) => ({ rowNumber: index + 2, row }));
+	return matchIdentifier(domain, withRowNumbers, input);
+}
+
+function ambiguousMatchesKeyboard(domain: DomainConfig, matches: FoundRow[]): InlineKeyboardMarkup {
+	const rows = matches.map(({ row }) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, keyOf(domain, row)]))]);
+	return keyboard([...rows, menuButtonRow()]);
+}
+
+function ambiguousIpText(input: string, matches: FoundRow[]): string {
+	const ips = matches.map((m) => m.row[0]);
+	return `Hay ${ips.length} impresoras que coinciden con "${input}":\n${ips.join('\n')}\nEscribe la IP completa.`;
+}
+
+async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string, role: Role): Promise<void> {
+	// Defense in depth, same reasoning as the create-kind re-check above.
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const input = text.trim();
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, DOMAINS.impresora, input);
+
+	if (resolution.kind === 'not-found') {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+	if (resolution.kind === 'ambiguous') {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+
+	const found = resolution.row;
+	const ip = found.row[0];
+	const tipoIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
+	// Unset/anything but "COLOR" is treated as B/N -- the TIPO seed may not
+	// have reached every printer yet, and defaulting to the smaller prompt
+	// (NEGRO only) is the safe fallback.
+	const tonerTipo: 'B/N' | 'COLOR' = (found.row[tipoIndex] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
+
+	// B/N also accepts "bien"/"bajo": some real B/N units only ever display a
+	// qualitative status, never a percentage.
+	const promptText =
+		tonerTipo === 'COLOR'
+			? 'Escribe NEGRO AZUL ROSA AMARILLO (0-100, separados por espacio):'
+			: 'Escribe el valor de NEGRO (0-100, o "bien"/"bajo" si el equipo no da un número):';
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, promptText, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const nextFlow: FlowState = {
+		v: 1,
+		kind: 'toner',
+		domain: 'impresora',
+		key: ip,
+		tonerStage: 'values',
+		tonerTipo,
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, nextFlow);
+}
+
+/** A NEGRO reading is normally a 0-100 percentage, but some real B/N units
+ * only ever display a qualitative status instead of a number -- "bajo"
+ * behaves as an automatic low-toner flag (same as <=20%), "bien" as no
+ * flag. */
+type NegroLevel = number | 'bien' | 'bajo';
+
+/** Parses+validates the values reply: 1 value (B/N -- an integer 0-100, or
+ * the literal "bien"/"bajo") or 4 space-separated integers (COLOR), each
+ * 0-100. Returns null (reject, no write, no flow change) on any shape or
+ * range violation. */
+function parseTonerValues(text: string, tonerTipo: 'B/N' | 'COLOR'): NegroLevel[] | null {
+	const parts = text.trim().split(/\s+/);
+	const expectedCount = tonerTipo === 'COLOR' ? 4 : 1;
+	if (parts.length !== expectedCount) return null;
+
+	if (tonerTipo === 'B/N') {
+		const status = parts[0].toLowerCase();
+		if (status === 'bien' || status === 'bajo') return [status];
+	}
+
+	const numbers = parts.map(Number);
+	if (numbers.some((n) => !Number.isInteger(n) || n < 0 || n > 100)) return null;
+
+	return numbers;
+}
+
+function negroDisplay(negro: NegroLevel): string {
+	return typeof negro === 'number' ? `${negro}%` : negro;
+}
+
+async function handleTonerValuesReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const tonerTipo = flow.tonerTipo!;
+	const values = parseTonerValues(text, tonerTipo);
+
+	if (!values) {
+		const expectedLabel =
+			tonerTipo === 'COLOR'
+				? 'NEGRO AZUL ROSA AMARILLO como entero(s) entre 0 y 100.'
+				: 'NEGRO como número entre 0 y 100, o "bien"/"bajo".';
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${TONER_INVALID_VALUE} ${expectedLabel}`);
+		return;
+	}
+
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: text.trim() });
+
+	const [negro, azul, rosa, amarillo] = values;
+	const lines = [`NEGRO: ${negroDisplay(negro)}`];
+	if (tonerTipo === 'COLOR') lines.push(`AZUL: ${azul}%`, `ROSA: ${rosa}%`, `AMARILLO: ${amarillo}%`);
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Registrar esta lectura para ${flow.key}?\n${lines.join('\n')}`, {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+	});
+}
+
+async function handleFlowReply(env: Env, userId: string, chatId: number, message: any, role: Role): Promise<void> {
 	const flow = await getFlow(env.FLOW_KV, userId);
 	if (!flow) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED, { reply_markup: keyboard([menuButtonRow()]) });
 		return;
 	}
 	if (flow.promptMessageId !== message.reply_to_message.message_id) {
@@ -280,12 +790,72 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 
 	if (isCancelWord(message.text as string)) {
 		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow.kind));
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow.kind), { reply_markup: keyboard([menuButtonRow()]) });
 		return;
 	}
 
 	if (flow.kind === 'create') {
+		// Defense in depth (same reasoning as the confirm-step re-check below):
+		// a create-kind flow can only normally exist because handleCrearPrompt
+		// already checked editor+ at entry, but re-derive and re-check here too
+		// rather than trusting that entry check still holds.
+		if (!hasRole(role, ACTION_ROLE.crear)) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+			return;
+		}
 		await handleCrearReply(env, userId, chatId, flow, message.text as string);
+		return;
+	}
+
+	if (flow.kind === 'toner') {
+		if (flow.tonerStage === 'ip') {
+			await handleTonerIpReply(env, userId, chatId, flow, message.text as string, role);
+		} else {
+			// Defense in depth, same reasoning as the create-kind re-check above.
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				return;
+			}
+			await handleTonerValuesReply(env, userId, chatId, flow, message.text as string);
+		}
+		return;
+	}
+
+	if (flow.kind === 'stock') {
+		// Defense in depth, same reasoning as the create-kind re-check above.
+		if (!hasRole(role, ACTION_ROLE.crear)) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+			return;
+		}
+		await handleStockAgregarReply(env, userId, chatId, flow, message.text as string);
+		return;
+	}
+
+	if (flow.kind === 'reporte') {
+		// Defense in depth, same reasoning as the create-kind re-check above.
+		if (!hasRole(role, ACTION_ROLE.editar)) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+			return;
+		}
+		await handleReporteValueReply(env, userId, chatId, flow, message.text as string);
+		return;
+	}
+
+	if (flow.kind === 'reporteCrear') {
+		if (flow.reporteCrearStage === 'ip') {
+			await handleReportesCrearIpReply(env, userId, chatId, flow, message.text as string, role);
+		} else {
+			// Defense in depth, same reasoning as the create-kind re-check above.
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				return;
+			}
+			if (flow.reporteCrearStage === 'detalle') {
+				await handleReportesCrearDetalleReply(env, userId, chatId, flow, message.text as string);
+			} else {
+				await handleReportesCrearNumeroReply(env, userId, chatId, flow, message.text as string);
+			}
+		}
 		return;
 	}
 
@@ -304,7 +874,7 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 	});
 }
 
-async function handleConfirmCreate(env: Env, userId: string, chatId: number, flow: FlowState): Promise<Alert> {
+async function handleConfirmCreate(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
 	const domain = DOMAINS['ip-libre'];
 	const newIp = flow.value!;
 
@@ -317,12 +887,148 @@ async function handleConfirmCreate(env: Env, userId: string, chatId: number, flo
 	const rowNumber = insertionIndex + 2; // +1 for the header row, +1 for 1-indexing.
 
 	await insertRow(accessToken, env.SHEET_ID, domain, rowNumber, [newIp, todayInMexicoCity()]);
+	await logAction(accessToken, env.SHEET_ID, { userId, userLabel, action: 'crear', domain: domain.id, key: newIp, detail: newIp });
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué "${newIp}" a IPs libres.`);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué "${newIp}" a IPs libres.`, { reply_markup: keyboard([menuButtonRow()]) });
 	return undefined;
 }
 
-async function handleConfirmDelete(env: Env, userId: string, chatId: number, flow: FlowState): Promise<Alert> {
+// Color id <-> display label for the 4 toner channels -- lowercase ids match
+// Stock/Reportes' COLOR column convention (Part 2's brief: "negro, azul,
+// rosa, amarillo", structured/exact-matchable, never derived from free text).
+const TONER_COLOR_LABELS: { id: string; label: string }[] = [
+	{ id: 'negro', label: 'Negro' },
+	{ id: 'azul', label: 'Azul' },
+	{ id: 'rosa', label: 'Rosa' },
+	{ id: 'amarillo', label: 'Amarillo' },
+];
+
+const MODELO_FIELD_INDEX = DOMAINS.impresora.fields.findIndex((f) => f.id === 'modelo');
+const DIRECCION_FIELD_INDEX = DOMAINS.impresora.fields.findIndex((f) => f.id === 'direccion');
+
+function stockFollowUpKeyboard(colorId: string, ip: string): InlineKeyboardMarkup {
+	return keyboard([
+		[button('Pedir al proveedor', encodeCb(['sp', colorId, ip]))],
+		[button('Ya tengo stock, no hace falta pedir', encodeCb(['su', colorId, ip]))],
+		menuButtonRow(),
+	]);
+}
+
+/**
+ * For each flagged (low) color, looks up Stock availability for the
+ * printer's MODELO+color and -- only when a Stock row exists for that
+ * combination at all (`hasAnyRecord`), regardless of its current CANTIDAD --
+ * sends a follow-up message with "Pedir al proveedor"/"Ya tengo stock"
+ * buttons. Stays silent when no Stock row exists for that MODELO+color at
+ * all: deliberate, so the feature doesn't create noise before real Stock
+ * data has been populated for a given model.
+ *
+ * Wrapped per-color in try/catch: this runs after the toner reading has
+ * already been successfully recorded and confirmed, so a failure here (e.g.
+ * an unusually long MODELO overflowing encodeCb's 64-byte callback_data
+ * limit) must never surface as a GENERIC_ERROR that makes an already-
+ * successful confirmation look like it failed.
+ */
+async function sendLowStockFollowUps(
+	env: Env,
+	accessToken: string,
+	chatId: number,
+	ip: string,
+	modelo: string,
+	flaggedColorIds: string[],
+): Promise<void> {
+	if (!modelo) return;
+
+	for (const colorId of flaggedColorIds) {
+		try {
+			const availability = await countAvailable(accessToken, env.SHEET_ID, ip, colorId);
+			if (!availability.hasAnyRecord) continue;
+
+			const text = `Hay ${availability.total} unidad(es) de ${colorId} en stock para esta impresora (${modelo}).`;
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: stockFollowUpKeyboard(colorId, ip) });
+		} catch (err) {
+			console.error('Failed to build low-stock follow-up:', ip, colorId, err);
+		}
+	}
+}
+
+async function handleConfirmToner(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
+	const ip = flow.key;
+	const tonerTipo = flow.tonerTipo!;
+	// Re-parse (rather than trust flow.value's raw text) -- same defense-in-
+	// depth reasoning as every other confirm-step re-check in this file, and
+	// the only place that knows how to tell "bien"/"bajo" apart from a plain
+	// invalid string.
+	const [negro, azul, rosa, amarillo] = parseTonerValues(flow.value!, tonerTipo)!;
+	const isColor = tonerTipo === 'COLOR';
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	// This append IS the primary write (see toner.ts's logTonerReading doc
+	// comment) -- unlike logAction, it's never wrapped/swallowed: a failure
+	// here throws and is reported to the user via the caller's GENERIC_ERROR
+	// alert, same as any other failed write in this file.
+	// azul/rosa/amarillo are only ever "bien"/"bajo" for a B/N reading's NEGRO
+	// (parseTonerValues never returns that shape for a COLOR reply's other 3
+	// slots) -- the `as number` casts reflect that invariant, since the
+	// destructure's static type (NegroLevel, shared with negro) can't express it.
+	await logTonerReading(accessToken, env.SHEET_ID, {
+		ip,
+		negro,
+		azul: isColor ? (azul as number) : undefined,
+		rosa: isColor ? (rosa as number) : undefined,
+		amarillo: isColor ? (amarillo as number) : undefined,
+		capturadoPor: userLabel,
+	});
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'crear',
+		domain: 'lectura-toner',
+		key: ip,
+		detail: flow.value!,
+	});
+	await clearFlow(env.FLOW_KV, userId);
+
+	const values: Record<string, NegroLevel | undefined> = {
+		negro,
+		azul: isColor ? azul : undefined,
+		rosa: isColor ? rosa : undefined,
+		amarillo: isColor ? amarillo : undefined,
+	};
+	const warnings: string[] = [];
+	const flaggedColorIds: string[] = [];
+	for (const { id, label } of TONER_COLOR_LABELS) {
+		const value = values[id];
+		if (value !== undefined && isLowToner(value, LOW_TONER_THRESHOLD)) {
+			const detail = typeof value === 'number' ? `está en ${value}%` : 'está bajo';
+			warnings.push(`⚠️ ${label} ${detail}, por debajo del umbral.`);
+			flaggedColorIds.push(id);
+		}
+	}
+
+	const base = `Registré la lectura de tóner de ${ip}.`;
+	// "Agregar otra lectura" reuses the same 'tc' kind the Crear button/​/nt
+	// already use to start this exact flow -- batches of many printers/toners
+	// are the common case, so restarting shouldn't need a trip back to the menu.
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, warnings.length > 0 ? `${base}\n${warnings.join('\n')}` : base, {
+		reply_markup: keyboard([[button('➕ Agregar otra lectura', encodeCb(['tc']))], menuButtonRow()]),
+	});
+
+	if (flaggedColorIds.length > 0) {
+		// The MODELO row can't be carried across the KV-persisted ip-step ->
+		// confirm-step boundary (only ip/tonerTipo are stored in FlowState, to
+		// keep it small) -- re-resolve it once here and reuse it for every
+		// flagged color in this one confirm call, same D5-style "never trust
+		// stale cross-request state" reasoning used everywhere else in this file.
+		const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+		const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+		await sendLowStockFollowUps(env, accessToken, chatId, ip, modelo, flaggedColorIds);
+	}
+
+	return undefined;
+}
+
+async function handleConfirmDelete(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
 	const domain = DOMAINS[flow.domain];
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	// Never trust a rowNumber cached from the Borrar tap: re-resolve the row by
@@ -334,14 +1040,145 @@ async function handleConfirmDelete(env: Env, userId: string, chatId: number, flo
 	}
 
 	await deleteRow(accessToken, env.SHEET_ID, domain, found.rowNumber);
+	await logAction(accessToken, env.SHEET_ID, { userId, userLabel, action: 'borrar', domain: domain.id, key: flow.key, detail: flow.key });
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Borré "${flow.key}" de IPs libres.`);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Borré "${flow.key}" de IPs libres.`, { reply_markup: keyboard([menuButtonRow()]) });
 	return undefined;
 }
 
-async function handleConfirmFlow(env: Env, callbackQuery: any): Promise<Alert> {
+// Adds 1 unit to the (MODELO, COLOR) running count via addStock's upsert. No
+// confirm step: tapping the color button is itself the confirmation, same
+// "two-real-option choice doesn't need a redundant confirm" reasoning as
+// handleStockUsarTap.
+async function handleStockAgregarColorTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
+	const userLabel = userLabelFor(callbackQuery.from);
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+
+	await addStock(accessToken, env.SHEET_ID, { ip, modelo, color: colorId, cantidad: 1, fecha: todayInMexicoCity() });
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'crear',
+		domain: 'stock',
+		key: ip,
+		detail: `Agregada 1 unidad de ${modelo} ${colorId}`,
+	});
+	// "Agregar otra unidad" reuses the 'kg' kind the Agregar stock button
+	// already uses to start this exact flow -- same batching reasoning as
+	// the toner reading confirm above.
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué 1 unidad de ${modelo} ${colorId} a Stock de Consumibles (origen: ${ip}).`, {
+		reply_markup: keyboard([[button('➕ Agregar otra unidad', encodeCb(['kg']))], menuButtonRow()]),
+	});
+}
+
+async function handleConfirmReporte(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
+	const ip = flow.key;
+	const rowNumber = flow.reporteRowNumber!;
+	const color = flow.reporteColor!;
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+
+	if (flow.reporteStage === 'levantamiento') {
+		const numeroReporteProveedor = flow.value!;
+		const fecha = todayInMexicoCity();
+		await recordLevantamiento(accessToken, env.SHEET_ID, rowNumber, { fecha, numeroReporteProveedor });
+		await logAction(accessToken, env.SHEET_ID, {
+			userId,
+			userLabel,
+			action: 'editar',
+			domain: 'reportes',
+			key: ip,
+			detail: `Levantamiento ${color}: # ${numeroReporteProveedor}`,
+		});
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			`Registré el levantamiento del reporte de ${ip} (${color}). # Reporte proveedor: ${numeroReporteProveedor}.`,
+			{ reply_markup: keyboard([menuButtonRow()]) },
+		);
+		return undefined;
+	}
+
+	if (flow.reporteStage === 'entrega') {
+		const fechaEntrega = flow.value!;
+
+		await recordEntrega(accessToken, env.SHEET_ID, rowNumber, { fecha: fechaEntrega });
+		await logAction(accessToken, env.SHEET_ID, {
+			userId,
+			userLabel,
+			action: 'editar',
+			domain: 'reportes',
+			key: ip,
+			detail: `Entrega ${color}: ${fechaEntrega}`,
+		});
+
+		// Close the loop back into Stock: +1 to this printer's own color count.
+		const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+		const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+		const direccion = printerFound?.row[DIRECCION_FIELD_INDEX] ?? '';
+		await addStock(accessToken, env.SHEET_ID, { ip, modelo, color, cantidad: 1, fecha: fechaEntrega });
+
+		await clearFlow(env.FLOW_KV, userId);
+
+		// IP + DIRECCIÓN + fecha de entrega, to be hand-written on the physical box.
+		const lines = [
+			`Registré la entrega del reporte de ${ip} (${color}).`,
+			`IP: ${ip}`,
+			`Dirección: ${direccion || '(sin dirección registrada)'}`,
+			`Fecha de entrega: ${fechaEntrega}`,
+		];
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'), { reply_markup: keyboard([menuButtonRow()]) });
+		return undefined;
+	}
+
+	if (flow.reporteStage === 'inicio') {
+		const fecha = flow.value!;
+		await recordInicio(accessToken, env.SHEET_ID, rowNumber, { fecha });
+		await logAction(accessToken, env.SHEET_ID, {
+			userId,
+			userLabel,
+			action: 'editar',
+			domain: 'reportes',
+			key: ip,
+			detail: `Inicio: ${fecha}`,
+		});
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Registré el inicio del reporte de ${ip}. Fecha: ${fecha}.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return undefined;
+	}
+
+	// cierre-observaciones: fecha de cierre was decided (and fixed) one stage
+	// earlier -- see reporteFechaCierre's doc comment in state.ts.
+	const fechaCierre = flow.reporteFechaCierre!;
+	const observaciones = flow.value || undefined;
+	await recordCierre(accessToken, env.SHEET_ID, rowNumber, { fecha: fechaCierre, observaciones });
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'editar',
+		domain: 'reportes',
+		key: ip,
+		detail: `Cierre: ${fechaCierre}${observaciones ? ` — ${observaciones}` : ''}`,
+	});
+	await clearFlow(env.FLOW_KV, userId);
+	const cierreObsLine = observaciones ? `\nObservaciones: ${observaciones}` : '';
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Registré el cierre del reporte de ${ip}. Fecha: ${fechaCierre}.${cierreObsLine}`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
+	return undefined;
+}
+
+async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const userLabel = userLabelFor(callbackQuery.from);
 
 	const flow = await getFlow(env.FLOW_KV, userId);
 	// A delete flow has no value-capture step -- Confirmar is offered right
@@ -350,11 +1187,38 @@ async function handleConfirmFlow(env: Env, callbackQuery: any): Promise<Alert> {
 		return { text: EDIT_EXPIRED, show_alert: true };
 	}
 
+	// Defense in depth: 'y'/'x' serve edit/create/delete/toner/reporte/
+	// reporteCrear alike via this one shared confirm handler, reached from
+	// several entry points that already checked role on the way in (kind f/v
+	// for edit, the Crear prompt for create/toner, kind b for delete, the
+	// Actualizar reporte flow for reporte, either motivo tap for reporteCrear).
+	// 'stock' has no confirm step -- its color-pick button
+	// writes directly (handleStockAgregarColorTap), so it never reaches here.
+	// Never trust that the entry point checked correctly -- re-derive the
+	// required role from flow.kind here too, right before the real Sheets
+	// write happens.
+	let requiredRole: Role;
+	if (flow.kind === 'delete') requiredRole = 'admin';
+	else if (flow.kind === 'create' || flow.kind === 'toner' || flow.kind === 'reporteCrear') requiredRole = ACTION_ROLE.crear;
+	else requiredRole = ACTION_ROLE.editar; // 'edit' and 'reporte'
+	if (!hasRole(role, requiredRole)) {
+		return insufficientRoleAlert();
+	}
+
 	if (flow.kind === 'create') {
-		return handleConfirmCreate(env, userId, chatId, flow);
+		return handleConfirmCreate(env, userId, chatId, flow, userLabel);
 	}
 	if (flow.kind === 'delete') {
-		return handleConfirmDelete(env, userId, chatId, flow);
+		return handleConfirmDelete(env, userId, chatId, flow, userLabel);
+	}
+	if (flow.kind === 'toner') {
+		return handleConfirmToner(env, userId, chatId, flow, userLabel);
+	}
+	if (flow.kind === 'reporteCrear') {
+		return handleConfirmReportesCrear(env, userId, chatId, flow, userLabel);
+	}
+	if (flow.kind === 'reporte') {
+		return handleConfirmReporte(env, userId, chatId, flow, userLabel);
 	}
 
 	const domain = DOMAINS[flow.domain];
@@ -368,14 +1232,25 @@ async function handleConfirmFlow(env: Env, callbackQuery: any): Promise<Alert> {
 	}
 
 	const field = domain.fields.find((f) => f.id === flow.fieldId)!;
+	const currentValue = found.row[domain.fields.indexOf(field)] ?? '';
 	const updates: CellUpdate[] = [{ fieldId: flow.fieldId!, value: flow.value! }];
 	if (domain.autoStamp && domain.autoStamp.fieldId !== flow.fieldId) {
 		updates.push({ fieldId: domain.autoStamp.fieldId, value: todayInMexicoCity() });
 	}
 
 	await updateCells(accessToken, env.SHEET_ID, domain, found.rowNumber, updates);
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'editar',
+		domain: domain.id,
+		key: flow.key,
+		detail: `${field.label}: ${currentValue || '(vacío)'} → ${flow.value}`,
+	});
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Actualicé ${field.label} de ${flow.key} a "${flow.value}".`);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Actualicé ${field.label} de ${flow.key} a "${flow.value}".`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
 	return undefined;
 }
 
@@ -384,7 +1259,7 @@ async function handleCancelFlow(env: Env, callbackQuery: any): Promise<void> {
 	const chatId = callbackQuery.message.chat.id;
 	const flow = await getFlow(env.FLOW_KV, userId);
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow?.kind));
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow?.kind), { reply_markup: keyboard([menuButtonRow()]) });
 }
 
 async function buildListarPage(env: Env, domain: DomainConfig, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
@@ -398,7 +1273,7 @@ async function buildListarPage(env: Env, domain: DomainConfig, page: number): Pr
 	const text =
 		pageRows.length > 0 ? `${domain.label} — página ${currentPage} de ${totalPages}` : `No hay registros de ${domain.label.toLowerCase()}.`;
 
-	const rowButtons = pageRows.map((row) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, row[0]]))]);
+	const rowButtons = pageRows.map((row) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, keyOf(domain, row)]))]);
 
 	// No page-indicator button here: "página X de Y" already lives in the
 	// message text above, so the nav row is icon-only and never gets crowded
@@ -414,19 +1289,793 @@ async function buildListarPage(env: Env, domain: DomainConfig, page: number): Pr
 	return { text, markup: keyboard([...rowButtons, ...(navRow.length > 0 ? [navRow] : []), menuButtonRow()]) };
 }
 
+function tonerLineLabel(row: string[]): string {
+	const [fecha, , negro, azul, rosa, amarillo] = row;
+	const parts = [`NEGRO ${negro}%`];
+	if (azul) parts.push(`AZUL ${azul}%`);
+	if (rosa) parts.push(`ROSA ${rosa}%`);
+	if (amarillo) parts.push(`AMARILLO ${amarillo}%`);
+	return `${fecha} — ${parts.join(', ')}`;
+}
+
+// Lecturas de Tóner's Listar is per-printer (filtered by IP), not a listing
+// of every row in the tab -- so it can't reuse buildListarPage's generic
+// fetchRows(domain) as-is. Same 10/page + ⏮◀▶⏭ + menuButtonRow() shape,
+// but each entry renders as a plain text line (there's no per-reading detail
+// screen to tap into -- it's a history log, not an editable row) and the
+// page/nav callback carries the IP alongside the page number (kind 'tp').
+async function buildTonerListarPage(env: Env, ip: string, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const chronological = await findTonerReadingsByIp(accessToken, env.SHEET_ID, ip);
+	const mostRecentFirst = [...chronological].reverse();
+
+	const totalPages = Math.max(1, Math.ceil(mostRecentFirst.length / PAGE_SIZE));
+	const currentPage = Math.min(Math.max(page, 1), totalPages);
+	const start = (currentPage - 1) * PAGE_SIZE;
+	const pageRows = mostRecentFirst.slice(start, start + PAGE_SIZE);
+
+	const header =
+		pageRows.length > 0 ? `Lecturas de tóner de ${ip} — página ${currentPage} de ${totalPages}` : `No hay lecturas de tóner para "${ip}".`;
+	const text = [header, ...pageRows.map(tonerLineLabel)].join('\n');
+
+	const navRow = [];
+	if (currentPage > 2) navRow.push(button('⏮', encodeCb(['tp', ip, '1'])));
+	if (currentPage > 1) navRow.push(button('◀', encodeCb(['tp', ip, String(currentPage - 1)])));
+	if (currentPage < totalPages) navRow.push(button('▶', encodeCb(['tp', ip, String(currentPage + 1)])));
+	if (currentPage < totalPages - 1) navRow.push(button('⏭', encodeCb(['tp', ip, String(totalPages)])));
+
+	return { text, markup: keyboard([...(navRow.length > 0 ? [navRow] : []), menuButtonRow()]) };
+}
+
+/**
+ * Builds and sends the "Informe de tóner" CSV: every impresora's most
+ * recent reading, grouped B/N vs Color and sorted by urgency, plus stock
+ * counts and a "sin lecturas" section -- see tonerReport.ts for the actual
+ * report logic. Fetches each of the 3 source tabs exactly once (impresora
+ * rows, every toner reading, every stock unit) regardless of how many
+ * printers exist, then does all the grouping/sorting/counting in memory.
+ * Sent as a document (not a message) since this can easily be too much
+ * text for a normal Telegram bubble once there are many printers.
+ */
+async function handleTonerInformePrompt(env: Env, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.listar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const [{ rows: impresoraRows }, allReadings, allStockUnits] = await Promise.all([
+		fetchRows(accessToken, env.SHEET_ID, DOMAINS.impresora),
+		findAllTonerReadings(accessToken, env.SHEET_ID),
+		findAllStockUnits(accessToken, env.SHEET_ID),
+	]);
+
+	const csv = buildTonerReportCsv(impresoraRows, latestReadingByIp(allReadings), stockByIp(allStockUnits));
+	const filename = `informe-toner-${todayInMexicoCity()}.csv`;
+	await sendDocument(env.TELEGRAM_BOT_TOKEN, chatId, filename, csv, { caption: 'Informe de tóner' });
+}
+
+async function handleTonerListarPrompt(env: Env, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.listar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, TONER_LISTAR_PROMPT, { reply_markup: { force_reply: true } });
+}
+
+// No FlowState here, on purpose: like consultar's reply-to-prompt handling,
+// this is a read-only query answered by matching the literal prompt text on
+// message.reply_to_message -- it never needs KV state or a Confirmar step.
+async function handleTonerListarReply(env: Env, chatId: number, input: string, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.listar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, DOMAINS.impresora, input);
+
+	if (resolution.kind === 'not-found') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+	if (resolution.kind === 'ambiguous') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+
+	const { text, markup } = await buildTonerListarPage(env, resolution.row.row[0], 1);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
+}
+
 async function handleListar(env: Env, chatId: number, domain: DomainConfig) {
 	const { text, markup } = await buildListarPage(env, domain, 1);
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
 }
 
+const STOCK_COLOR_LABELS: { id: string; label: string; index: number }[] = [
+	{ id: 'negro', label: 'Negro', index: 2 },
+	{ id: 'azul', label: 'Azul', index: 3 },
+	{ id: 'rosa', label: 'Rosa', index: 4 },
+	{ id: 'amarillo', label: 'Amarillo', index: 5 },
+];
+
+// One row per printer (IP) now -- only the colors that actually have a
+// nonzero count are listed, so a B/N printer's line doesn't show three
+// "Azul: 0, Rosa: 0, Amarillo: 0" that never apply to it.
+function stockLineLabel(row: string[]): string {
+	const [ip, modelo, , , , , ultimaActualizacion] = row;
+	const nonZero = STOCK_COLOR_LABELS.filter(({ index }) => Number(row[index]) > 0).map(({ label, index }) => `${label}: ${row[index]}`);
+	const colores = nonZero.length > 0 ? nonZero.join(', ') : 'sin stock';
+	return `${ip} (${modelo}) — ${colores} — ${ultimaActualizacion}`;
+}
+
+// Stock's Listar mirrors buildTonerListarPage's shape -- same 10/page +
+// ⏮◀▶⏭ + menuButtonRow() shape, plain text lines since there's no per-row
+// detail screen to tap into. One row per printer (IP) now (a snapshot, not a
+// ledger), so "most recent" means most recently *changed* -- sort by ULTIMA
+// ACTUALIZACION descending rather than assuming append order.
+async function buildStockListarPage(env: Env, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const allRows = await findAllStockUnits(accessToken, env.SHEET_ID);
+	const mostRecentFirst = [...allRows].sort((a, b) => (b[6] ?? '').localeCompare(a[6] ?? ''));
+
+	const totalPages = Math.max(1, Math.ceil(mostRecentFirst.length / PAGE_SIZE));
+	const currentPage = Math.min(Math.max(page, 1), totalPages);
+	const start = (currentPage - 1) * PAGE_SIZE;
+	const pageRows = mostRecentFirst.slice(start, start + PAGE_SIZE);
+
+	const header =
+		pageRows.length > 0 ? `${STOCK_LABEL} — página ${currentPage} de ${totalPages}` : 'No hay unidades en Stock de Consumibles.';
+	const text = [header, ...pageRows.map(stockLineLabel)].join('\n');
+
+	const navRow = [];
+	if (currentPage > 2) navRow.push(button('⏮', encodeCb(['kp', '1'])));
+	if (currentPage > 1) navRow.push(button('◀', encodeCb(['kp', String(currentPage - 1)])));
+	if (currentPage < totalPages) navRow.push(button('▶', encodeCb(['kp', String(currentPage + 1)])));
+	if (currentPage < totalPages - 1) navRow.push(button('⏭', encodeCb(['kp', String(totalPages)])));
+
+	return { text, markup: keyboard([...(navRow.length > 0 ? [navRow] : []), menuButtonRow()]) };
+}
+
+async function handleStockListar(env: Env, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.listar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+	const { text, markup } = await buildStockListarPage(env, 1);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
+}
+
+/** Same button set as stockFollowUpKeyboard's colors, filtered to just Negro
+ * for a B/N printer -- there's only one cartridge to pick from, but it still
+ * goes through a tap (rather than skipping straight to the write) so the
+ * flow stays cancelable and consistent for both printer types. */
+function stockAgregarColorKeyboard(ip: string, tonerTipo: 'B/N' | 'COLOR'): InlineKeyboardMarkup {
+	const colors = tonerTipo === 'COLOR' ? TONER_COLOR_LABELS : TONER_COLOR_LABELS.filter((c) => c.id === 'negro');
+	const rows = colors.map(({ id, label }) => [button(label, encodeCb(['ks', id, ip]))]);
+	// An explicit ❌ Cancelar (not just ◀ Menú) -- this project's standing
+	// convention is every create/edit flow gets a visible Cancelar button.
+	// No FlowState survives to this screen (see handleStockAgregarReply), but
+	// 'x' tolerates that fine (handleCancelFlow / cancelMessageFor(undefined)).
+	return keyboard([...rows, [button('❌ Cancelar', encodeCb(['x']))], menuButtonRow()]);
+}
+
+async function handleStockAgregarPrompt(env: Env, userId: string, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, TONER_CREAR_IP_PROMPT, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'stock',
+		domain: 'impresora',
+		key: '',
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+/** The only reply step of the stock flow: resolves the typed identifier to
+ * one printer (same resolveIdentifier tiers as everywhere else -- exact
+ * key/ip/#control, then IP last-octet), then hands off to cartridge-color
+ * buttons. No FlowState survives past this point -- the color tap
+ * (handleStockAgregarColorTap) carries the ip in its own callback_data and
+ * writes directly, same as the low-stock follow-up's Pedir/Usar buttons. */
+async function handleStockAgregarReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const input = text.trim();
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, DOMAINS.impresora, input);
+
+	if (resolution.kind === 'not-found') {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+	if (resolution.kind === 'ambiguous') {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+
+	const found = resolution.row;
+	const ip = found.row[0];
+	const tipoIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
+	const tonerTipo: 'B/N' | 'COLOR' = (found.row[tipoIndex] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
+
+	await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué cartucho agregas para ${ip}?`, {
+		reply_markup: stockAgregarColorKeyboard(ip, tonerTipo),
+	});
+}
+
+// Reportes' Crear flow (kind 'reporteCrear'): same "resolve printer via
+// force_reply, then a direct button tap" shape as handleStockAgregarPrompt/
+// handleStockAgregarReply above, just with 2 report-motivo buttons instead of 4
+// cartridge-color ones -- see reportesCrearMotivoKeyboard.
+async function handleReportesCrearPrompt(env: Env, userId: string, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, TONER_CREAR_IP_PROMPT, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'reporteCrear',
+		domain: 'impresora',
+		key: '',
+		reporteCrearStage: 'ip',
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+// Both motivo buttons carry the resolved ip themselves (kind 'rcl'/'rcc'), same
+// "the tap carries what it needs" reasoning as stockAgregarColorKeyboard's 'ks'.
+function reportesCrearMotivoKeyboard(ip: string): InlineKeyboardMarkup {
+	// Explicit ❌ Cancelar alongside ◀ Menú, same reasoning as
+	// stockAgregarColorKeyboard's identical addition.
+	return keyboard([
+		[button('Limpieza G. y Mantenimiento', encodeCb(['rcl', ip]))],
+		[button('Correctivo', encodeCb(['rcc', ip]))],
+		[button('❌ Cancelar', encodeCb(['x']))],
+		menuButtonRow(),
+	]);
+}
+
+/** The only reply step at 'ip' -- resolves the typed identifier to one printer
+ * (same resolveIdentifier tiers as everywhere else), then hands off to the 2
+ * motivo buttons. No FlowState survives past this point until a motivo tap
+ * starts its own 'detalle' (Correctivo only) or 'numero' step. */
+async function handleReportesCrearIpReply(
+	env: Env,
+	userId: string,
+	chatId: number,
+	flow: FlowState,
+	text: string,
+	role: Role,
+): Promise<void> {
+	// Defense in depth, same reasoning as the other reply-step re-checks in this file.
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const input = text.trim();
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, DOMAINS.impresora, input);
+
+	if (resolution.kind === 'not-found') {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+	if (resolution.kind === 'ambiguous') {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+
+	const ip = resolution.row.row[0];
+	await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué tipo de reporte quieres crear para ${ip}?`, {
+		reply_markup: reportesCrearMotivoKeyboard(ip),
+	});
+}
+
+/** Starts the 'numero' step directly for the tapped motivo -- shared by both
+ * "Limpieza G. y Mantenimiento" (rcl) and "Correctivo" (rcc, after its own
+ * 'detalle' step below), since the # de reporte is always the last thing
+ * asked for either motivo, right before the Confirmar/Cancelar summary. */
+async function beginReportesCrearNumero(
+	env: Env,
+	userId: string,
+	chatId: number,
+	ip: string,
+	motivo: 'limpieza' | 'correctivo',
+	detalle?: string,
+): Promise<void> {
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_NUMERO_PROMPT, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'reporteCrear',
+		domain: 'impresora',
+		key: ip,
+		reporteCrearStage: 'numero',
+		reporteCrearMotivo: motivo,
+		reporteCrearDetalle: detalle,
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+// Tapping "Limpieza G. y Mantenimiento" has no further detail to type -- goes
+// straight to the 'numero' step (the # de reporte, asked last for both motivos).
+async function handleReportesCrearLimpiezaTap(env: Env, callbackQuery: any, ip: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	await beginReportesCrearNumero(env, userId, chatId, ip, 'limpieza');
+}
+
+// Tapping "Correctivo" starts the 'detalle' step: one more force_reply (free
+// text, since the detail varies too much for a button catalog), then falls
+// through to 'numero' too (see handleReportesCrearDetalleReply below).
+async function handleReportesCrearCorrectivoTap(env: Env, callbackQuery: any, ip: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CORRECTIVO_DETALLE_PROMPT, {
+		reply_markup: { force_reply: true },
+	});
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'reporteCrear',
+		domain: 'impresora',
+		key: ip,
+		reporteCrearStage: 'detalle',
+		reporteCrearMotivo: 'correctivo',
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+async function handleReportesCrearDetalleReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const detalle = text.trim();
+	if (!detalle) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe brevemente qué se va a revisar/reparar.');
+		return;
+	}
+	await beginReportesCrearNumero(env, userId, chatId, flow.key, 'correctivo', detalle);
+}
+
+/** The last reply step for both motivos -- the # de reporte, typed by hand
+ * (there's no external system generating it). Any non-empty text is
+ * accepted, same tolerance as tinta's levantamiento # de reporte proveedor. */
+async function handleReportesCrearNumeroReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const numeroReporte = text.trim();
+	if (!numeroReporte) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe el # de reporte.');
+		return;
+	}
+
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: numeroReporte });
+
+	const lines =
+		flow.reporteCrearMotivo === 'correctivo'
+			? [`¿Crear reporte correctivo para ${flow.key}?`, `Detalle: ${flow.reporteCrearDetalle}`, `# de reporte: ${numeroReporte}`]
+			: [`¿Crear reporte de limpieza para ${flow.key}?`, `# de reporte: ${numeroReporte}`];
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'), {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+	});
+}
+
+async function handleConfirmReportesCrear(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
+	const ip = flow.key;
+	const numeroReporte = flow.value!;
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+
+	if (flow.reporteCrearMotivo === 'correctivo') {
+		const detalle = flow.reporteCrearDetalle!;
+		await createCorrectivoReport(accessToken, env.SHEET_ID, { ip, detalle, numeroReporte });
+		await logAction(accessToken, env.SHEET_ID, {
+			userId,
+			userLabel,
+			action: 'crear',
+			domain: 'reportes',
+			key: ip,
+			detail: `Reporte correctivo creado: ${detalle} (# ${numeroReporte})`,
+		});
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			`Creé un reporte correctivo para ${ip}. Quedó pendiente.\nDetalle: ${detalle}\n# de reporte: ${numeroReporte}`,
+			{ reply_markup: keyboard([menuButtonRow()]) },
+		);
+		return undefined;
+	}
+
+	await createLimpiezaReport(accessToken, env.SHEET_ID, { ip, numeroReporte });
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'crear',
+		domain: 'reportes',
+		key: ip,
+		detail: `Reporte de limpieza creado (# ${numeroReporte})`,
+	});
+	await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`Creé un reporte de limpieza para ${ip}. Quedó pendiente.\n# de reporte: ${numeroReporte}`,
+		{ reply_markup: keyboard([menuButtonRow()]) },
+	);
+	return undefined;
+}
+
+// COLOR is a tinta-only concept -- blank for limpieza/correctivo, so this
+// falls back to DESCRIPCION (e.g. "Limpieza G. y Mantenimiento", or the
+// correctivo detalle) rather than rendering a bare " — " with nothing between the dashes.
+function reporteLineLabel(row: string[]): string {
+	const [fecha, ip, , color, descripcion, estado] = row;
+	return `${fecha} — ${ip} — ${color || descripcion} — ${estado}`;
+}
+
+// Reportes' Listar mirrors buildStockListarPage's shape -- a global listing
+// (any TIPO: tinta, limpieza, or correctivo), most-recent-first, 10/page.
+async function buildReportesListarPage(env: Env, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const chronological = await findAllReports(accessToken, env.SHEET_ID);
+	const mostRecentFirst = [...chronological].reverse();
+
+	const totalPages = Math.max(1, Math.ceil(mostRecentFirst.length / PAGE_SIZE));
+	const currentPage = Math.min(Math.max(page, 1), totalPages);
+	const start = (currentPage - 1) * PAGE_SIZE;
+	const pageRows = mostRecentFirst.slice(start, start + PAGE_SIZE);
+
+	const header = pageRows.length > 0 ? `${REPORTES_LABEL} — página ${currentPage} de ${totalPages}` : 'No hay reportes registrados.';
+	const text = [header, ...pageRows.map(reporteLineLabel)].join('\n');
+
+	const navRow = [];
+	if (currentPage > 2) navRow.push(button('⏮', encodeCb(['rp', '1'])));
+	if (currentPage > 1) navRow.push(button('◀', encodeCb(['rp', String(currentPage - 1)])));
+	if (currentPage < totalPages) navRow.push(button('▶', encodeCb(['rp', String(currentPage + 1)])));
+	if (currentPage < totalPages - 1) navRow.push(button('⏭', encodeCb(['rp', String(totalPages)])));
+
+	return { text, markup: keyboard([...(navRow.length > 0 ? [navRow] : []), menuButtonRow()]) };
+}
+
+async function handleReportesListar(env: Env, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.listar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+	const { text, markup } = await buildReportesListarPage(env, 1);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
+}
+
+// Same tappable pick-list shape as ambiguousMatchesKeyboard, adjusted for
+// reports (label = COLOR + ESTADO, target = the report's own rowNumber
+// rather than a domain row's key) instead of domain rows.
+// Same COLOR-blank-for-limpieza/correctivo fallback as reporteLineLabel.
+function reportesAmbiguousKeyboard(ip: string, reports: FoundReporteRow[]): InlineKeyboardMarkup {
+	const rows = reports.map((r) => [button(`${r.row[3] || r.row[4]} — ${r.row[5]}`, encodeCb(['rr', ip, String(r.rowNumber)]))]);
+	return keyboard([...rows, menuButtonRow()]);
+}
+
+// Shown for the 3 date-bearing stages (entrega/inicio/cierre) instead of an
+// immediate force_reply -- "Usar hoy" is the fast path (feeds today's date
+// through the exact same reply handler a manual date would use), "Escribir
+// otra fecha" is the escape hatch for the real "the box arrived the next
+// day"-style case.
+function reporteFechaKeyboard(): InlineKeyboardMarkup {
+	return keyboard([
+		[button('Usar hoy', encodeCb(['rh']))],
+		[button('Escribir otra fecha', encodeCb(['rf']))],
+		[button('❌ Cancelar', encodeCb(['x']))],
+		menuButtonRow(),
+	]);
+}
+
+const REPORTE_FECHA_LABEL: Record<'entrega' | 'inicio' | 'cierre', string> = {
+	entrega: 'entrega',
+	inicio: 'inicio',
+	cierre: 'cierre',
+};
+
+/**
+ * Starts the update for whichever step the selected report is currently at,
+ * and stores a 'reporte'-kind flow carrying its rowNumber/color forward.
+ * Branches by the report's TIPO first, since tinta and limpieza/correctivo
+ * use different ESTADO vocabularies (TintaEstado vs VisitaEstado) sharing
+ * the same ESTADO column: tinta goes pendiente de pedido -> levantamiento,
+ * esperando entrega -> entrega; limpieza/correctivo goes pendiente -> inicio,
+ * en proceso -> cierre. The report's terminal ESTADO ('entregado'/'cerrado')
+ * shouldn't reach here (findOpenReportsByIp already excludes it) but is
+ * guarded anyway, same defense-in-depth spirit as the rest of this file.
+ *
+ * levantamiento is unaffected by the date-defaulting redesign below (it
+ * never asked for a date -- see REPORTE_LEVANTAMIENTO_PROMPT's neighboring
+ * comment). entrega/inicio/cierre now open on reporteFechaKeyboard's
+ * Usar-hoy/Escribir-otra-fecha screen instead of an immediate force_reply.
+ */
+async function beginReporteUpdate(env: Env, userId: string, chatId: number, ip: string, report: FoundReporteRow): Promise<void> {
+	const tipo = report.row[2];
+	const estado = report.row[5];
+	const color = report.row[3];
+	const isTinta = tipo === 'tinta';
+
+	const openEstados = isTinta ? ['pendiente de pedido', 'esperando entrega'] : ['pendiente', 'en proceso'];
+	if (!openEstados.includes(estado)) {
+		const colorSuffix = color ? ` (${color})` : '';
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `El reporte de ${ip}${colorSuffix} ya no está abierto.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+
+	const reporteStage: NonNullable<FlowState['reporteStage']> = isTinta
+		? estado === 'pendiente de pedido'
+			? 'levantamiento'
+			: 'entrega'
+		: estado === 'pendiente'
+			? 'inicio'
+			: 'cierre';
+
+	const now = Date.now();
+	const baseFlow: FlowState = {
+		v: 1,
+		kind: 'reporte',
+		domain: 'impresora',
+		key: ip,
+		reporteStage,
+		reporteRowNumber: report.rowNumber,
+		reporteColor: color,
+		chatId,
+		promptMessageId: 0,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+
+	if (reporteStage === 'levantamiento') {
+		const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_LEVANTAMIENTO_PROMPT, {
+			reply_markup: { force_reply: true },
+		});
+		await putFlow(env.FLOW_KV, userId, { ...baseFlow, promptMessageId: await extractSentMessageId(promptResponse) });
+		return;
+	}
+
+	// entrega/inicio/cierre: no promptMessageId yet -- nothing is force_reply-ing
+	// at this point, only the date-decision buttons below, and no plain text
+	// reply reaches handleFlowReply without an active force_reply to quote.
+	await putFlow(env.FLOW_KV, userId, baseFlow);
+	const today = todayInMexicoCity();
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`Fecha de ${REPORTE_FECHA_LABEL[reporteStage]} para ${ip}: ${today} (hoy).\n¿La usamos o quieres escribir otra fecha?`,
+		{ reply_markup: reporteFechaKeyboard() },
+	);
+}
+
+/** Tapping "Usar hoy" on reporteFechaKeyboard -- feeds today's date through
+ * handleReporteValueReply exactly as if the user had typed it, reusing 100%
+ * of its validation/summary/next-step logic (today's date always matches
+ * REPORTE_ENTREGA_DATE_PATTERN, so this can never fail validation). */
+async function handleReporteFechaHoyTap(env: Env, callbackQuery: any): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'reporte') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED, { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+
+	await handleReporteValueReply(env, userId, chatId, flow, todayInMexicoCity());
+}
+
+/** Tapping "Escribir otra fecha" on reporteFechaKeyboard -- sends the same
+ * force_reply prompt this stage used to open with unconditionally. */
+async function handleReporteFechaEscribirTap(env: Env, callbackQuery: any): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'reporte') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED, { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+
+	const promptText =
+		flow.reporteStage === 'entrega'
+			? REPORTE_ENTREGA_PROMPT
+			: flow.reporteStage === 'inicio'
+				? REPORTE_INICIO_PROMPT
+				: REPORTE_CIERRE_FECHA_PROMPT;
+
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, promptText, { reply_markup: { force_reply: true } });
+	await putFlow(env.FLOW_KV, userId, { ...flow, promptMessageId: await extractSentMessageId(promptResponse) });
+}
+
+async function handleReportesActualizarPrompt(env: Env, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.editar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTES_ACTUALIZAR_PROMPT, { reply_markup: { force_reply: true } });
+}
+
+// Stateless, like handleTonerListarReply/handleConsultar's reply handling: no
+// FlowState needed until a single report is actually selected -- only then
+// does beginReporteUpdate start one.
+async function handleReportesActualizarReply(env: Env, userId: string, chatId: number, input: string, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.editar)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const resolution = await resolveIdentifier(accessToken, env.SHEET_ID, DOMAINS.impresora, input);
+
+	if (resolution.kind === 'not-found') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No encontré ninguna impresora con "${input}".`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+	if (resolution.kind === 'ambiguous') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+
+	const ip = resolution.row.row[0];
+	const openReports = await findOpenReportsByIp(accessToken, env.SHEET_ID, ip);
+
+	if (openReports.length === 0) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No hay reportes pendientes para ${ip}.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+	if (openReports.length === 1) {
+		await beginReporteUpdate(env, userId, chatId, ip, openReports[0]);
+		return;
+	}
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Hay ${openReports.length} reportes abiertos para ${ip}, elige uno:`, {
+		reply_markup: reportesAmbiguousKeyboard(ip, openReports),
+	});
+}
+
+async function handleReporteValueReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const value = text.trim();
+
+	if (flow.reporteStage === 'levantamiento') {
+		if (!value) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe el # de reporte del proveedor.');
+			return;
+		}
+		await putFlow(env.FLOW_KV, userId, { ...flow, value });
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			`¿Registrar levantamiento del reporte de ${flow.key} (${flow.reporteColor})? # Reporte proveedor: ${value}`,
+			{ reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]) },
+		);
+		return;
+	}
+
+	if (flow.reporteStage === 'entrega') {
+		if (!REPORTE_ENTREGA_DATE_PATTERN.test(value)) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Fecha inválida. Escribe la fecha de entrega en formato YYYY-MM-DD.');
+			return;
+		}
+		await putFlow(env.FLOW_KV, userId, { ...flow, value });
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			`¿Registrar entrega del reporte de ${flow.key} (${flow.reporteColor}) con fecha ${value}?`,
+			{
+				reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+			},
+		);
+		return;
+	}
+
+	if (flow.reporteStage === 'inicio') {
+		if (!REPORTE_ENTREGA_DATE_PATTERN.test(value)) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Fecha inválida. Escribe la fecha de inicio en formato YYYY-MM-DD.');
+			return;
+		}
+		await putFlow(env.FLOW_KV, userId, { ...flow, value });
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Registrar inicio del reporte de ${flow.key} con fecha ${value}?`, {
+			reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+		});
+		return;
+	}
+
+	if (flow.reporteStage === 'cierre') {
+		if (!REPORTE_ENTREGA_DATE_PATTERN.test(value)) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Fecha inválida. Escribe la fecha de cierre en formato YYYY-MM-DD.');
+			return;
+		}
+		const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CIERRE_OBSERVACIONES_PROMPT, {
+			reply_markup: { force_reply: true },
+		});
+		await putFlow(env.FLOW_KV, userId, {
+			...flow,
+			reporteStage: 'cierre-observaciones',
+			reporteFechaCierre: value,
+			promptMessageId: await extractSentMessageId(promptResponse),
+		});
+		return;
+	}
+
+	// cierre-observaciones: "-" (or blank) opts out, any other text is kept as-is.
+	const observaciones = value === '-' ? '' : value;
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: observaciones });
+	const obsLine = observaciones ? `\nObservaciones: ${observaciones}` : '';
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`¿Registrar cierre del reporte de ${flow.key} con fecha ${flow.reporteFechaCierre}?${obsLine}`,
+		{ reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]) },
+	);
+}
+
 // ip-libre has no Consultar: tapping a row in Listar shows this minimal
 // detail screen (the IP itself, plus a Borrar button) instead of a full
 // field card. Sent as a new message, same as the consultar row-tap card.
-async function handleIpDetail(env: Env, chatId: number, domain: DomainConfig, key: string | undefined): Promise<void> {
+async function handleIpDetail(env: Env, chatId: number, domain: DomainConfig, key: string | undefined, role: Role): Promise<void> {
 	if (!key) return;
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, key, {
-		reply_markup: keyboard([[button('🗑️ Borrar', encodeCb(['b', domain.letter, key]))], menuButtonRow()]),
-	});
+	// A non-admin sees just the IP text with the Menú row: no Borrar option,
+	// no error -- it simply isn't offered.
+	const rows = hasRole(role, 'admin') ? [[button('🗑️ Borrar', encodeCb(['b', domain.letter, key]))], menuButtonRow()] : [menuButtonRow()];
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, key, { reply_markup: keyboard(rows) });
 }
 
 // Tapping "🗑️ Borrar" transforms the detail card in place (editMessageText,
@@ -455,16 +2104,110 @@ async function handleBorrarPrompt(env: Env, callbackQuery: any, domain: DomainCo
 	});
 }
 
+// "Pedir al proveedor" tapping this button IS the decision -- it only opens
+// a tinta report, non-destructive and easy to correct later, so no separate
+// Confirmar/Cancelar is needed here (unlike "Ya tengo stock" below, which
+// deducts real stock and does show its own confirm step). Re-checks editor+
+// here, same defense-in-depth reasoning as every other confirm-adjacent
+// callback in this file.
+async function handleStockPedirTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const userLabel = userLabelFor(callbackQuery.from);
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+
+	await createTintaReport(accessToken, env.SHEET_ID, {
+		ip,
+		modelo,
+		color: colorId,
+		descripcion: `Tóner ${colorId} bajo, pedido generado desde una lectura de tóner`,
+	});
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'crear',
+		domain: 'reportes',
+		key: ip,
+		detail: `Reporte de tinta creado (${colorId})`,
+	});
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Creé un reporte de tinta para ${ip} (${colorId}). Quedó pendiente de pedido.`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
+}
+
+// First tap on "Ya tengo stock, no hace falta pedir": shows a Confirmar/
+// Cancelar step rather than consuming immediately -- this used to consume on
+// the spot with no way to back out, which bit the project owner in practice
+// (a tap they weren't ready to commit to silently deducted stock). No
+// FlowState needed: colorId+ip travel in the Confirmar button's own
+// callback_data (kind 'sc'), same stateless shape as sp/su themselves; ❌
+// Cancelar reuses the generic 'x' kind (handleCancelFlow already tolerates
+// "no active FlowState" fine, replying a plain "Cancelado.").
+async function handleStockUsarTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
+	const chatId = callbackQuery.message.chat.id;
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Confirmas que ya tienes stock de ${modelo} ${colorId}? Se restará 1 del stock.`, {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['sc', colorId, ip])), button('❌ Cancelar', encodeCb(['x']))]]),
+	});
+}
+
+// Confirmar tap from handleStockUsarTap's screen above: the actual
+// consumeStock write happens only here. Re-resolves modelo fresh (D5: never
+// trust anything cached across the request boundary that separated the first
+// tap from this one) right before the real write.
+async function handleStockUsarConfirmTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const userLabel = userLabelFor(callbackQuery.from);
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+
+	const consumed = await consumeStock(accessToken, env.SHEET_ID, ip, colorId);
+	if (!consumed) {
+		// A race since the follow-up message was sent (someone else consumed it
+		// first, or it was already at 0) -- tell the user clearly rather than
+		// silently "succeeding".
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No había stock disponible de ${modelo} ${colorId} al confirmar. No desconté nada.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return;
+	}
+
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'editar',
+		domain: 'stock',
+		key: ip,
+		detail: `Consumida 1 unidad de ${modelo} ${colorId}`,
+	});
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Usé una unidad de stock de ${modelo} ${colorId} para ${ip}.`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
+}
+
 async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message?.chat?.id;
 	const messageId = callbackQuery.message?.message_id;
-	const allowedIds = env.ALLOWED_USER_IDS.split(',');
+	const roles = parseUserRoles(env.ALLOWED_USER_IDS);
+	const role = roles.get(userId);
 
 	let alert: Alert;
 
 	try {
-		if (!allowedIds.includes(userId)) {
+		if (!role) {
 			alert = { text: NOT_ALLOWED, show_alert: true };
 			return;
 		}
@@ -476,44 +2219,206 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			// no-op page-indicator button — acknowledge only, nothing to do.
 		} else if (kind === 'c' && domain) {
 			if (domain.actions.includes('consultar')) {
-				await handleConsultar(env, chatId, domain, rest[0]);
+				await handleConsultar(env, chatId, domain, rest[0], role);
 			} else {
-				await handleIpDetail(env, chatId, domain, rest[0]);
+				await handleIpDetail(env, chatId, domain, rest[0], role);
 			}
 		} else if (kind === 'b' && domain && rest[0]) {
-			await handleBorrarPrompt(env, callbackQuery, domain, rest[0]);
+			if (!hasRole(role, 'admin')) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleBorrarPrompt(env, callbackQuery, domain, rest[0]);
+			}
 		} else if (kind === 'l' && domain) {
 			const page = Number(rest[0]) || 1;
 			const { text, markup } = await buildListarPage(env, domain, page);
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 		} else if (kind === 'f' && domain && rest[0] && domain.fields.some((f) => f.id === rest[1] && f.editable)) {
-			await handleFieldPick(env, callbackQuery, domain, rest[0], rest[1]);
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleFieldPick(env, callbackQuery, domain, rest[0], rest[1]);
+			}
 		} else if (kind === 'd' && domain) {
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué quieres hacer con ${domain.label.toLowerCase()}?`, {
-				reply_markup: actionMenuKeyboard(domain),
+				reply_markup: actionMenuKeyboard(domain, role),
 			});
+		} else if (kind === 'd' && letter === TONER_LETTER) {
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué quieres hacer con ${TONER_LABEL.toLowerCase()}?`, {
+				reply_markup: tonerActionMenuKeyboard(role),
+			});
+		} else if (kind === 'd' && letter === REPORTES_LETTER) {
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué quieres hacer con ${REPORTES_LABEL.toLowerCase()}?`, {
+				reply_markup: reportesActionMenuKeyboard(role),
+			});
+		} else if (kind === 'd' && letter === STOCK_LETTER) {
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué quieres hacer con ${STOCK_LABEL.toLowerCase()}?`, {
+				reply_markup: stockActionMenuKeyboard(role),
+			});
+		} else if (kind === 'rl') {
+			if (!hasRole(role, ACTION_ROLE.listar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				const { text, markup } = await buildReportesListarPage(env, 1);
+				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
+			}
+		} else if (kind === 'ru') {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReportesActualizarPrompt(env, chatId, role);
+			}
+		} else if (kind === 'rp') {
+			// 'rp' repurposes the `letter` slot for the page number (no domain
+			// letter needed -- Listar reportes is global), same as 'tp' does for ip.
+			const page = Number(letter) || 1;
+			const { text, markup } = await buildReportesListarPage(env, page);
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
+		} else if (kind === 'rr' && letter && rest[0]) {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				// Re-resolve fresh rather than trusting the ambiguous pick list's
+				// stale snapshot (defense in depth, D5 spirit) -- also the only way
+				// to recover TIPO/ESTADO/COLOR, which the pick list's callback_data
+				// doesn't carry (it only carries ip+rowNumber to stay well under
+				// encodeCb's 64-byte limit). findOpenReportsByIp (not the
+				// tinta-only findOpenTintaReportsByIp) since this pick list can mix
+				// any TIPO for the same ip.
+				const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+				const openReports = await findOpenReportsByIp(accessToken, env.SHEET_ID, letter);
+				const rowNumber = Number(rest[0]);
+				const report = openReports.find((r) => r.rowNumber === rowNumber);
+				if (!report) {
+					alert = { text: 'Ese reporte ya no está abierto.', show_alert: true };
+				} else {
+					await beginReporteUpdate(env, userId, chatId, letter, report);
+				}
+			}
+		} else if (kind === 'rh') {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReporteFechaHoyTap(env, callbackQuery);
+			}
+		} else if (kind === 'rf') {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReporteFechaEscribirTap(env, callbackQuery);
+			}
+		} else if (kind === 'rn') {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReportesCrearPrompt(env, userId, chatId, role);
+			}
+		} else if (kind === 'rcl' && letter) {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReportesCrearLimpiezaTap(env, callbackQuery, letter);
+			}
+		} else if (kind === 'rcc' && letter) {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReportesCrearCorrectivoTap(env, callbackQuery, letter);
+			}
+		} else if (kind === 'kl') {
+			if (!hasRole(role, ACTION_ROLE.listar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				const { text, markup } = await buildStockListarPage(env, 1);
+				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
+			}
+		} else if (kind === 'kg') {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleStockAgregarPrompt(env, userId, chatId, role);
+			}
+		} else if (kind === 'ks' && letter && rest[0]) {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleStockAgregarColorTap(env, callbackQuery, letter, rest[0]);
+			}
+		} else if (kind === 'kp') {
+			// Same 'letter'-as-page repurposing as 'rp' above.
+			const page = Number(letter) || 1;
+			const { text, markup } = await buildStockListarPage(env, page);
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
+		} else if (kind === 'sp' && letter && rest[0]) {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleStockPedirTap(env, callbackQuery, letter, rest[0]);
+			}
+		} else if (kind === 'su' && letter && rest[0]) {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleStockUsarTap(env, callbackQuery, letter, rest[0]);
+			}
+		} else if (kind === 'sc' && letter && rest[0]) {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleStockUsarConfirmTap(env, callbackQuery, letter, rest[0]);
+			}
+		} else if (kind === 'tc') {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleTonerCrearPrompt(env, userId, chatId, role);
+			}
+		} else if (kind === 'tl') {
+			if (!hasRole(role, ACTION_ROLE.listar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleTonerListarPrompt(env, chatId, role);
+			}
+		} else if (kind === 'ti') {
+			if (!hasRole(role, ACTION_ROLE.listar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleTonerInformePrompt(env, chatId, role);
+			}
+		} else if (kind === 'tp' && rest[0]) {
+			// rest here is [ip, page] -- 'tp' has no domain letter, so `letter`
+			// itself holds the ip and rest[0] the page (decodeCb's 2nd part).
+			const page = Number(rest[0]) || 1;
+			const { text, markup } = await buildTonerListarPage(env, letter!, page);
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 		} else if (kind === 'm') {
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 		} else if (kind === 'v' && domain && rest[0]) {
-			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué campo de ${rest[0]} quieres editar?`, {
-				reply_markup: fieldPickKeyboard(domain, rest[0]),
-			});
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `¿Qué campo de ${rest[0]} quieres editar?`, {
+					reply_markup: fieldPickKeyboard(domain, rest[0]),
+				});
+			}
 		} else if (kind === 'a') {
 			const route = resolveAlias(letter ?? '');
 			if (!route) {
 				alert = { text: 'Acción no reconocida.', show_alert: true };
+			} else if (!hasRole(role, ACTION_ROLE[route.action])) {
+				alert = insufficientRoleAlert();
 			} else if (route.action === 'listar') {
 				const { text, markup } = await buildListarPage(env, route.domain, 1);
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 			} else if (route.action === 'consultar') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, consultarPromptText(route.domain), { reply_markup: { force_reply: true } });
 			} else if (route.action === 'crear') {
-				await handleCrearPrompt(env, userId, chatId, route.domain);
+				await handleCrearPrompt(env, userId, chatId, route.domain, role);
 			} else {
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `Uso: ${aliasFor(route.action, route.domain.id)} <clave>.`);
 			}
 		} else if (kind === 'y') {
-			alert = await handleConfirmFlow(env, callbackQuery);
+			alert = await handleConfirmFlow(env, callbackQuery, role);
 		} else if (kind === 'x') {
 			await handleCancelFlow(env, callbackQuery);
 		} else {
@@ -545,27 +2450,42 @@ export default {
 
 		const userId = String(message.from.id);
 		const chatId = message.chat.id;
-		const allowedIds = env.ALLOWED_USER_IDS.split(',');
+		const roles = parseUserRoles(env.ALLOWED_USER_IDS);
+		const role = roles.get(userId);
 
-		if (!allowedIds.includes(userId)) {
+		if (!role) {
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, NOT_ALLOWED);
 			return new Response('ok');
 		}
 
 		if (message.reply_to_message) {
 			const consultarDomain = CONSULTAR_PROMPT_DOMAIN[message.reply_to_message.text ?? ''];
+			const isTonerListarPrompt = message.reply_to_message.text === TONER_LISTAR_PROMPT;
+			const isReportesActualizarPrompt = message.reply_to_message.text === REPORTES_ACTUALIZAR_PROMPT;
 			try {
 				if (consultarDomain) {
 					if (isCancelWord(message.text)) {
-						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.');
+						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.', { reply_markup: keyboard([menuButtonRow()]) });
 					} else {
-						await handleConsultar(env, chatId, consultarDomain, message.text.trim());
+						await handleConsultar(env, chatId, consultarDomain, message.text.trim(), role);
+					}
+				} else if (isTonerListarPrompt) {
+					if (isCancelWord(message.text)) {
+						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.', { reply_markup: keyboard([menuButtonRow()]) });
+					} else {
+						await handleTonerListarReply(env, chatId, message.text.trim(), role);
+					}
+				} else if (isReportesActualizarPrompt) {
+					if (isCancelWord(message.text)) {
+						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Consulta cancelada.', { reply_markup: keyboard([menuButtonRow()]) });
+					} else {
+						await handleReportesActualizarReply(env, userId, chatId, message.text.trim(), role);
 					}
 				} else {
-					await handleFlowReply(env, userId, chatId, message);
+					await handleFlowReply(env, userId, chatId, message, role);
 				}
 			} catch (err) {
-				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR);
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR, { reply_markup: keyboard([menuButtonRow()]) });
 				console.error(err);
 			}
 			return new Response('ok');
@@ -578,52 +2498,163 @@ export default {
 			if (command === '/admin_fix_servidor_header') {
 				// TEMPORARY: confirms/creates the real "ULTIMA ACTUALIZACION" header
 				// in Servidores. Remove this branch once confirmed (see ensureHeader).
-				const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-				const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS.servidor, 'ultima-actualizacion');
-				await sendMessage(
-					env.TELEGRAM_BOT_TOKEN,
-					chatId,
-					result.wrote
-						? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en D1 de Servidores.`
-						: `Ya existía: "${result.before}". No toqué nada.`,
-				);
+				// Gated behind admin now that roles exist -- previously anyone in
+				// ALLOWED_USER_IDS at all could run it.
+				if (!hasRole(role, 'admin')) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				} else {
+					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+					const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS.servidor, 'ultima-actualizacion');
+					await sendMessage(
+						env.TELEGRAM_BOT_TOKEN,
+						chatId,
+						result.wrote
+							? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en D1 de Servidores.`
+							: `Ya existía: "${result.before}". No toqué nada.`,
+					);
+				}
 			} else if (command === '/admin_fix_ip_libres_header') {
 				// TEMPORARY: confirms/creates the real "ULTIMA ACTUALIZACION" header
 				// in IPs Libres (column B does not exist there yet). Remove this
 				// branch once confirmed (see ensureHeader and /admin_fix_servidor_header above).
-				const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-				const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS['ip-libre'], 'ultima-actualizacion');
-				await sendMessage(
-					env.TELEGRAM_BOT_TOKEN,
-					chatId,
-					result.wrote
-						? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en B1 de IPs Libres.`
-						: `Ya existía: "${result.before}". No toqué nada.`,
-				);
+				// Gated behind admin now that roles exist, same as above.
+				if (!hasRole(role, 'admin')) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				} else {
+					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+					const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS['ip-libre'], 'ultima-actualizacion');
+					await sendMessage(
+						env.TELEGRAM_BOT_TOKEN,
+						chatId,
+						result.wrote
+							? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en B1 de IPs Libres.`
+							: `Ya existía: "${result.before}". No toqué nada.`,
+					);
+				}
+			} else if (command === '/admin_fix_impresora_tipo_header') {
+				// TEMPORARY: confirms the "TIPO" header cell in Impresoras matches
+				// (it already exists with real B/N|COLOR data per the user -- this is
+				// read-only in that case, same as the other /admin_fix_* commands).
+				// Remove this branch once confirmed (see ensureHeader above).
+				if (!hasRole(role, 'admin')) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				} else {
+					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+					const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS.impresora, 'tipo');
+					await sendMessage(
+						env.TELEGRAM_BOT_TOKEN,
+						chatId,
+						result.wrote
+							? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "TIPO" en H1 de Impresoras.`
+							: `Ya existía: "${result.before}". No toqué nada.`,
+					);
+				}
+			} else if (command === '/admin_seed_lecturas_toner') {
+				// TEMPORARY: one-time data migration. Writes each historical reading
+				// below (extracted from the user's legacy spreadsheet, already
+				// correctly split negro-only vs full-color) via logTonerReading,
+				// tagged as "Migración inicial" rather than a real user. Does not
+				// re-derive or validate TIPO -- the rows are written as given.
+				// Remove this branch once the migration is confirmed done.
+				if (!hasRole(role, 'admin')) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				} else {
+					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+					let writtenCount = 0;
+					let failedCount = 0;
+
+					for (const reading of LECTURAS_TONER_SEED) {
+						try {
+							await logTonerReading(accessToken, env.SHEET_ID, { ...reading, capturadoPor: TONER_SEED_CAPTURADO_POR });
+							writtenCount++;
+						} catch (err) {
+							console.error('Failed to seed toner reading:', reading.ip, err);
+							failedCount++;
+						}
+					}
+
+					await sendMessage(
+						env.TELEGRAM_BOT_TOKEN,
+						chatId,
+						`Escribí ${writtenCount} lectura(s) de tóner.${failedCount > 0 ? ` Fallaron ${failedCount}.` : ''}`,
+					);
+				}
+			} else if (command === '/admin_seed_stock_por_impresora') {
+				// TEMPORARY: one-time data seed. Writes "Stock de Consumibles" in the
+				// per-printer (IP) shape (IP, MODELO, NEGRO, AZUL, ROSA, AMARILLO,
+				// ULTIMA ACTUALIZACION) from the real, known-good original 16-unit
+				// dataset -- NOT a transformation of whatever is currently in the
+				// sheet, since an earlier migration already collapsed that data down
+				// to a per-MODELO+COLOR pool (losing which IP each unit belonged to).
+				// Idempotent: safe to run more than once (a no-op once already
+				// seeded). Remove this branch once run in production and confirmed.
+				// See seedStockPorImpresora's doc comment for the exact source data.
+				if (!hasRole(role, 'admin')) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+				} else {
+					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+					const result = await seedStockPorImpresora(accessToken, env.SHEET_ID);
+
+					if (result.status === 'already-seeded') {
+						await sendMessage(
+							env.TELEGRAM_BOT_TOKEN,
+							chatId,
+							'"Stock de Consumibles" ya está en el formato por impresora (IP, MODELO, NEGRO, AZUL, ROSA, AMARILLO, ULTIMA ACTUALIZACION). No hice ningún cambio.',
+						);
+					} else {
+						const totalUnidades = result.rows.reduce((sum, r) => sum + r.negro + r.azul + r.rosa + r.amarillo, 0);
+						const lines = [
+							`Sembré "Stock de Consumibles" en el formato por impresora: ${result.rows.length} impresora(s), ${totalUnidades} unidad(es) en total.`,
+							...result.rows.map(
+								(r) => `• ${r.ip} (${r.modelo}): negro=${r.negro}, azul=${r.azul}, rosa=${r.rosa}, amarillo=${r.amarillo}`,
+							),
+						];
+						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'));
+					}
+				}
+			} else if (command === '/nt') {
+				await handleTonerCrearPrompt(env, userId, chatId, role);
+			} else if (command === '/lt') {
+				await handleTonerListarPrompt(env, chatId, role);
+			} else if (command === '/it') {
+				await handleTonerInformePrompt(env, chatId, role);
+			} else if (command === '/ur') {
+				await handleReportesActualizarPrompt(env, chatId, role);
+			} else if (command === '/lr') {
+				await handleReportesListar(env, chatId, role);
+			} else if (command === '/nr') {
+				await handleReportesCrearPrompt(env, userId, chatId, role);
+			} else if (command === '/gk') {
+				await handleStockAgregarPrompt(env, userId, chatId, role);
+			} else if (command === '/lk') {
+				await handleStockListar(env, chatId, role);
 			} else if (command === '/menu') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 			} else if (command === '/consultar' || command === '/editar') {
-				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, DEPRECATION_NOTICE);
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, DEPRECATION_NOTICE, { reply_markup: keyboard([menuButtonRow()]) });
 			} else if (!command.startsWith('/')) {
 				// No leading slash: treat the whole message as an equipo control
 				// number and consult it directly, no /ce needed.
-				await handleConsultar(env, chatId, DOMAINS.equipo, message.text.trim());
+				await handleConsultar(env, chatId, DOMAINS.equipo, message.text.trim(), role);
 			} else {
 				const route = resolveAlias(command);
 				if (!route) {
 					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
 				} else if (route.action === 'consultar') {
-					await handleConsultar(env, chatId, route.domain, parts[1]);
+					// parts[1] alone would silently truncate a space-separated multi-key
+					// query (e.g. "/ce EQ-01 EQ-05") to just its first key -- join
+					// everything after the command instead.
+					await handleConsultar(env, chatId, route.domain, parts.slice(1).join(' ') || undefined, role);
 				} else if (route.action === 'editar') {
-					await handleEditar(env, chatId, route.domain, parts);
+					await handleEditar(env, chatId, route.domain, parts, role);
 				} else if (route.action === 'listar') {
 					await handleListar(env, chatId, route.domain);
 				} else {
-					await handleCrearPrompt(env, userId, chatId, route.domain);
+					await handleCrearPrompt(env, userId, chatId, route.domain, role);
 				}
 			}
 		} catch (err) {
-			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR);
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR, { reply_markup: keyboard([menuButtonRow()]) });
 			console.error(err);
 		}
 

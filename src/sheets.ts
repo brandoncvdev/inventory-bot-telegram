@@ -1,4 +1,4 @@
-import { columnLetter, quoteSheetName, rangeOf, type DomainConfig } from './domains';
+import { columnLetter, keyIndexOf, quoteSheetName, rangeOf, type DomainConfig } from './domains';
 
 export interface FoundRow {
 	rowNumber: number;
@@ -27,7 +27,12 @@ export async function fetchRows(
 
 export async function findRowByKey(accessToken: string, sheetId: string, domain: DomainConfig, key: string): Promise<FoundRow | null> {
 	const { rows } = await fetchRows(accessToken, sheetId, domain);
-	const dataIndex = rows.findIndex((row) => row[0] === key);
+	// Real cells sometimes carry a stray leading/trailing space from manual
+	// entry; trim both sides so that doesn't silently break an otherwise-exact
+	// match (same reasoning as the header-comparison tolerance in updateCells).
+	const needle = key.trim();
+	const keyIndex = keyIndexOf(domain);
+	const dataIndex = rows.findIndex((row) => (row[keyIndex] ?? '').trim() === needle);
 	if (dataIndex === -1) return null;
 	return { rowNumber: dataIndex + 2, row: rows[dataIndex] };
 }

@@ -9,8 +9,13 @@ GOOGLE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\nPLACEHOLDER\n-----END PRIVATE K
 # Token del bot de Telegram (obtenido de @BotFather)
 TELEGRAM_BOT_TOKEN=000000000:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
-# IDs de usuario de Telegram permitidos, separados por coma
-ALLOWED_USER_IDS=111111111,222222222
+# IDs de usuario de Telegram permitidos, separados por coma, con su rol:
+# "id:rol" donde rol es viewer | editor | admin (viewer: consultar/listar;
+# editor: + editar/crear; admin: + borrar y los comandos /admin_fix_*).
+# Un id sin ":rol" (formato viejo) se trata como admin -- shim de migración
+# para que un despliegue existente no quede bloqueado al actualizar el bot.
+# Un rol no reconocido no otorga acceso (falla cerrado, no abierto).
+ALLOWED_USER_IDS=111111111:admin,222222222:editor,333333333:viewer
 
 # Secreto para validar el header X-Telegram-Bot-Api-Secret-Token del webhook
 WEBHOOK_SECRET=change-me

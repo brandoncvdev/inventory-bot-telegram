@@ -22,6 +22,16 @@ export interface DomainConfig {
 	autoStamp?: { fieldId: string };
 	/** fieldId consultar falls back to searching (case-insensitive substring) when the exact key lookup misses. */
 	searchField?: string;
+	/**
+	 * fieldId that identifies a row (findRowByKey, callback_data identifiers,
+	 * edit/delete targeting, etc. -- see keyIndexOf/keyOf below). Historically
+	 * this was always fields[0] (column A), so a lot of code used row[0] as a
+	 * shorthand for "the key". That's no longer guaranteed: equipo's real
+	 * sheet ("Inventario Equipos") has its key column (NO. CONTROL) last, not
+	 * first. keyFieldId decouples "which field is the key" from "which column
+	 * it lives in" -- always resolve it via keyIndexOf/keyOf, never assume 0.
+	 */
+	keyFieldId: string;
 }
 
 export const DOMAINS: Record<DomainId, DomainConfig> = {
@@ -29,14 +39,16 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 		id: 'equipo',
 		letter: 'e',
 		label: 'Equipo',
-		tab: 'Control QR',
+		tab: 'Inventario Equipos',
+		keyFieldId: 'no-control',
 		fields: [
-			{ id: 'no-control', label: 'No. Control', sheetHeader: 'NO. CONTROL', editable: false },
 			{ id: 'usuario', label: 'Usuario', sheetHeader: 'USUARIO', editable: true },
 			{ id: 'ip', label: 'IP', sheetHeader: 'IP', editable: true },
+			{ id: 'mac', label: 'MAC Address', sheetHeader: 'MAC ADDRESS', editable: true },
 			{ id: 'hostname', label: 'Hostname', sheetHeader: 'HOSTNAME', editable: true },
 			{ id: 'direccion', label: 'Dirección', sheetHeader: 'DIRECCION', editable: true },
 			{ id: 'subdireccion', label: 'Subdirección', sheetHeader: 'SUBDIRECCION', editable: true },
+			{ id: 'no-control', label: 'No. Control', sheetHeader: 'NO. CONTROL', editable: false },
 		],
 		actions: ['consultar', 'editar', 'listar'],
 		// Usuario + IP only (no. control dropped from display): IP is what's
@@ -44,7 +56,7 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 		// \n splits it onto its own line so it isn't lost in one dense line.
 		// NOTE: unconfirmed whether Telegram inline buttons render \n as a real
 		// line break vs. collapsing it -- verify live after deploy.
-		listLabel: (row) => `${row[1]}\n${row[2]}`,
+		listLabel: (row) => `${row[0]}\n${row[1]}`,
 		searchField: 'usuario',
 	},
 	servidor: {
@@ -52,6 +64,7 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 		letter: 's',
 		label: 'Servidor',
 		tab: 'Servidores',
+		keyFieldId: 'ip',
 		fields: [
 			{ id: 'ip', label: 'IP', sheetHeader: 'IP', editable: false },
 			{ id: 'nombre', label: 'NOMBRE', sheetHeader: 'NOMBRE', editable: true },
@@ -70,6 +83,7 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 		letter: 'i',
 		label: 'Impresora',
 		tab: 'Impresoras',
+		keyFieldId: 'ip',
 		fields: [
 			{ id: 'ip', label: 'IP', sheetHeader: 'IP', editable: false },
 			{ id: 'ubicacion', label: 'UBICACION', sheetHeader: 'UBICACION', editable: true },
@@ -88,6 +102,7 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 		letter: 'f',
 		label: 'IP Libre',
 		tab: 'IPs Libres',
+		keyFieldId: 'ip',
 		fields: [
 			{ id: 'ip', label: 'IP libre', sheetHeader: 'IP LIBRE', editable: true },
 			{ id: 'ultima-actualizacion', label: 'Última actualización', sheetHeader: 'ULTIMA ACTUALIZACION', editable: false },
@@ -99,6 +114,16 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 		autoStamp: { fieldId: 'ultima-actualizacion' },
 	},
 };
+
+/** Index of the domain's designated key field within `fields` -- see keyFieldId's doc comment. */
+export function keyIndexOf(domain: DomainConfig): number {
+	return domain.fields.findIndex((f) => f.id === domain.keyFieldId);
+}
+
+/** The domain's identifying value for a fetched row, resolved by keyFieldId rather than assumed at row[0]. */
+export function keyOf(domain: DomainConfig, row: string[]): string {
+	return row[keyIndexOf(domain)] ?? '';
+}
 
 export function columnLetter(index: number): string {
 	return String.fromCharCode(65 + index);

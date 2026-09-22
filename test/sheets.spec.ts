@@ -38,8 +38,8 @@ describe('sheets.ts', () => {
 			fetchSpy.mockResolvedValue(
 				jsonResponse({
 					values: [
-						['no-control', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion'],
-						['EQ-01', 'jperez', '10.0.0.1', 'PC-01', 'Piso 3', 'Sistemas'],
+						['usuario', 'ip', 'mac address', 'hostname', 'direccion', 'subdireccion', 'no-control'],
+						['jperez', '10.0.0.1', '00:11:22:33:44:55', 'PC-01', 'Piso 3', 'Sistemas', 'EQ-01'],
 					],
 				}),
 			);
@@ -47,10 +47,12 @@ describe('sheets.ts', () => {
 			const result = await fetchRows(TOKEN, SHEET_ID, DOMAINS.equipo);
 
 			const [url, init] = fetchSpy.mock.calls[0];
-			expect(url).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent("'Control QR'!A:F")}`);
+			expect(url).toBe(
+				`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent("'Inventario Equipos'!A:G")}`,
+			);
 			expect((init as RequestInit).headers).toMatchObject({ Authorization: `Bearer ${TOKEN}` });
-			expect(result.header).toEqual(['no-control', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion']);
-			expect(result.rows).toEqual([['EQ-01', 'jperez', '10.0.0.1', 'PC-01', 'Piso 3', 'Sistemas']]);
+			expect(result.header).toEqual(['usuario', 'ip', 'mac address', 'hostname', 'direccion', 'subdireccion', 'no-control']);
+			expect(result.rows).toEqual([['jperez', '10.0.0.1', '00:11:22:33:44:55', 'PC-01', 'Piso 3', 'Sistemas', 'EQ-01']]);
 		});
 
 		it('builds a safe encoded URL for the Impresoras domain whose header contains "#"', async () => {
@@ -70,7 +72,7 @@ describe('sheets.ts', () => {
 
 	describe('findRowByKey', () => {
 		it('returns null when the key is not found', async () => {
-			fetchSpy.mockResolvedValue(jsonResponse({ values: [['no-control', 'usuario']] }));
+			fetchSpy.mockResolvedValue(jsonResponse({ values: [['usuario', 'no-control']] }));
 
 			expect(await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, 'NOPE')).toBeNull();
 		});
@@ -79,45 +81,46 @@ describe('sheets.ts', () => {
 			fetchSpy.mockResolvedValue(
 				jsonResponse({
 					values: [
-						['no-control', 'usuario'],
-						[' EQ-01 ', 'jperez'],
+						['usuario', 'ip', 'mac address', 'hostname', 'direccion', 'subdireccion', 'no-control'],
+						['jperez', 'a', 'b', 'c', 'd', 'e', ' EQ-01 '],
 					],
 				}),
 			);
 
-			expect(await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, 'EQ-01')).toEqual({ rowNumber: 2, row: [' EQ-01 ', 'jperez'] });
-			expect(await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, ' EQ-01 ')).toEqual({ rowNumber: 2, row: [' EQ-01 ', 'jperez'] });
+			const expected = { rowNumber: 2, row: ['jperez', 'a', 'b', 'c', 'd', 'e', ' EQ-01 '] };
+			expect(await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, 'EQ-01')).toEqual(expected);
+			expect(await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, ' EQ-01 ')).toEqual(expected);
 		});
 
-		it('resolves rowNumber as dataIndex + 2, skipping the header row', async () => {
+		it('resolves rowNumber as dataIndex + 2, skipping the header row -- and finds the key by keyFieldId (last column), not index 0', async () => {
 			fetchSpy.mockResolvedValue(
 				jsonResponse({
 					values: [
-						['no-control', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion'],
-						['EQ-01', 'a', 'b', 'c', 'd', 'e'],
-						['EQ-02', 'f', 'g', 'h', 'i', 'j'],
+						['usuario', 'ip', 'mac address', 'hostname', 'direccion', 'subdireccion', 'no-control'],
+						['a', 'b', 'c', 'd', 'e', 'f', 'EQ-01'],
+						['g', 'h', 'i', 'j', 'k', 'l', 'EQ-02'],
 					],
 				}),
 			);
 
 			const found = await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, 'EQ-02');
 
-			expect(found).toEqual({ rowNumber: 3, row: ['EQ-02', 'f', 'g', 'h', 'i', 'j'] });
+			expect(found).toEqual({ rowNumber: 3, row: ['g', 'h', 'i', 'j', 'k', 'l', 'EQ-02'] });
 		});
 
 		it('regression: a lookup key equal to the header text does NOT resolve to row 1', async () => {
 			fetchSpy.mockResolvedValue(
 				jsonResponse({
 					values: [
-						['no-control', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion'],
-						['no-control', 'weird-but-real-value', 'b', 'c', 'd', 'e'],
+						['usuario', 'ip', 'mac address', 'hostname', 'direccion', 'subdireccion', 'no-control'],
+						['weird-but-real-value', 'b', 'c', 'd', 'e', 'f', 'no-control'],
 					],
 				}),
 			);
 
 			const found = await findRowByKey(TOKEN, SHEET_ID, DOMAINS.equipo, 'no-control');
 
-			expect(found).toEqual({ rowNumber: 2, row: ['no-control', 'weird-but-real-value', 'b', 'c', 'd', 'e'] });
+			expect(found).toEqual({ rowNumber: 2, row: ['weird-but-real-value', 'b', 'c', 'd', 'e', 'f', 'no-control'] });
 		});
 	});
 
@@ -126,10 +129,10 @@ describe('sheets.ts', () => {
 			fetchSpy.mockResolvedValue(
 				jsonResponse({
 					values: [
-						['NO. CONTROL', 'USUARIO', 'IP', 'HOSTNAME', 'DIRECCION', 'SUBDIRECCION'],
-						['EQ-01', 'Juan Perez', 'a', 'b', 'c', 'd'],
-						['EQ-02', 'Ana Lopez', 'e', 'f', 'g', 'h'],
-						['EQ-03', 'juan gomez', 'i', 'j', 'k', 'l'],
+						['USUARIO', 'IP', 'MAC ADDRESS', 'HOSTNAME', 'DIRECCION', 'SUBDIRECCION', 'NO. CONTROL'],
+						['Juan Perez', 'a', 'm1', 'b', 'c', 'd', 'EQ-01'],
+						['Ana Lopez', 'e', 'm2', 'f', 'g', 'h', 'EQ-02'],
+						['juan gomez', 'i', 'm3', 'j', 'k', 'l', 'EQ-03'],
 					],
 				}),
 			);
@@ -137,8 +140,8 @@ describe('sheets.ts', () => {
 			const matches = await findRowsByField(TOKEN, SHEET_ID, DOMAINS.equipo, 'usuario', 'juan');
 
 			expect(matches).toEqual([
-				{ rowNumber: 2, row: ['EQ-01', 'Juan Perez', 'a', 'b', 'c', 'd'] },
-				{ rowNumber: 4, row: ['EQ-03', 'juan gomez', 'i', 'j', 'k', 'l'] },
+				{ rowNumber: 2, row: ['Juan Perez', 'a', 'm1', 'b', 'c', 'd', 'EQ-01'] },
+				{ rowNumber: 4, row: ['juan gomez', 'i', 'm3', 'j', 'k', 'l', 'EQ-03'] },
 			]);
 		});
 
@@ -299,7 +302,7 @@ describe('sheets.ts', () => {
 			fetchSpy
 				.mockResolvedValueOnce(
 					jsonResponse({
-						values: [['NO. CONTROL', 'USUARIO', 'IP', 'HOSTNAME', 'DIRECCION', 'SUBDIRECCION']],
+						values: [['USUARIO', 'IP', 'MAC ADDRESS', 'HOSTNAME', 'DIRECCION', 'SUBDIRECCION', 'NO. CONTROL']],
 					}),
 				)
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
@@ -312,7 +315,7 @@ describe('sheets.ts', () => {
 			const body = JSON.parse((init as RequestInit).body as string);
 			expect(body).toEqual({
 				valueInputOption: 'USER_ENTERED',
-				data: [{ range: "'Control QR'!B5", values: [['Juan Perez']] }],
+				data: [{ range: "'Inventario Equipos'!A5", values: [['Juan Perez']] }],
 			});
 		});
 
@@ -322,7 +325,7 @@ describe('sheets.ts', () => {
 					jsonResponse({
 						// Real Sheet headers are uppercase with irregular spacing; the schema in
 						// domains.ts must not have to match byte-for-byte for the write to proceed.
-						values: [[' no. control ', 'usuario', 'ip', 'hostname', 'direccion', 'subdireccion']],
+						values: [[' usuario ', 'ip', 'mac address', 'hostname', 'direccion', 'subdireccion', ' no. control ']],
 					}),
 				)
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));

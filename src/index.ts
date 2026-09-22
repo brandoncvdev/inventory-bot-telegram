@@ -1,6 +1,16 @@
 import { getGoogleAccessToken } from './google-auth';
 import { deleteRow, ensureHeader, fetchRows, findRowByKey, insertRow, updateCells, type CellUpdate, type FoundRow } from './sheets';
-import { aliasFor, DOMAINS, domainByLetter, resolveAlias, type ActionId, type DomainConfig, type DomainId } from './domains';
+import {
+	aliasFor,
+	DOMAINS,
+	domainByLetter,
+	keyIndexOf,
+	keyOf,
+	resolveAlias,
+	type ActionId,
+	type DomainConfig,
+	type DomainId,
+} from './domains';
 import { findInsertionIndex, isValidIpv4 } from './ip';
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
@@ -286,7 +296,7 @@ function notFoundText(domain: DomainConfig, key: string): string {
 }
 
 async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig, found: FoundRow, role: Role, prefix?: string) {
-	const key = found.row[0];
+	const key = keyOf(domain, found.row);
 	const fields = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
 	const text = prefix ? `${prefix}\n\n${fields}` : fields;
 	// Only offer the Editar shortcut to a role that could actually use it.
@@ -360,8 +370,9 @@ async function handleConsultar(env: Env, chatId: number, domain: DomainConfig, k
 		}
 		const found = resolution.kind === 'found' ? [resolution.row] : resolution.matches;
 		for (const f of found) {
-			if (seenKeys.has(f.row[0])) continue;
-			seenKeys.add(f.row[0]);
+			const rowKey = keyOf(domain, f.row);
+			if (seenKeys.has(rowKey)) continue;
+			seenKeys.add(rowKey);
 			matchedRows.push(f);
 		}
 	}
@@ -416,7 +427,7 @@ async function handleEditar(env: Env, chatId: number, domain: DomainConfig, part
 		return;
 	}
 
-	const realKey = resolution.row.row[0];
+	const realKey = keyOf(domain, resolution.row.row);
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué campo de ${realKey} quieres editar?`, {
 		reply_markup: fieldPickKeyboard(domain, realKey),
 	});
@@ -614,7 +625,7 @@ function matchIdentifier(domain: DomainConfig, withRowNumbers: FoundRow[], input
 
 	const ipIndex = domain.fields.findIndex((f) => f.id === 'ip');
 	const noControlIndex = domain.fields.findIndex((f) => f.id === 'no-control');
-	const identifierIndexes = [...new Set([0, ipIndex, noControlIndex].filter((i) => i !== -1))];
+	const identifierIndexes = [...new Set([keyIndexOf(domain), ipIndex, noControlIndex].filter((i) => i !== -1))];
 
 	const exact = withRowNumbers.filter(({ row }) => identifierIndexes.some((i) => (row[i] ?? '').trim() === trimmed));
 	if (exact.length === 1) return { kind: 'found', row: exact[0] };
@@ -644,7 +655,7 @@ async function resolveIdentifier(accessToken: string, sheetId: string, domain: D
 }
 
 function ambiguousMatchesKeyboard(domain: DomainConfig, matches: FoundRow[]): InlineKeyboardMarkup {
-	const rows = matches.map(({ row }) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, row[0]]))]);
+	const rows = matches.map(({ row }) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, keyOf(domain, row)]))]);
 	return keyboard([...rows, menuButtonRow()]);
 }
 
@@ -1262,7 +1273,7 @@ async function buildListarPage(env: Env, domain: DomainConfig, page: number): Pr
 	const text =
 		pageRows.length > 0 ? `${domain.label} — página ${currentPage} de ${totalPages}` : `No hay registros de ${domain.label.toLowerCase()}.`;
 
-	const rowButtons = pageRows.map((row) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, row[0]]))]);
+	const rowButtons = pageRows.map((row) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, keyOf(domain, row)]))]);
 
 	// No page-indicator button here: "página X de Y" already lives in the
 	// message text above, so the nav row is icon-only and never gets crowded

@@ -1,9 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { ALIASES, aliasFor, columnLetter, DOMAINS, domainByLetter, rangeOf, resolveAlias, type DomainConfig } from '../src/domains';
+import {
+	ALIASES,
+	aliasFor,
+	columnLetter,
+	DOMAINS,
+	domainByLetter,
+	keyIndexOf,
+	keyOf,
+	rangeOf,
+	resolveAlias,
+	type DomainConfig,
+} from '../src/domains';
 
 describe('domains registry', () => {
 	it('equipo.listLabel shows usuario + IP on separate lines -- IP is more commonly used to spot a device than its control number', () => {
-		const row = ['EQ-01', 'jperez', '10.0.0.55', 'PC-01', 'Piso 3', 'Sistemas'];
+		const row = ['jperez', '10.0.0.55', '00:11:22:33:44:55', 'PC-01', 'Piso 3', 'Sistemas', 'EQ-01'];
 		expect(DOMAINS.equipo.listLabel(row)).toBe('jperez\n10.0.0.55');
 	});
 
@@ -27,7 +38,7 @@ describe('domains registry', () => {
 	});
 
 	it('rangeOf quotes the tab name and derives the last column from field count', () => {
-		expect(rangeOf(DOMAINS.equipo)).toBe("'Control QR'!A:F");
+		expect(rangeOf(DOMAINS.equipo)).toBe("'Inventario Equipos'!A:G");
 		expect(rangeOf(DOMAINS.servidor)).toBe("'Servidores'!A:G");
 		expect(rangeOf(DOMAINS.impresora)).toBe("'Impresoras'!A:H");
 	});
@@ -38,6 +49,7 @@ describe('domains registry', () => {
 			letter: 'e',
 			label: 'Fake',
 			tab: "O'Brien's Sheet",
+			keyFieldId: 'k',
 			fields: [{ id: 'k', label: 'K', sheetHeader: 'K', editable: false }],
 			actions: ['listar'],
 			listLabel: (row) => row[0],
@@ -46,9 +58,12 @@ describe('domains registry', () => {
 		expect(rangeOf(fake)).toBe("'O''Brien''s Sheet'!A:A");
 	});
 
-	it('fields[0] is the lookup key column for all three domains', () => {
-		expect(DOMAINS.equipo.fields[0].sheetHeader).toBe('NO. CONTROL');
+	it("the keyFieldId-designated field is the lookup key column for all three domains -- equipo's is NOT fields[0] (see keyIndexOf/keyOf)", () => {
+		expect(DOMAINS.equipo.keyFieldId).toBe('no-control');
+		expect(DOMAINS.equipo.fields[DOMAINS.equipo.fields.length - 1].sheetHeader).toBe('NO. CONTROL');
+		expect(DOMAINS.servidor.keyFieldId).toBe('ip');
 		expect(DOMAINS.servidor.fields[0].sheetHeader).toBe('IP');
+		expect(DOMAINS.impresora.keyFieldId).toBe('ip');
 		expect(DOMAINS.impresora.fields[0].sheetHeader).toBe('IP');
 	});
 
@@ -124,5 +139,19 @@ describe('domains registry', () => {
 
 	it('aliasFor derives the crear alias from the action letter "n" (nuevo) and the ip-libre domain letter "f" (free)', () => {
 		expect(aliasFor('crear', 'ip-libre')).toBe('/nf');
+	});
+
+	describe('keyIndexOf / keyOf', () => {
+		it("finds the key column by keyFieldId, not by assuming index 0 -- equipo's key (NO. CONTROL) lives last", () => {
+			expect(keyIndexOf(DOMAINS.equipo)).toBe(6);
+			expect(keyIndexOf(DOMAINS.servidor)).toBe(0);
+			expect(keyIndexOf(DOMAINS.impresora)).toBe(0);
+		});
+
+		it('keyOf reads the row value at that resolved index', () => {
+			const row = ['jperez', '10.0.0.55', '00:11:22:33:44:55', 'PC-01', 'Piso 3', 'Sistemas', 'EQ-01'];
+			expect(keyOf(DOMAINS.equipo, row)).toBe('EQ-01');
+			expect(keyOf(DOMAINS.servidor, ['10.0.0.1', 'srv'])).toBe('10.0.0.1');
+		});
 	});
 });

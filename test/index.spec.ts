@@ -2870,14 +2870,27 @@ describe('telegram inventory bot webhook', () => {
 
 				const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
 				expect(buttons.map((b: { text: string }) => b.text)).toEqual([
+					'Tinta / Tóner',
 					'Limpieza G. y Mantenimiento',
 					'Correctivo',
 					'❌ Cancelar',
 					'◀ Menú',
 				]);
-				expect(buttons[0].callback_data).toBe(encodeCb(['rcl', '172.16.1.099']));
-				expect(buttons[1].callback_data).toBe(encodeCb(['rcc', '172.16.1.099']));
+				expect(buttons[0].callback_data).toBe(encodeCb(['rct', '172.16.1.099', 'b']));
+				expect(buttons[1].callback_data).toBe(encodeCb(['rcl', '172.16.1.099']));
+				expect(buttons[2].callback_data).toBe(encodeCb(['rcc', '172.16.1.099']));
 				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+			});
+
+			it('a COLOR printer\'s Tinta / Tóner button carries the COLOR flag', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingReporteCrearFlow());
+				const colorRow = DOMAINS.impresora.fields.map((f) => (f.id === 'ip' ? '172.16.1.099' : f.id === 'tipo' ? 'COLOR' : ''));
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [colorRow] });
+
+				await runWebhook(telegramReply(111111111, 1, '172.16.1.099', 801));
+
+				const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+				expect(buttons[0].callback_data).toBe(encodeCb(['rct', '172.16.1.099', 'c']));
 			});
 
 			describe('Limpieza G. y Mantenimiento (straight to numero)', () => {
@@ -2987,6 +3000,68 @@ describe('telegram inventory bot webhook', () => {
 
 					expect(createLimpiezaReport).not.toHaveBeenCalled();
 					expect(bodyOf(0)).toMatchObject({ show_alert: true });
+				});
+			});
+
+			describe('Tinta / Tóner (color pick -> tinta report)', () => {
+				function colorButtons() {
+					return bodyOf(0)
+						.reply_markup.inline_keyboard.flat()
+						.map((b: { text: string; callback_data: string }) => b);
+				}
+
+				it('a B/N printer only offers Negro, plus Cancelar and Menú', async () => {
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rct', '172.16.1.099', 'b'])));
+
+					const buttons = colorButtons();
+					expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Negro', '❌ Cancelar', '◀ Menú']);
+					expect(buttons[0].callback_data).toBe(encodeCb(['rck', 'negro', '172.16.1.099']));
+					expect(createTintaReport).not.toHaveBeenCalled();
+				});
+
+				it('a COLOR printer offers all 4 cartridge colors', async () => {
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rct', '172.16.1.099', 'c'])));
+
+					expect(colorButtons().map((b: { text: string }) => b.text)).toEqual([
+						'Negro',
+						'Azul',
+						'Rosa',
+						'Amarillo',
+						'❌ Cancelar',
+						'◀ Menú',
+					]);
+				});
+
+				it('tapping a color creates a tinta report for that printer/model/color, audits it and confirms', async () => {
+					vi.mocked(findRowByKey).mockResolvedValue({
+						rowNumber: 2,
+						row: DOMAINS.impresora.fields.map((f) => (f.id === 'modelo' ? 'HP-2055' : f.id === 'ip' ? '172.16.1.099' : '')),
+					});
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rck', 'azul', '172.16.1.099'])));
+
+					expect(createTintaReport).toHaveBeenCalledWith(
+						'fake-access-token',
+						testEnv.SHEET_ID,
+						expect.objectContaining({ ip: '172.16.1.099', modelo: 'HP-2055', color: 'azul' }),
+					);
+					expect(logAction).toHaveBeenCalledWith(
+						'fake-access-token',
+						testEnv.SHEET_ID,
+						expect.objectContaining({ action: 'crear', domain: 'reportes', key: '172.16.1.099' }),
+					);
+					expect(sentTexts()[0]).toContain('172.16.1.099');
+					expect(sentTexts()[0]).toContain('azul');
+				});
+
+				it('a viewer tapping Tinta / Tóner or a color gets an insufficient-role alert and nothing is created', async () => {
+					const viewerEnv = envWithRoles('333333333:viewer');
+					await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['rct', '172.16.1.099', 'b'])), undefined, viewerEnv);
+					expect(bodyOf(0)).toMatchObject({ show_alert: true });
+
+					await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['rck', 'negro', '172.16.1.099'])), undefined, viewerEnv);
+					expect(createTintaReport).not.toHaveBeenCalled();
+					expect(bodyOf(1)).toMatchObject({ show_alert: true });
 				});
 			});
 

@@ -1527,7 +1527,7 @@ async function handleStockAgregarReply(env: Env, userId: string, chatId: number,
 
 // Reportes' Crear flow (kind 'reporteCrear'): same "resolve printer via
 // force_reply, then a direct button tap" shape as handleStockAgregarPrompt/
-// handleStockAgregarReply above, just with 2 report-motivo buttons instead of 4
+// handleStockAgregarReply above, just with 3 report-motivo buttons instead of 4
 // cartridge-color ones -- see reportesCrearMotivoKeyboard.
 async function handleReportesCrearPrompt(env: Env, userId: string, chatId: number, role: Role): Promise<void> {
 	if (!hasRole(role, ACTION_ROLE.crear)) {
@@ -1553,12 +1553,15 @@ async function handleReportesCrearPrompt(env: Env, userId: string, chatId: numbe
 	await putFlow(env.FLOW_KV, userId, flow);
 }
 
-// Both motivo buttons carry the resolved ip themselves (kind 'rcl'/'rcc'), same
-// "the tap carries what it needs" reasoning as stockAgregarColorKeyboard's 'ks'.
-function reportesCrearMotivoKeyboard(ip: string): InlineKeyboardMarkup {
+// Every motivo button carries the resolved ip itself (kind 'rct'/'rcl'/'rcc'),
+// same "the tap carries what it needs" reasoning as stockAgregarColorKeyboard's
+// 'ks'. 'rct' also carries the printer's TIPO ('c' = COLOR, 'b' = B/N) so the
+// next screen knows which cartridge colors to offer without re-reading the sheet.
+function reportesCrearMotivoKeyboard(ip: string, tonerTipo: 'B/N' | 'COLOR'): InlineKeyboardMarkup {
 	// Explicit ❌ Cancelar alongside ◀ Menú, same reasoning as
 	// stockAgregarColorKeyboard's identical addition.
 	return keyboard([
+		[button('Tinta / Tóner', encodeCb(['rct', ip, tonerTipo === 'COLOR' ? 'c' : 'b']))],
 		[button('Limpieza G. y Mantenimiento', encodeCb(['rcl', ip]))],
 		[button('Correctivo', encodeCb(['rcc', ip]))],
 		[button('❌ Cancelar', encodeCb(['x']))],
@@ -1604,10 +1607,60 @@ async function handleReportesCrearIpReply(
 	}
 
 	const ip = resolution.row.row[0];
+	const tipoIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
+	const tonerTipo: 'B/N' | 'COLOR' = (resolution.row.row[tipoIndex] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
 	await clearFlow(env.FLOW_KV, userId);
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué tipo de reporte quieres crear para ${ip}?`, {
-		reply_markup: reportesCrearMotivoKeyboard(ip),
+		reply_markup: reportesCrearMotivoKeyboard(ip, tonerTipo),
 	});
+}
+
+// Tapping "Tinta / Tóner" shows cartridge-color buttons (B/N printers only get
+// Negro), each carrying color+ip in its own callback_data (kind 'rck'). No
+// FlowState: the report then follows the usual tinta lifecycle through
+// "Actualizar reporte" (levantamiento captures the proveedor folio, entrega
+// adds the unit to Stock).
+async function handleReportesCrearTintaTap(env: Env, callbackQuery: any, ip: string, tipoFlag: string): Promise<void> {
+	const chatId = callbackQuery.message.chat.id;
+	const colors = tipoFlag === 'c' ? TONER_COLOR_LABELS : TONER_COLOR_LABELS.filter((c) => c.id === 'negro');
+	const rows = colors.map(({ id, label }) => [button(label, encodeCb(['rck', id, ip]))]);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Para qué cartucho es el reporte de tinta de ${ip}?`, {
+		reply_markup: keyboard([...rows, [button('❌ Cancelar', encodeCb(['x']))], menuButtonRow()]),
+	});
+}
+
+// The color tap is itself the confirmation, same reasoning as handleStockPedirTap:
+// opening a tinta report is non-destructive and correctable later.
+async function handleReportesCrearTintaColorTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const userLabel = userLabelFor(callbackQuery.from);
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+
+	await createTintaReport(accessToken, env.SHEET_ID, {
+		ip,
+		modelo,
+		color: colorId,
+		descripcion: `Tóner ${colorId}, reporte creado manualmente`,
+	});
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'crear',
+		domain: 'reportes',
+		key: ip,
+		detail: `Reporte de tinta creado (${colorId})`,
+	});
+
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`Creé un reporte de tinta para ${ip} (${colorId}). Quedó pendiente de pedido.\nUsa "Actualizar reporte" para registrar el # de reporte del proveedor y la entrega.`,
+		{ reply_markup: keyboard([menuButtonRow()]) },
+	);
 }
 
 /** Starts the 'numero' step directly for the tapped motivo -- shared by both
@@ -2312,6 +2365,18 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 				alert = insufficientRoleAlert();
 			} else {
 				await handleReportesCrearPrompt(env, userId, chatId, role);
+			}
+		} else if (kind === 'rct' && letter && rest[0]) {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReportesCrearTintaTap(env, callbackQuery, letter, rest[0]);
+			}
+		} else if (kind === 'rck' && letter && rest[0]) {
+			if (!hasRole(role, ACTION_ROLE.crear)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReportesCrearTintaColorTap(env, callbackQuery, letter, rest[0]);
 			}
 		} else if (kind === 'rcl' && letter) {
 			if (!hasRole(role, ACTION_ROLE.crear)) {

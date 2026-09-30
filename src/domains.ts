@@ -50,7 +50,10 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 			{ id: 'subdireccion', label: 'Subdirección', sheetHeader: 'SUBDIRECCION', editable: true },
 			{ id: 'no-control', label: 'No. Control', sheetHeader: 'NO. CONTROL', editable: false },
 		],
-		actions: ['consultar', 'editar', 'listar'],
+		// Crear here is its own guided flow (No. Control -> Usuario -> IP picked
+		// from IPs Libres), not ip-libre's single-prompt Crear -- see index.ts's
+		// handleEquipoCrearPrompt.
+		actions: ['consultar', 'editar', 'listar', 'crear'],
 		// Usuario + IP only (no. control dropped from display): IP is what's
 		// actually used to spot a device while scrolling a paginated list, and a
 		// \n splits it onto its own line so it isn't lost in one dense line.

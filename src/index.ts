@@ -496,7 +496,8 @@ function cancelMessageFor(kind: FlowKind | undefined): string {
 	// reportesCrearMotivoKeyboard). Don't fall through to the 'edit' default
 	// below, which would wrongly say "Edición cancelada." for a creation pick.
 	if (kind === undefined) return 'Cancelado.';
-	if (kind === 'create' || kind === 'toner' || kind === 'stock' || kind === 'reporteCrear') return 'Creación cancelada.';
+	if (kind === 'create' || kind === 'toner' || kind === 'stock' || kind === 'reporteCrear' || kind === 'equipoCrear')
+		return 'Creación cancelada.';
 	if (kind === 'delete') return 'Eliminación cancelada.';
 	if (kind === 'reporte') return 'Actualización cancelada.';
 	return 'Edición cancelada.';
@@ -554,6 +555,242 @@ async function handleCrearReply(env: Env, userId: string, chatId: number, flow: 
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Agregar "${candidate}" a IPs libres?`, {
 		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
 	});
+}
+
+// Equipos' Crear is its own guided flow (kind 'equipoCrear'), separate from
+// ip-libre's single-prompt Crear above -- startCrear routes each domain's
+// "Crear" button / /n<letter> alias to the right one:
+//   1. force_reply for the No. Control (equipoCrearStage 'noControl') --
+//      rejected if empty or already used by another equipo.
+//   2. force_reply for the Usuario (stage 'usuario') -- rejected if empty.
+//   3. inline picker of every IP in IPs Libres (stage 'ip', paginated like
+//      Listar, kinds 'ei' to pick / 'ep' to page). An empty IPs Libres ends the
+//      flow right there -- there's nothing to assign.
+//   4. Confirmar/Cancelar, same shared 'y'/'x' as every other guided flow.
+// MAC/Hostname/Dirección/Subdirección are left blank, filled later via Editar.
+const EQUIPO_NO_CONTROL_PROMPT = 'Escribe el No. Control del nuevo equipo:';
+const EQUIPO_USUARIO_PROMPT = 'Escribe el Usuario del nuevo equipo:';
+
+async function startCrear(env: Env, userId: string, chatId: number, domain: DomainConfig, role: Role): Promise<void> {
+	if (domain.id === 'equipo') {
+		await handleEquipoCrearPrompt(env, userId, chatId, role);
+	} else {
+		await handleCrearPrompt(env, userId, chatId, domain, role);
+	}
+}
+
+async function handleEquipoCrearPrompt(env: Env, userId: string, chatId: number, role: Role): Promise<void> {
+	if (!hasRole(role, ACTION_ROLE.crear)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+		return;
+	}
+
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EQUIPO_NO_CONTROL_PROMPT, {
+		reply_markup: { force_reply: true },
+	});
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	const flow: FlowState = {
+		v: 1,
+		kind: 'equipoCrear',
+		domain: 'equipo',
+		key: '',
+		equipoCrearStage: 'noControl',
+		chatId,
+		promptMessageId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	};
+	await putFlow(env.FLOW_KV, userId, flow);
+}
+
+async function handleEquipoCrearNoControlReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const noControl = text.trim();
+	if (!noControl) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe el No. Control del nuevo equipo.');
+		return;
+	}
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	// Flow stays open on a duplicate (same as ip-libre's duplicate-IP check), so
+	// the user can just reply again with a different No. Control.
+	if (await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.equipo, noControl)) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Ya existe un equipo con No. Control "${noControl}". Escribe otro.`);
+		return;
+	}
+
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EQUIPO_USUARIO_PROMPT, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+	await putFlow(env.FLOW_KV, userId, { ...flow, key: noControl, equipoCrearStage: 'usuario', promptMessageId });
+}
+
+/** One page of the IP picker (same 10/page + ⏮◀▶⏭ shape as buildListarPage),
+ * or null when IPs Libres has no rows at all. Each IP button carries only the
+ * IP itself (kind 'ei') -- No. Control/Usuario already live in FlowState, so
+ * callback_data stays far below encodeCb's 64-byte limit. */
+async function buildEquipoIpPickerPage(
+	env: Env,
+	flow: FlowState,
+	page: number,
+): Promise<{ text: string; markup: InlineKeyboardMarkup } | null> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { rows } = await fetchRows(accessToken, env.SHEET_ID, DOMAINS['ip-libre']);
+	const ips = rows.map((row) => keyOf(DOMAINS['ip-libre'], row).trim()).filter(Boolean);
+	if (ips.length === 0) return null;
+
+	const totalPages = Math.ceil(ips.length / PAGE_SIZE);
+	const currentPage = Math.min(Math.max(page, 1), totalPages);
+	const start = (currentPage - 1) * PAGE_SIZE;
+	const ipButtons = ips.slice(start, start + PAGE_SIZE).map((ip) => button(ip, encodeCb(['ei', ip])));
+
+	const navRow = [];
+	if (currentPage > 2) navRow.push(button('⏮', encodeCb(['ep', '1'])));
+	if (currentPage > 1) navRow.push(button('◀', encodeCb(['ep', String(currentPage - 1)])));
+	if (currentPage < totalPages) navRow.push(button('▶', encodeCb(['ep', String(currentPage + 1)])));
+	if (currentPage < totalPages - 1) navRow.push(button('⏭', encodeCb(['ep', String(totalPages)])));
+
+	const pageLine = totalPages > 1 ? ` (página ${currentPage} de ${totalPages})` : '';
+	const text = `Elige la IP para el equipo ${flow.key} (${flow.equipoCrearUsuario})${pageLine}:`;
+	return {
+		text,
+		markup: keyboard([
+			...chunk(ipButtons, 2),
+			...(navRow.length > 0 ? [navRow] : []),
+			[button('❌ Cancelar', encodeCb(['x']))],
+			menuButtonRow(),
+		]),
+	};
+}
+
+async function handleEquipoCrearUsuarioReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const usuario = text.trim();
+	if (!usuario) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe el Usuario del nuevo equipo.');
+		return;
+	}
+
+	const nextFlow: FlowState = { ...flow, equipoCrearStage: 'ip', equipoCrearUsuario: usuario };
+	const picker = await buildEquipoIpPickerPage(env, nextFlow, 1);
+	if (!picker) {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			'No hay IPs libres disponibles. Agrega una en IP Libre → Crear y vuelve a intentarlo.',
+			{
+				reply_markup: keyboard([menuButtonRow()]),
+			},
+		);
+		return;
+	}
+
+	const pickerResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, picker.text, { reply_markup: picker.markup });
+	// promptMessageId now points at the picker, so a late reply to the Usuario
+	// prompt is ignored as superseded rather than re-captured.
+	const promptMessageId = await extractSentMessageId(pickerResponse);
+	await putFlow(env.FLOW_KV, userId, { ...nextFlow, promptMessageId });
+}
+
+/** The pending equipoCrear flow waiting on an IP pick, or null if there isn't one (expired, or some other flow). */
+async function getEquipoCrearIpFlow(env: Env, userId: string): Promise<FlowState | null> {
+	const flow = await getFlow(env.FLOW_KV, userId);
+	return flow?.kind === 'equipoCrear' && flow.equipoCrearStage === 'ip' ? flow : null;
+}
+
+async function handleEquipoCrearIpPageTap(env: Env, callbackQuery: any, page: number): Promise<Alert> {
+	const flow = await getEquipoCrearIpFlow(env, String(callbackQuery.from.id));
+	if (!flow) return { text: EDIT_EXPIRED, show_alert: true };
+
+	const picker = await buildEquipoIpPickerPage(env, flow, page);
+	if (!picker) return { text: 'Ya no hay IPs libres disponibles.', show_alert: true };
+
+	await editMessageText(env.TELEGRAM_BOT_TOKEN, callbackQuery.message.chat.id, callbackQuery.message.message_id, picker.text, {
+		reply_markup: picker.markup,
+	});
+	return undefined;
+}
+
+// Tapping an IP only records the choice -- whether it's still free (and not
+// already on another equipo) is re-checked at confirm time, right before the
+// write, since that's the only check that can't go stale.
+async function handleEquipoCrearIpTap(env: Env, callbackQuery: any, ip: string): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const flow = await getEquipoCrearIpFlow(env, userId);
+	if (!flow) return { text: EDIT_EXPIRED, show_alert: true };
+
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: ip });
+
+	const lines = ['¿Agregar este equipo?', `No. Control: ${flow.key}`, `Usuario: ${flow.equipoCrearUsuario}`, `IP: ${ip}`];
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'), {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+	});
+	return undefined;
+}
+
+async function handleConfirmEquipoCrear(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
+	const domain = DOMAINS.equipo;
+	const noControl = flow.key;
+	const usuario = flow.equipoCrearUsuario!;
+	const ip = flow.value!;
+	const restartRows = () => keyboard([[button('➕ Crear equipo', encodeCb(['a', aliasFor('crear', domain.id)]))], menuButtonRow()]);
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	// Race: someone else may have taken this IP (or deleted it) since the picker was shown.
+	const freeIp = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS['ip-libre'], ip);
+	if (!freeIp) {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `La IP ${ip} ya no está en IPs libres. Vuelve a empezar.`, {
+			reply_markup: restartRows(),
+		});
+		return undefined;
+	}
+
+	const { rows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+	const ipIndex = domain.fields.findIndex((f) => f.id === 'ip');
+	if (rows.some((row) => keyOf(domain, row).trim() === noControl)) {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Ya existe un equipo con No. Control "${noControl}". Vuelve a empezar.`, {
+			reply_markup: restartRows(),
+		});
+		return undefined;
+	}
+	const ipOwner = rows.find((row) => (row[ipIndex] ?? '').trim() === ip);
+	if (ipOwner) {
+		await clearFlow(env.FLOW_KV, userId);
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			`La IP ${ip} ya está asignada al equipo ${keyOf(domain, ipOwner).trim()}. Vuelve a empezar.`,
+			{ reply_markup: restartRows() },
+		);
+		return undefined;
+	}
+
+	// Built from domain.fields so every value lands in its own column no
+	// matter how the tab orders them (No. Control is the LAST column here).
+	const captured: Record<string, string> = { usuario, ip, 'no-control': noControl };
+	const values = domain.fields.map((f) => captured[f.id] ?? '');
+	// Appended after the last data row: unlike IPs Libres (kept sorted by
+	// findInsertionIndex), Inventario Equipos has no ordering to preserve.
+	await insertRow(accessToken, env.SHEET_ID, domain, rows.length + 2, values);
+	// Only free the IP once the equipo row is safely written -- a failure above
+	// throws before this, leaving the IP still listed as free.
+	await deleteRow(accessToken, env.SHEET_ID, DOMAINS['ip-libre'], freeIp.rowNumber);
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'crear',
+		domain: domain.id,
+		key: noControl,
+		detail: `Usuario: ${usuario}, IP: ${ip} (tomada de IPs libres)`,
+	});
+	await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué el equipo ${noControl} (${usuario}) con IP ${ip}.`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
+	return undefined;
 }
 
 // Lecturas de Tóner's Crear is a 3-step guided flow (kind 'toner'):
@@ -838,6 +1075,23 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 			return;
 		}
 		await handleReporteValueReply(env, userId, chatId, flow, message.text as string);
+		return;
+	}
+
+	if (flow.kind === 'equipoCrear') {
+		// Defense in depth, same reasoning as the create-kind re-check above.
+		if (!hasRole(role, ACTION_ROLE.crear)) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+			return;
+		}
+		if (flow.equipoCrearStage === 'noControl') {
+			await handleEquipoCrearNoControlReply(env, userId, chatId, flow, message.text as string);
+		} else if (flow.equipoCrearStage === 'usuario') {
+			await handleEquipoCrearUsuarioReply(env, userId, chatId, flow, message.text as string);
+		} else {
+			// Stage 'ip' is a button picker -- a typed reply to it isn't an IP pick.
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Elige la IP con los botones.');
+		}
 		return;
 	}
 
@@ -1188,10 +1442,11 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	}
 
 	// Defense in depth: 'y'/'x' serve edit/create/delete/toner/reporte/
-	// reporteCrear alike via this one shared confirm handler, reached from
-	// several entry points that already checked role on the way in (kind f/v
-	// for edit, the Crear prompt for create/toner, kind b for delete, the
-	// Actualizar reporte flow for reporte, either motivo tap for reporteCrear).
+	// reporteCrear/equipoCrear alike via this one shared confirm handler,
+	// reached from several entry points that already checked role on the way
+	// in (kind f/v for edit, the Crear prompt for create/toner, kind b for
+	// delete, the Actualizar reporte flow for reporte, either motivo tap for
+	// reporteCrear, the 'ei' IP pick for equipoCrear).
 	// 'stock' has no confirm step -- its color-pick button
 	// writes directly (handleStockAgregarColorTap), so it never reaches here.
 	// Never trust that the entry point checked correctly -- re-derive the
@@ -1199,7 +1454,8 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	// write happens.
 	let requiredRole: Role;
 	if (flow.kind === 'delete') requiredRole = 'admin';
-	else if (flow.kind === 'create' || flow.kind === 'toner' || flow.kind === 'reporteCrear') requiredRole = ACTION_ROLE.crear;
+	else if (flow.kind === 'create' || flow.kind === 'toner' || flow.kind === 'reporteCrear' || flow.kind === 'equipoCrear')
+		requiredRole = ACTION_ROLE.crear;
 	else requiredRole = ACTION_ROLE.editar; // 'edit' and 'reporte'
 	if (!hasRole(role, requiredRole)) {
 		return insufficientRoleAlert();
@@ -1216,6 +1472,9 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	}
 	if (flow.kind === 'reporteCrear') {
 		return handleConfirmReportesCrear(env, userId, chatId, flow, userLabel);
+	}
+	if (flow.kind === 'equipoCrear') {
+		return handleConfirmEquipoCrear(env, userId, chatId, flow, userLabel);
 	}
 	if (flow.kind === 'reporte') {
 		return handleConfirmReporte(env, userId, chatId, flow, userLabel);
@@ -2390,6 +2649,14 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				await handleReportesCrearCorrectivoTap(env, callbackQuery, letter);
 			}
+		} else if (kind === 'ei' && letter) {
+			// 'ei' repurposes the `letter` slot for the picked IP, same as 'rcl' does.
+			alert = hasRole(role, ACTION_ROLE.crear) ? await handleEquipoCrearIpTap(env, callbackQuery, letter) : insufficientRoleAlert();
+		} else if (kind === 'ep') {
+			// Same 'letter'-as-page repurposing as 'rp'/'kp'.
+			alert = hasRole(role, ACTION_ROLE.crear)
+				? await handleEquipoCrearIpPageTap(env, callbackQuery, Number(letter) || 1)
+				: insufficientRoleAlert();
 		} else if (kind === 'kl') {
 			if (!hasRole(role, ACTION_ROLE.listar)) {
 				alert = insufficientRoleAlert();
@@ -2478,7 +2745,7 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else if (route.action === 'consultar') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, consultarPromptText(route.domain), { reply_markup: { force_reply: true } });
 			} else if (route.action === 'crear') {
-				await handleCrearPrompt(env, userId, chatId, route.domain, role);
+				await startCrear(env, userId, chatId, route.domain, role);
 			} else {
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, `Uso: ${aliasFor(route.action, route.domain.id)} <clave>.`);
 			}
@@ -2715,7 +2982,7 @@ export default {
 				} else if (route.action === 'listar') {
 					await handleListar(env, chatId, route.domain);
 				} else {
-					await handleCrearPrompt(env, userId, chatId, route.domain, role);
+					await startCrear(env, userId, chatId, route.domain, role);
 				}
 			}
 		} catch (err) {

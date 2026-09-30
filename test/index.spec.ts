@@ -250,6 +250,22 @@ function pendingReporteCrearFlow(overrides: Partial<FlowState> = {}): FlowState 
 	};
 }
 
+function pendingEquipoCrearFlow(overrides: Partial<FlowState> = {}): FlowState {
+	const now = Date.now();
+	return {
+		v: 1,
+		kind: 'equipoCrear',
+		domain: 'equipo',
+		key: '',
+		equipoCrearStage: 'noControl',
+		chatId: 1,
+		promptMessageId: 901,
+		createdAt: now,
+		expiresAt: now + 300_000,
+		...overrides,
+	};
+}
+
 async function runWebhook(body: unknown, secret: string | undefined = testEnv.WEBHOOK_SECRET, env: Env = testEnv) {
 	const request = new IncomingRequest('https://example.com/webhook', {
 		method: 'POST',
@@ -1134,6 +1150,363 @@ describe('telegram inventory bot webhook', () => {
 			expect(insertRow).not.toHaveBeenCalled();
 			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
 			expect(sentTexts()[0]).toBe('Creación cancelada.');
+		});
+	});
+
+	describe('Crear equipo (No. Control -> Usuario -> IP picker from IPs Libres -> Confirmar)', () => {
+		const NO_CONTROL_PROMPT = 'Escribe el No. Control del nuevo equipo:';
+		const USUARIO_PROMPT = 'Escribe el Usuario del nuevo equipo:';
+
+		function equipoRow(values: Partial<Record<string, string>>): string[] {
+			return DOMAINS.equipo.fields.map((f) => values[f.id] ?? '');
+		}
+
+		function freeIpRows(ips: string[]) {
+			return { header: [], rows: ips.map((ip) => [ip, '2026-01-01']) };
+		}
+
+		function mockFetchRowsByDomain(byDomain: Partial<Record<DomainId, string[][]>>) {
+			vi.mocked(fetchRows).mockImplementation(async (_token, _sheet, domain) => ({ header: [], rows: byDomain[domain.id] ?? [] }));
+		}
+
+		it('/ne sends the No. Control force_reply prompt and stores an equipoCrear flow at stage noControl', async () => {
+			fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 901 } }));
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ne'));
+
+			expect(calledMethods()).toEqual(['sendMessage']);
+			expect(bodyOf(0).text).toBe(NO_CONTROL_PROMPT);
+			expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+			expect(putFlow).toHaveBeenCalledWith(
+				testEnv.FLOW_KV,
+				'111111111',
+				expect.objectContaining({ kind: 'equipoCrear', domain: 'equipo', equipoCrearStage: 'noControl', promptMessageId: 901 }),
+			);
+		});
+
+		it('tapping "Crear" in the equipo action selector sends the same No. Control prompt (not the IP libre one)', async () => {
+			fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 901 } }));
+
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', '/ne'])));
+
+			expect(calledMethods()).toEqual(['sendMessage', 'answerCallbackQuery']);
+			expect(bodyOf(0).text).toBe(NO_CONTROL_PROMPT);
+			expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ kind: 'equipoCrear' }));
+		});
+
+		it('a viewer typing /ne gets the insufficient-role message and no flow is stored', async () => {
+			await runWebhook(telegramUpdate(333333333, 1, '/ne'), undefined, envWithRoles('333333333:viewer'));
+
+			expect(sentTexts()).toEqual(['No tienes permiso para esa acción.']);
+			expect(putFlow).not.toHaveBeenCalled();
+		});
+
+		it('a viewer tapping ["a", "/ne"] gets the insufficient-role alert and no flow is stored', async () => {
+			await runWebhook(telegramCallback(333333333, 1, 77, encodeCb(['a', '/ne'])), undefined, envWithRoles('333333333:viewer'));
+
+			expect(calledMethods()).toEqual(['answerCallbackQuery']);
+			expect(bodyOf(0).text).toBe('No tienes permiso para esa acción.');
+			expect(putFlow).not.toHaveBeenCalled();
+		});
+
+		describe('No. Control step', () => {
+			it('rejects an empty No. Control, keeps the flow, looks nothing up', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingEquipoCrearFlow());
+
+				await runWebhook(telegramReply(111111111, 1, '   ', 901));
+
+				expect(sentTexts()).toEqual(['Escribe el No. Control del nuevo equipo.']);
+				expect(findRowByKey).not.toHaveBeenCalled();
+				expect(putFlow).not.toHaveBeenCalled();
+				expect(clearFlow).not.toHaveBeenCalled();
+			});
+
+			it('rejects a No. Control that already exists (trimmed lookup), no next prompt', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingEquipoCrearFlow());
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 3, row: equipoRow({ usuario: 'Ana', 'no-control': 'EQ-01' }) });
+
+				await runWebhook(telegramReply(111111111, 1, '  EQ-01 ', 901));
+
+				expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, DOMAINS.equipo, 'EQ-01');
+				expect(sentTexts()).toEqual(['Ya existe un equipo con No. Control "EQ-01". Escribe otro.']);
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('a new No. Control sends the Usuario force_reply prompt and advances the flow carrying the trimmed key', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingEquipoCrearFlow());
+				vi.mocked(findRowByKey).mockResolvedValue(null);
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 902 } }));
+
+				await runWebhook(telegramReply(111111111, 1, ' EQ-99 ', 901));
+
+				expect(bodyOf(0).text).toBe(USUARIO_PROMPT);
+				expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+				expect(putFlow).toHaveBeenCalledWith(
+					testEnv.FLOW_KV,
+					'111111111',
+					expect.objectContaining({ kind: 'equipoCrear', key: 'EQ-99', equipoCrearStage: 'usuario', promptMessageId: 902 }),
+				);
+			});
+
+			it('replying "cancelar" clears the flow and says "Creación cancelada."', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingEquipoCrearFlow());
+
+				await runWebhook(telegramReply(111111111, 1, 'cancelar', 901));
+
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(sentTexts()).toEqual(['Creación cancelada.']);
+				expect(findRowByKey).not.toHaveBeenCalled();
+			});
+
+			it('a viewer replying to the prompt is rejected with no lookup (defense in depth)', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingEquipoCrearFlow());
+
+				await runWebhook(telegramReply(333333333, 1, 'EQ-99', 901), undefined, envWithRoles('333333333:viewer'));
+
+				expect(sentTexts()).toEqual(['No tienes permiso para esa acción.']);
+				expect(findRowByKey).not.toHaveBeenCalled();
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+		});
+
+		describe('Usuario step', () => {
+			const usuarioFlow = () => pendingEquipoCrearFlow({ key: 'EQ-99', equipoCrearStage: 'usuario', promptMessageId: 902 });
+
+			it('rejects an empty Usuario, keeps the flow', async () => {
+				vi.mocked(getFlow).mockResolvedValue(usuarioFlow());
+
+				await runWebhook(telegramReply(111111111, 1, '  ', 902));
+
+				expect(sentTexts()).toEqual(['Escribe el Usuario del nuevo equipo.']);
+				expect(fetchRows).not.toHaveBeenCalled();
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('shows the free IPs as buttons (callback ["ei", ip]) and advances the flow to stage ip carrying the usuario', async () => {
+				vi.mocked(getFlow).mockResolvedValue(usuarioFlow());
+				mockFetchRowsByDomain({ 'ip-libre': freeIpRows(['10.0.0.5', '10.0.0.9']).rows });
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 903 } }));
+
+				await runWebhook(telegramReply(111111111, 1, ' Juan Pérez ', 902));
+
+				expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, DOMAINS['ip-libre']);
+				expect(bodyOf(0).text).toContain('EQ-99');
+				expect(bodyOf(0).text).toContain('Juan Pérez');
+				const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['10.0.0.5', '10.0.0.9', '❌ Cancelar', '◀ Menú']);
+				expect(buttons[0].callback_data).toBe(encodeCb(['ei', '10.0.0.5']));
+				expect(buttons[2].callback_data).toBe(encodeCb(['x']));
+				expect(putFlow).toHaveBeenCalledWith(
+					testEnv.FLOW_KV,
+					'111111111',
+					expect.objectContaining({
+						kind: 'equipoCrear',
+						key: 'EQ-99',
+						equipoCrearStage: 'ip',
+						equipoCrearUsuario: 'Juan Pérez',
+						promptMessageId: 903,
+					}),
+				);
+				expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.not.objectContaining({ value: expect.anything() }));
+			});
+
+			it('with no free IPs, says so, clears the flow and shows no picker', async () => {
+				vi.mocked(getFlow).mockResolvedValue(usuarioFlow());
+				mockFetchRowsByDomain({ 'ip-libre': [] });
+
+				await runWebhook(telegramReply(111111111, 1, 'Juan', 902));
+
+				expect(sentTexts()[0]).toContain('No hay IPs libres');
+				expect(bodyOf(0).reply_markup.inline_keyboard.flat()).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('paginates a long free-IP list (10 per page) with a ▶ button carrying ["ep", page]', async () => {
+				vi.mocked(getFlow).mockResolvedValue(usuarioFlow());
+				const ips = Array.from({ length: 12 }, (_, i) => `10.0.0.${i + 1}`);
+				mockFetchRowsByDomain({ 'ip-libre': freeIpRows(ips).rows });
+
+				await runWebhook(telegramReply(111111111, 1, 'Juan', 902));
+
+				const rows = bodyOf(0).reply_markup.inline_keyboard;
+				const ipButtons = rows.flat().filter((b: { callback_data: string }) => b.callback_data.startsWith('ei'));
+				expect(ipButtons).toHaveLength(10);
+				expect(rows.flat()).toContainEqual({ text: '▶', callback_data: encodeCb(['ep', '2']) });
+				expect(bodyOf(0).text).toContain('página 1 de 2');
+			});
+
+			it('tapping ▶ edits the picker in place with the next page of IPs', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingEquipoCrearFlow({ key: 'EQ-99', equipoCrearStage: 'ip', equipoCrearUsuario: 'Juan' }));
+				const ips = Array.from({ length: 12 }, (_, i) => `10.0.0.${i + 1}`);
+				mockFetchRowsByDomain({ 'ip-libre': freeIpRows(ips).rows });
+
+				await runWebhook(telegramCallback(111111111, 1, 903, encodeCb(['ep', '2'])));
+
+				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+				expect(bodyOf(0).message_id).toBe(903);
+				const ipButtons = bodyOf(0)
+					.reply_markup.inline_keyboard.flat()
+					.filter((b: { callback_data: string }) => b.callback_data.startsWith('ei'));
+				expect(ipButtons.map((b: { text: string }) => b.text)).toEqual(['10.0.0.11', '10.0.0.12']);
+				expect(bodyOf(0).text).toContain('página 2 de 2');
+			});
+		});
+
+		describe('IP pick', () => {
+			const ipFlow = () => pendingEquipoCrearFlow({ key: 'EQ-99', equipoCrearStage: 'ip', equipoCrearUsuario: 'Juan', promptMessageId: 903 });
+
+			it('tapping an IP stores it and shows a summary with Confirmar/Cancelar', async () => {
+				vi.mocked(getFlow).mockResolvedValue(ipFlow());
+
+				await runWebhook(telegramCallback(111111111, 1, 903, encodeCb(['ei', '10.0.0.5'])));
+
+				expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ value: '10.0.0.5', key: 'EQ-99' }));
+				const text = bodyOf(0).text;
+				expect(text).toContain('EQ-99');
+				expect(text).toContain('Juan');
+				expect(text).toContain('10.0.0.5');
+				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
+					[
+						{ text: 'Confirmar', callback_data: encodeCb(['y']) },
+						{ text: 'Cancelar', callback_data: encodeCb(['x']) },
+					],
+				]);
+				expect(insertRow).not.toHaveBeenCalled();
+			});
+
+			it('tapping an IP with no equipoCrear flow pending answers with the expired alert and stores nothing', async () => {
+				vi.mocked(getFlow).mockResolvedValue(null);
+
+				await runWebhook(telegramCallback(111111111, 1, 903, encodeCb(['ei', '10.0.0.5'])));
+
+				expect(calledMethods()).toEqual(['answerCallbackQuery']);
+				expect(bodyOf(0).text).toBe('La edición expiró, vuelve a empezar.');
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('a viewer tapping an IP gets the insufficient-role alert and stores nothing', async () => {
+				vi.mocked(getFlow).mockResolvedValue(ipFlow());
+
+				await runWebhook(telegramCallback(333333333, 1, 903, encodeCb(['ei', '10.0.0.5'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(calledMethods()).toEqual(['answerCallbackQuery']);
+				expect(bodyOf(0).text).toBe('No tienes permiso para esa acción.');
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('Cancelar on the summary clears the flow and says "Creación cancelada."', async () => {
+				vi.mocked(getFlow).mockResolvedValue({ ...ipFlow(), value: '10.0.0.5' });
+
+				await runWebhook(telegramCallback(111111111, 1, 904, encodeCb(['x'])));
+
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(sentTexts()[0]).toBe('Creación cancelada.');
+				expect(insertRow).not.toHaveBeenCalled();
+			});
+		});
+
+		describe('Confirmar', () => {
+			const confirmFlow = () =>
+				pendingEquipoCrearFlow({ key: 'EQ-99', equipoCrearStage: 'ip', equipoCrearUsuario: 'Juan', promptMessageId: 903, value: '10.0.0.5' });
+
+			beforeEach(() => {
+				vi.mocked(findRowByKey).mockImplementation(async (_token, _sheet, domain, key) =>
+					domain.id === 'ip-libre' && key === '10.0.0.5' ? { rowNumber: 4, row: ['10.0.0.5', '2026-01-01'] } : null,
+				);
+			});
+
+			it('appends the equipo row with values in column order, then deletes the IP from IPs Libres, logs, and replies', async () => {
+				vi.mocked(getFlow).mockResolvedValue(confirmFlow());
+				mockFetchRowsByDomain({
+					equipo: [equipoRow({ usuario: 'Ana', ip: '10.0.0.2', 'no-control': 'EQ-01' }), equipoRow({ usuario: 'Luis', ip: '10.0.0.3', 'no-control': 'EQ-02' })],
+				});
+
+				await runWebhook(telegramCallback(111111111, 1, 904, encodeCb(['y']), { first_name: 'Brandon' }));
+
+				// 2 existing data rows (rows 2-3) -> the new row goes right after them, row 4.
+				expect(insertRow).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, DOMAINS.equipo, 4, [
+					'Juan',
+					'10.0.0.5',
+					'',
+					'',
+					'',
+					'',
+					'EQ-99',
+				]);
+				expect(deleteRow).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, DOMAINS['ip-libre'], 4);
+				// Write the equipo row BEFORE freeing the IP, so a failure never loses it.
+				expect(vi.mocked(insertRow).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(deleteRow).mock.invocationCallOrder[0]);
+				expect(logAction).toHaveBeenCalledWith(
+					'fake-access-token',
+					testEnv.SHEET_ID,
+					expect.objectContaining({ action: 'crear', domain: 'equipo', key: 'EQ-99', detail: expect.stringContaining('10.0.0.5') }),
+				);
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(sentTexts()[0]).toBe('Agregué el equipo EQ-99 (Juan) con IP 10.0.0.5.');
+				expect(bodyOf(0).reply_markup.inline_keyboard.flat()).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
+			});
+
+			it('does not delete the IP libre if writing the equipo row fails', async () => {
+				vi.mocked(getFlow).mockResolvedValue(confirmFlow());
+				mockFetchRowsByDomain({ equipo: [] });
+				vi.mocked(insertRow).mockRejectedValue(new Error('boom'));
+
+				await runWebhook(telegramCallback(111111111, 1, 904, encodeCb(['y'])));
+
+				expect(deleteRow).not.toHaveBeenCalled();
+				expect(sentTexts()).toEqual(['Ocurrió un error procesando tu solicitud.']);
+			});
+
+			it('race: if the IP is no longer in IPs Libres, writes nothing, clears the flow and asks to start over', async () => {
+				vi.mocked(getFlow).mockResolvedValue(confirmFlow());
+				vi.mocked(findRowByKey).mockResolvedValue(null);
+				mockFetchRowsByDomain({ equipo: [] });
+
+				await runWebhook(telegramCallback(111111111, 1, 904, encodeCb(['y'])));
+
+				expect(insertRow).not.toHaveBeenCalled();
+				expect(deleteRow).not.toHaveBeenCalled();
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(sentTexts()[0]).toContain('10.0.0.5');
+				expect(sentTexts()[0]).toContain('ya no está en IPs libres');
+				expect(sentTexts()[0]).toContain('Vuelve a empezar');
+			});
+
+			it('writes nothing if an existing equipo already has that IP', async () => {
+				vi.mocked(getFlow).mockResolvedValue(confirmFlow());
+				mockFetchRowsByDomain({ equipo: [equipoRow({ usuario: 'Ana', ip: ' 10.0.0.5 ', 'no-control': 'EQ-01' })] });
+
+				await runWebhook(telegramCallback(111111111, 1, 904, encodeCb(['y'])));
+
+				expect(insertRow).not.toHaveBeenCalled();
+				expect(deleteRow).not.toHaveBeenCalled();
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(sentTexts()[0]).toContain('EQ-01');
+			});
+
+			it('writes nothing if the No. Control was taken in the meantime', async () => {
+				vi.mocked(getFlow).mockResolvedValue(confirmFlow());
+				mockFetchRowsByDomain({ equipo: [equipoRow({ usuario: 'Otro', ip: '10.0.0.7', 'no-control': 'EQ-99 ' })] });
+
+				await runWebhook(telegramCallback(111111111, 1, 904, encodeCb(['y'])));
+
+				expect(insertRow).not.toHaveBeenCalled();
+				expect(deleteRow).not.toHaveBeenCalled();
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(sentTexts()[0]).toContain('Ya existe un equipo con No. Control "EQ-99"');
+			});
+
+			it('a viewer confirming gets the insufficient-role alert and nothing is written', async () => {
+				vi.mocked(getFlow).mockResolvedValue(confirmFlow());
+
+				await runWebhook(telegramCallback(333333333, 1, 904, encodeCb(['y'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(insertRow).not.toHaveBeenCalled();
+				expect(deleteRow).not.toHaveBeenCalled();
+				expect(calledMethods()).toEqual(['answerCallbackQuery']);
+				expect(bodyOf(0).text).toBe('No tienes permiso para esa acción.');
+			});
 		});
 	});
 
@@ -3638,11 +4011,12 @@ describe('telegram inventory bot webhook', () => {
 				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Consultar', 'Listar']);
 			});
 
-			it('an editor opening the equipo action selector sees Consultar, Editar and Listar', async () => {
+			it('an editor opening the equipo action selector sees Consultar, Editar, Listar and Crear', async () => {
 				await runWebhook(telegramCallback(222222222, 1, 77, encodeCb(['d', 'e'])), undefined, envWithRoles('222222222:editor'));
 
 				const buttons = bodyOf(0).reply_markup.inline_keyboard.slice(0, -1).flat();
-				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Consultar', 'Editar', 'Listar']);
+				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Consultar', 'Editar', 'Listar', 'Crear']);
+				expect(buttons[3].callback_data).toBe(encodeCb(['a', '/ne']));
 			});
 
 			it('a viewer opening the ip-libre action selector sees only Listar, not Crear', async () => {

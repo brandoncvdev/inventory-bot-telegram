@@ -18,10 +18,10 @@ describe('domains registry', () => {
 		expect(DOMAINS.equipo.listLabel(row)).toBe('jperez\n10.0.0.55');
 	});
 
-	it('generates exactly 11 unique aliases (3 actions x 3 domains, plus listar+crear for ip-libre)', () => {
-		expect(ALIASES).toHaveLength(11);
-		expect(new Set(ALIASES).size).toBe(11);
-		expect(new Set(ALIASES)).toEqual(new Set(['/ce', '/cs', '/ci', '/ee', '/es', '/ei', '/le', '/ls', '/li', '/lf', '/nf']));
+	it('generates exactly 12 unique aliases (3 actions x 3 domains, plus crear for equipo, plus listar+crear for ip-libre)', () => {
+		expect(ALIASES).toHaveLength(12);
+		expect(new Set(ALIASES).size).toBe(12);
+		expect(new Set(ALIASES)).toEqual(new Set(['/ce', '/cs', '/ci', '/ee', '/es', '/ei', '/le', '/ls', '/li', '/lf', '/ne', '/nf']));
 	});
 
 	it.each([
@@ -91,9 +91,10 @@ describe('domains registry', () => {
 		expect(resolveAlias('/li')).toEqual({ action: 'listar', domain: DOMAINS.impresora });
 		expect(resolveAlias('/lf')).toEqual({ action: 'listar', domain: DOMAINS['ip-libre'] });
 		expect(resolveAlias('/nf')).toEqual({ action: 'crear', domain: DOMAINS['ip-libre'] });
+		expect(resolveAlias('/ne')).toEqual({ action: 'crear', domain: DOMAINS.equipo });
 	});
 
-	it('resolveAlias returns null for a command that is not one of the 11 generated aliases', () => {
+	it('resolveAlias returns null for a command that is not one of the 12 generated aliases', () => {
 		expect(resolveAlias('/foo')).toBeNull();
 		expect(resolveAlias('/consultar')).toBeNull();
 		// ip-libre has no consultar/editar action, so these must not resolve.
@@ -131,8 +132,11 @@ describe('domains registry', () => {
 		});
 	});
 
-	it('equipo/servidor/impresora keep their original 3-action set unchanged', () => {
-		expect(DOMAINS.equipo.actions).toEqual(['consultar', 'editar', 'listar']);
+	it('equipo adds crear (guided Crear flow assigning an IP from IPs Libres) to its original 3 actions', () => {
+		expect(DOMAINS.equipo.actions).toEqual(['consultar', 'editar', 'listar', 'crear']);
+	});
+
+	it('servidor/impresora keep their original 3-action set unchanged', () => {
 		expect(DOMAINS.servidor.actions).toEqual(['consultar', 'editar', 'listar']);
 		expect(DOMAINS.impresora.actions).toEqual(['consultar', 'editar', 'listar']);
 	});

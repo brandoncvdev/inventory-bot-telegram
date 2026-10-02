@@ -14,9 +14,11 @@ import type { DomainId } from './domains';
  * ('reporteCrear' -- see reporteCrearStage below: 'ip' resolves the printer,
  * then a motivo button starts 'detalle' (correctivo only) or 'numero'
  * (both motivos end here -- the # de reporte is asked last, right before
- * the Confirmar/Cancelar summary)).
+ * the Confirmar/Cancelar summary)), or creating a new equipo ('equipoCrear'
+ * -- see equipoCrearStage below: No. Control, then Usuario, then an IP picked
+ * from IPs Libres, then Confirmar/Cancelar).
  */
-export type FlowKind = 'edit' | 'create' | 'delete' | 'toner' | 'reporte' | 'stock' | 'reporteCrear';
+export type FlowKind = 'edit' | 'create' | 'delete' | 'toner' | 'reporte' | 'stock' | 'reporteCrear' | 'equipoCrear';
 
 /** Which step of the toner Crear flow is in progress (kind 'toner' only). */
 export type TonerStage = 'ip' | 'values';
@@ -50,6 +52,12 @@ export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | '
  * last thing asked, right before the Confirmar/Cancelar summary. */
 export type ReporteCrearStage = 'ip' | 'detalle' | 'numero';
 
+/** Which step of the Equipos "Crear" flow is in progress (kind 'equipoCrear'
+ * only): 'noControl' and 'usuario' are force_reply steps; 'ip' is an inline
+ * button picker listing the rows of IPs Libres (tapping one fills `value` and
+ * shows the Confirmar/Cancelar summary). */
+export type EquipoCrearStage = 'noControl' | 'usuario' | 'ip';
+
 /**
  * KV-backed guided flow state (edit/create/delete), one active flow per user.
  *
@@ -62,7 +70,8 @@ export interface FlowState {
 	kind: FlowKind;
 	domain: DomainId;
 	/** 'edit'/'delete': the existing row's key. 'create': unused until the new value is captured.
-	 * 'reporteCrear': unused at stage 'ip'; the resolved printer's IP from stage 'detalle' onward. */
+	 * 'reporteCrear': unused at stage 'ip'; the resolved printer's IP from stage 'detalle' onward.
+	 * 'equipoCrear': unused at stage 'noControl'; the new equipo's No. Control from stage 'usuario' onward. */
 	key: string;
 	/** 'edit' only. */
 	fieldId?: string;
@@ -78,6 +87,9 @@ export interface FlowState {
 	 * 'reporteCrear' (stage 'numero' only): the # de reporte, typed by hand.
 	 * (correctivo's detalle, captured one stage earlier, lives in
 	 * reporteCrearDetalle instead -- see its own doc comment for why.)
+	 * 'equipoCrear' (stage 'ip' only): the IP tapped in the picker, unset until
+	 * then -- so the shared confirm handler's "value must be set" guard also
+	 * rejects a Confirmar that somehow arrives before an IP was picked.
 	 */
 	value?: string;
 	/** 'toner' only: which step of the Crear flow is in progress. */
@@ -120,6 +132,11 @@ export interface FlowState {
 	 * `value` with the # de reporte while still remembering the detalle for
 	 * the confirm-step summary and the final createCorrectivoReport call. */
 	reporteCrearDetalle?: string;
+	/** 'equipoCrear' only: which step of the Equipos Crear flow is in progress. */
+	equipoCrearStage?: EquipoCrearStage;
+	/** 'equipoCrear' only: the Usuario, captured at stage 'usuario' and carried
+	 * forward to the confirm step (kept out of `value`, which holds the IP). */
+	equipoCrearUsuario?: string;
 	createdAt: number;
 	expiresAt: number;
 }

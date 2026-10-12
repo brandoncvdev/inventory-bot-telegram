@@ -198,7 +198,11 @@ export async function updateCells(
 	updates: CellUpdate[],
 ): Promise<void> {
 	const { header } = await fetchRows(accessToken, sheetId, domain);
-	const expectedHeaders = domain.fields.map((f) => f.sheetHeader);
+	// View-only extra columns (FieldDef.extra) are never written here, so a
+	// hand-edited header among them shouldn't block editing the core fields.
+	// Positions are still safe: the core fields come first (A..), so drift in
+	// them -- the thing this check exists to catch -- is still caught.
+	const expectedHeaders = domain.fields.filter((f) => !f.extra).map((f) => f.sheetHeader);
 	// Real Sheet headers vary in casing/whitespace across tabs and over time as
 	// people edit them by hand; normalize before comparing so this still catches
 	// genuine schema drift (renamed/reordered columns) without being brittle

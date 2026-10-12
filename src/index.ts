@@ -315,15 +315,47 @@ function notFoundText(domain: DomainConfig, key: string): string {
 	return `No encontré ${domain.label.toLowerCase()} con clave "${key}".`;
 }
 
+// "Label: value" lines for the given subset of a domain's fields, looked up
+// by each field's own column index (not its position in the subset). A blank
+// cell renders as "Label: " -- and so does one Sheets left off the end of a
+// short row (it omits trailing empty cells), rather than "Label: undefined".
+function fieldLines(domain: DomainConfig, row: string[], include: (field: DomainConfig['fields'][number]) => boolean): string {
+	return domain.fields
+		.map((field, index) => ({ field, value: row[index] ?? '' }))
+		.filter(({ field }) => include(field))
+		.map(({ field, value }) => `${field.label}: ${value}`)
+		.join('\n');
+}
+
 async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig, found: FoundRow, role: Role, prefix?: string) {
 	const key = keyOf(domain, found.row);
-	const fields = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
+	// Extra (view-only detail) fields stay off the card, behind "Ver más".
+	const fields = fieldLines(domain, found.row, (f) => !f.extra);
 	const text = prefix ? `${prefix}\n\n${fields}` : fields;
 	// Only offer the Editar shortcut to a role that could actually use it.
-	const rows = hasRole(role, ACTION_ROLE.editar)
-		? [[button('✏️ Editar', encodeCb(['v', domain.letter, key]))], menuButtonRow()]
-		: [menuButtonRow()];
+	const rows = [
+		...(hasRole(role, ACTION_ROLE.editar) ? [[button('✏️ Editar', encodeCb(['v', domain.letter, key]))]] : []),
+		// Ver más is consultar-level (viewer+), so every role that can see the card gets it.
+		...(domain.fields.some((f) => f.extra) ? [[button('➕ Ver más', encodeCb(['vm', domain.letter, key]))]] : []),
+		menuButtonRow(),
+	];
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: keyboard(rows) });
+}
+
+// "Ver más": the card's extra fields, sent as a new message (the card stays
+// above it for reference). Looked up by exact key -- the callback carries the
+// row's key (No. Control for equipo), same as the card's Editar shortcut.
+async function handleVerMas(env: Env, chatId: number, domain: DomainConfig, key: string): Promise<void> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, key);
+	if (!found) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+	const text = `${domain.label} ${key} — más detalles:\n\n${fieldLines(domain, found.row, (f) => f.extra === true)}`;
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, {
+		reply_markup: keyboard([[button('◀ Volver', encodeCb(['c', domain.letter, key]))], menuButtonRow()]),
+	});
 }
 
 /** Splits a consultar query into 1+ identifiers -- comma-separated only (e.g.
@@ -2639,6 +2671,8 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				await handleIpDetail(env, chatId, domain, rest[0], role);
 			}
+		} else if (kind === 'vm' && domain && rest[0]) {
+			await handleVerMas(env, chatId, domain, rest[0]);
 		} else if (kind === 'b' && domain && rest[0]) {
 			if (!hasRole(role, 'admin')) {
 				alert = insufficientRoleAlert();

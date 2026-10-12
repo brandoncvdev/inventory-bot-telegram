@@ -378,6 +378,7 @@ describe('telegram inventory bot webhook', () => {
 			expect(body.text).toContain(`${DOMAINS.equipo.fields[keyIndexOf(DOMAINS.equipo)].label}: EQ-01`);
 			expect(body.reply_markup.inline_keyboard).toEqual([
 				[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-01']) }],
+				[{ text: '➕ Ver más', callback_data: encodeCb(['vm', 'e', 'EQ-01']) }],
 				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 			]);
 		});
@@ -424,6 +425,7 @@ describe('telegram inventory bot webhook', () => {
 			expect(body.text).toContain(`${domain.fields[1].label}: value-1`);
 			expect(body.reply_markup.inline_keyboard).toEqual([
 				[{ text: '✏️ Editar', callback_data: encodeCb(['v', domain.letter, 'KEY1']) }],
+				...(domainId === 'equipo' ? [[{ text: '➕ Ver más', callback_data: encodeCb(['vm', 'e', 'KEY1']) }]] : []),
 				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 			]);
 		});
@@ -478,6 +480,7 @@ describe('telegram inventory bot webhook', () => {
 			expect(bodyOf(0).text).toContain('Usuario: Juan Perez');
 			expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
 				[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-01']) }],
+				[{ text: '➕ Ver más', callback_data: encodeCb(['vm', 'e', 'EQ-01']) }],
 				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 			]);
 		});
@@ -506,6 +509,7 @@ describe('telegram inventory bot webhook', () => {
 			expect(body.text).toContain('Usuario: Juan Perez');
 			expect(body.reply_markup.inline_keyboard).toEqual([
 				[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-01']) }],
+				[{ text: '➕ Ver más', callback_data: encodeCb(['vm', 'e', 'EQ-01']) }],
 				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 			]);
 		});
@@ -566,6 +570,7 @@ describe('telegram inventory bot webhook', () => {
 			expect(body.text).toContain('Usuario: Juan Perez');
 			expect(body.reply_markup.inline_keyboard).toEqual([
 				[{ text: '✏️ Editar', callback_data: encodeCb(['v', 'e', 'EQ-07']) }],
+				[{ text: '➕ Ver más', callback_data: encodeCb(['vm', 'e', 'EQ-07']) }],
 				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 			]);
 		});
@@ -720,6 +725,99 @@ describe('telegram inventory bot webhook', () => {
 			expect(body.text).toContain('NOPE');
 			expect(body.reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
 			expect(updateCells).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("equipo card's extra columns (H..X) behind Ver más", () => {
+		const fields = DOMAINS.equipo.fields;
+		const extras = fields.filter((f) => f.extra);
+		// Every cell filled with a value traceable to its field id.
+		const fullRow = fields.map((f) => (f.id === 'no-control' ? 'EQ-01' : `v-${f.id}`));
+
+		it('the Consultar card shows only the core fields (A..G), never the extras', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [fullRow] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ce EQ-01'));
+
+			const text = bodyOf(0).text;
+			expect(text).toContain('Usuario: v-usuario');
+			expect(text).toContain('No. Control: EQ-01');
+			for (const f of extras) expect(text).not.toContain(`v-${f.id}`);
+			expect(text.split('\n')).toHaveLength(7);
+		});
+
+		it('tapping Ver más (vm) sends the extras as a new message, with a back-to-card row and Menú', async () => {
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: fullRow });
+
+			await runWebhook(telegramCallback(333333333, 1, 90, encodeCb(['vm', 'e', 'EQ-01'])), undefined, envWithRoles('333333333:viewer'));
+
+			expect(findRowByKey).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, DOMAINS.equipo, 'EQ-01');
+			expect(calledMethods()).toEqual(['sendMessage', 'answerCallbackQuery']);
+			const body = bodyOf(0);
+			const lines = body.text.split('\n');
+			expect(lines[0]).toBe('Equipo EQ-01 — más detalles:');
+			expect(lines.slice(2)).toEqual(extras.map((f) => `${f.label}: v-${f.id}`));
+			expect(body.text).not.toContain('v-usuario');
+			expect(body.reply_markup.inline_keyboard).toEqual([
+				[{ text: '◀ Volver', callback_data: encodeCb(['c', 'e', 'EQ-01']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
+		});
+
+		it('Ver más renders blank and trailing-missing extras as an empty value (same as the card), never "undefined"', async () => {
+			// Blank mid extra (I) and every extra after it missing entirely, as
+			// Sheets omits trailing empty cells from a fetched row.
+			const shortRow = fullRow.slice(0, 9);
+			shortRow[8] = '';
+			vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 5, row: shortRow });
+
+			await runWebhook(telegramCallback(111111111, 1, 90, encodeCb(['vm', 'e', 'EQ-01'])));
+
+			const text = bodyOf(0).text;
+			expect(text).not.toContain('undefined');
+			expect(text).toContain(`${extras[0].label}: v-${extras[0].id}`);
+			expect(text).toContain(`${extras[1].label}: \n`);
+			expect(text.endsWith(`${extras.at(-1)!.label}: `)).toBe(true);
+		});
+
+		it('Ver más for a No. Control that no longer exists replies not-found with a Menú row', async () => {
+			vi.mocked(findRowByKey).mockResolvedValue(null);
+
+			await runWebhook(telegramCallback(111111111, 1, 90, encodeCb(['vm', 'e', 'EQ-404'])));
+
+			expect(bodyOf(0).text).toBe('No encontré equipo con clave "EQ-404".');
+			expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
+		});
+
+		it('servidor/impresora cards (no extras) get no Ver más button', async () => {
+			const row = DOMAINS.servidor.fields.map((_, i) => (i === 0 ? '10.0.0.1' : `x${i}`));
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/cs 10.0.0.1'));
+
+			const texts = bodyOf(0)
+				.reply_markup.inline_keyboard.flat()
+				.map((b: { text: string }) => b.text);
+			expect(texts).not.toContain('➕ Ver más');
+		});
+
+		it('the Editar field picker never lists the extras (view-only)', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [fullRow] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ee EQ-01'));
+
+			const pickerTexts = bodyOf(0)
+				.reply_markup.inline_keyboard.flat()
+				.map((b: { text: string }) => b.text);
+			expect(pickerTexts).toContain('Usuario');
+			for (const f of extras) expect(pickerTexts).not.toContain(f.label);
+		});
+
+		it('a crafted field-pick callback for an extra field is rejected (not editable)', async () => {
+			await runWebhook(telegramCallback(111111111, 1, 50, encodeCb(['f', 'e', 'EQ-01', 'marca'])));
+
+			expect(putFlow).not.toHaveBeenCalled();
+			expect(calledMethods()).toEqual(['answerCallbackQuery']);
 		});
 	});
 
@@ -1587,6 +1685,8 @@ describe('telegram inventory bot webhook', () => {
 				await runWebhook(telegramCallback(111111111, 1, 904, encodeCb(['y']), { first_name: 'Brandon' }));
 
 				// 2 existing data rows (rows 2-3) -> the new row goes right after them, row 4.
+				// A..G as captured, then the 17 view-only extras (H..X) blank on the
+				// brand-new row -- never shifted, never borrowed from another row.
 				expect(insertRow).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, DOMAINS.equipo, 4, [
 					'Juan',
 					'10.0.0.5',
@@ -1595,6 +1695,7 @@ describe('telegram inventory bot webhook', () => {
 					'',
 					'',
 					'EQ-99',
+					...Array(17).fill(''),
 				]);
 				expect(deleteRow).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, DOMAINS['ip-libre'], 4);
 				// Write the equipo row BEFORE freeing the IP, so a failure never loses it.
@@ -4214,13 +4315,16 @@ describe('telegram inventory bot webhook', () => {
 				expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Listar', 'Crear']);
 			});
 
-			it("a viewer's consultar card has no Editar shortcut, only the Menú row", async () => {
+			it("a viewer's consultar card has no Editar shortcut, only Ver más (view-only) and the Menú row", async () => {
 				const row = DOMAINS.equipo.fields.map((_, i) => (i === keyIndexOf(DOMAINS.equipo) ? 'KEY1' : `value-${i}`));
 				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
 
 				await runWebhook(telegramUpdate(333333333, 1, '/ce KEY1'), undefined, envWithRoles('333333333:viewer'));
 
-				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
+				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
+					[{ text: '➕ Ver más', callback_data: encodeCb(['vm', 'e', 'KEY1']) }],
+					[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+				]);
 			});
 
 			it("an editor's consultar card still has the Editar shortcut (regression)", async () => {

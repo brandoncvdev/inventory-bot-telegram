@@ -38,7 +38,7 @@ describe('domains registry', () => {
 	});
 
 	it('rangeOf quotes the tab name and derives the last column from field count', () => {
-		expect(rangeOf(DOMAINS.equipo)).toBe("'Inventario Equipos'!A:G");
+		expect(rangeOf(DOMAINS.equipo)).toBe("'Inventario Equipos'!A:X");
 		expect(rangeOf(DOMAINS.servidor)).toBe("'Servidores'!A:G");
 		expect(rangeOf(DOMAINS.impresora)).toBe("'Impresoras'!A:H");
 	});
@@ -60,7 +60,7 @@ describe('domains registry', () => {
 
 	it("the keyFieldId-designated field is the lookup key column for all three domains -- equipo's is NOT fields[0] (see keyIndexOf/keyOf)", () => {
 		expect(DOMAINS.equipo.keyFieldId).toBe('no-control');
-		expect(DOMAINS.equipo.fields[DOMAINS.equipo.fields.length - 1].sheetHeader).toBe('NO. CONTROL');
+		expect(DOMAINS.equipo.fields[keyIndexOf(DOMAINS.equipo)].sheetHeader).toBe('NO. CONTROL');
 		expect(DOMAINS.servidor.keyFieldId).toBe('ip');
 		expect(DOMAINS.servidor.fields[0].sheetHeader).toBe('IP');
 		expect(DOMAINS.impresora.keyFieldId).toBe('ip');
@@ -157,5 +157,44 @@ describe('domains registry', () => {
 			expect(keyOf(DOMAINS.equipo, row)).toBe('EQ-01');
 			expect(keyOf(DOMAINS.servidor, ['10.0.0.1', 'srv'])).toBe('10.0.0.1');
 		});
+	});
+});
+
+describe("equipo's view-only extra columns (H..X, shown via Ver más)", () => {
+	const EXTRA_HEADERS = [
+		'REVISADO',
+		'MARCA',
+		'MODELO',
+		'PC / LAPTOP',
+		'PROCESADOR',
+		'GHz',
+		'RAM INSTALADA',
+		'MODULOS INSTALADOS',
+		'SLOTS RAM',
+		'RAM MAX (GB)',
+		'TIPO RAM',
+		'TIPO DISCO',
+		'DISCO (GB)',
+		'CANTIDAD REQUERIDA (CAMBIO)',
+		'CAMBIO DE EQUIPO',
+		'S.O',
+		'OBSERVACIONES',
+	];
+
+	it('keeps A..G exactly as before (key still at G), then the 17 extras in sheet order from column H', () => {
+		const headers = DOMAINS.equipo.fields.map((f) => f.sheetHeader);
+		expect(headers.slice(0, 7)).toEqual(['USUARIO', 'IP', 'MAC ADDRESS', 'HOSTNAME', 'DIRECCION', 'SUBDIRECCION', 'NO. CONTROL']);
+		expect(headers.slice(7)).toEqual(EXTRA_HEADERS);
+		expect(keyIndexOf(DOMAINS.equipo)).toBe(6);
+	});
+
+	it('flags exactly the extras (and only on equipo), all non-editable', () => {
+		const extras = DOMAINS.equipo.fields.filter((f) => f.extra);
+		expect(extras.map((f) => f.sheetHeader)).toEqual(EXTRA_HEADERS);
+		expect(extras.every((f) => !f.editable)).toBe(true);
+		expect(DOMAINS.equipo.fields.slice(0, 7).some((f) => f.extra)).toBe(false);
+		for (const id of ['servidor', 'impresora', 'ip-libre'] as const) {
+			expect(DOMAINS[id].fields.some((f) => f.extra)).toBe(false);
+		}
 	});
 });

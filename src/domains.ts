@@ -32,6 +32,13 @@ export interface DomainConfig {
 	 * it lives in" -- always resolve it via keyIndexOf/keyOf, never assume 0.
 	 */
 	keyFieldId: string;
+	/**
+	 * When set, Listar first shows a picker of this field's distinct values
+	 * (plus "Todas" / "(Sin ...)") and then the usual paginated list filtered
+	 * to the chosen one -- see index.ts's buildListarPicker. Unset = Listar
+	 * goes straight to the unfiltered list, as before.
+	 */
+	listFilterFieldId?: string;
 }
 
 export const DOMAINS: Record<DomainId, DomainConfig> = {
@@ -61,6 +68,7 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 		// line break vs. collapsing it -- verify live after deploy.
 		listLabel: (row) => `${row[0]}\n${row[1]}`,
 		searchField: 'usuario',
+		listFilterFieldId: 'direccion',
 	},
 	servidor: {
 		id: 'servidor',

@@ -1541,31 +1541,109 @@ async function handleCancelFlow(env: Env, callbackQuery: any): Promise<void> {
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow?.kind), { reply_markup: keyboard([menuButtonRow()]) });
 }
 
-async function buildListarPage(env: Env, domain: DomainConfig, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
+// Listar's filter token (the optional 4th callback part after the page):
+// absent = "Todas" (unfiltered), FILTER_BLANK_TOKEN = rows whose filter field
+// is blank, otherwise the index of the value in filterValues()' sorted list.
+// Trade-off: the raw value can't safely go in callback_data (direcciones are
+// long and accented, easily past Telegram's 64-byte limit), so the index is
+// re-resolved against a fresh fetch on every tap. If a value is added/removed
+// between rendering the picker and tapping it the index can shift onto a
+// neighboring value -- the resolved value is always printed in the list's
+// header so a shift is visible, and an index past the end re-shows the picker.
+const FILTER_BLANK_TOKEN = '-';
+const LISTAR_PICKER_PROMPT = 'Elige una dirección:';
+const LISTAR_BLANK_LABEL = '(Sin dirección)';
+
+function filterFieldIndex(domain: DomainConfig): number {
+	return domain.listFilterFieldId ? domain.fields.findIndex((f) => f.id === domain.listFilterFieldId) : -1;
+}
+
+/** Distinct non-blank (trimmed) values of the domain's list filter field, sorted for Spanish. */
+function filterValues(rows: string[][], fieldIndex: number): string[] {
+	const values = new Set(rows.map((row) => (row[fieldIndex] ?? '').trim()).filter(Boolean));
+	return [...values].sort((a, b) => a.localeCompare(b, 'es'));
+}
+
+function buildListarPicker(domain: DomainConfig, rows: string[][], prefix?: string): { text: string; markup: InlineKeyboardMarkup } {
+	const fieldIndex = filterFieldIndex(domain);
+	const values = filterValues(rows, fieldIndex);
+	const hasBlank = rows.some((row) => !(row[fieldIndex] ?? '').trim());
+
+	// One value per row: direcciones are long enough that two per row would truncate.
+	const valueRows = values.map((value, index) => [button(value, encodeCb(['l', domain.letter, '1', String(index)]))]);
+	const rowsOut = [
+		[button('Todas', encodeCb(['l', domain.letter, '1']))],
+		...valueRows,
+		...(hasBlank ? [[button(LISTAR_BLANK_LABEL, encodeCb(['l', domain.letter, '1', FILTER_BLANK_TOKEN]))]] : []),
+		menuButtonRow(),
+	];
+	const text = prefix ? `${prefix} ${LISTAR_PICKER_PROMPT}` : LISTAR_PICKER_PROMPT;
+	return { text, markup: keyboard(rowsOut) };
+}
+
+/** Listar's entry point: the filter picker for a domain with listFilterFieldId, page 1 otherwise. */
+async function buildListarEntry(env: Env, domain: DomainConfig): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
+	if (filterFieldIndex(domain) === -1) return buildListarPage(env, domain, 1);
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	const { rows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+	// Nothing to pick from in an empty tab -- go straight to "No hay registros".
+	if (rows.length === 0) return buildListarPage(env, domain, 1);
+	return buildListarPicker(domain, rows);
+}
+
+async function buildListarPage(
+	env: Env,
+	domain: DomainConfig,
+	page: number,
+	filterToken?: string,
+): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { rows: allRows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+
+	const fieldIndex = filterFieldIndex(domain);
+	let rows = allRows;
+	let filterLabel: string | undefined;
+	if (filterToken !== undefined && fieldIndex !== -1) {
+		if (filterToken === FILTER_BLANK_TOKEN) {
+			filterLabel = LISTAR_BLANK_LABEL;
+			rows = allRows.filter((row) => !(row[fieldIndex] ?? '').trim());
+		} else {
+			filterLabel = filterValues(allRows, fieldIndex)[Number(filterToken)];
+			if (filterLabel === undefined) return buildListarPicker(domain, allRows, 'Esa dirección ya no está en la lista.');
+			rows = allRows.filter((row) => (row[fieldIndex] ?? '').trim() === filterLabel);
+		}
+	}
+	const tokenPart = filterLabel !== undefined && filterToken !== undefined ? [filterToken] : [];
+
 	const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
 	const currentPage = Math.min(Math.max(page, 1), totalPages);
 	const start = (currentPage - 1) * PAGE_SIZE;
 	const pageRows = rows.slice(start, start + PAGE_SIZE);
 
+	const title = filterLabel !== undefined ? `${domain.label} — ${filterLabel}` : domain.label;
 	const text =
-		pageRows.length > 0 ? `${domain.label} — página ${currentPage} de ${totalPages}` : `No hay registros de ${domain.label.toLowerCase()}.`;
+		pageRows.length > 0 ? `${title} — página ${currentPage} de ${totalPages}` : `No hay registros de ${domain.label.toLowerCase()}.`;
 
 	const rowButtons = pageRows.map((row) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, keyOf(domain, row)]))]);
 
 	// No page-indicator button here: "página X de Y" already lives in the
 	// message text above, so the nav row is icon-only and never gets crowded
-	// even with all 4 buttons showing.
+	// even with all 4 buttons showing. The filter token (if any) rides along
+	// on every nav callback so paging never drops the chosen filter.
+	const pageCb = (target: number) => encodeCb(['l', domain.letter, String(target), ...tokenPart]);
 	const navRow = [];
 	// ⏮/⏭ only add value once ◀/▶ alone would take more than one tap to reach
 	// the first/last page — otherwise they'd just duplicate ◀/▶.
-	if (currentPage > 2) navRow.push(button('⏮', encodeCb(['l', domain.letter, '1'])));
-	if (currentPage > 1) navRow.push(button('◀', encodeCb(['l', domain.letter, String(currentPage - 1)])));
-	if (currentPage < totalPages) navRow.push(button('▶', encodeCb(['l', domain.letter, String(currentPage + 1)])));
-	if (currentPage < totalPages - 1) navRow.push(button('⏭', encodeCb(['l', domain.letter, String(totalPages)])));
+	if (currentPage > 2) navRow.push(button('⏮', pageCb(1)));
+	if (currentPage > 1) navRow.push(button('◀', pageCb(currentPage - 1)));
+	if (currentPage < totalPages) navRow.push(button('▶', pageCb(currentPage + 1)));
+	if (currentPage < totalPages - 1) navRow.push(button('⏭', pageCb(totalPages)));
 
-	return { text, markup: keyboard([...rowButtons, ...(navRow.length > 0 ? [navRow] : []), menuButtonRow()]) };
+	// A filtered list gets a way back to the picker, so choosing another
+	// dirección doesn't mean starting over from /menu.
+	const pickerRow = tokenPart.length > 0 ? [[button('◀ Direcciones', encodeCb(['lp', domain.letter]))]] : [];
+
+	return { text, markup: keyboard([...rowButtons, ...(navRow.length > 0 ? [navRow] : []), ...pickerRow, menuButtonRow()]) };
 }
 
 function tonerLineLabel(row: string[]): string {
@@ -1672,7 +1750,7 @@ async function handleTonerListarReply(env: Env, chatId: number, input: string, r
 }
 
 async function handleListar(env: Env, chatId: number, domain: DomainConfig) {
-	const { text, markup } = await buildListarPage(env, domain, 1);
+	const { text, markup } = await buildListarEntry(env, domain);
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
 }
 
@@ -2569,7 +2647,10 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			}
 		} else if (kind === 'l' && domain) {
 			const page = Number(rest[0]) || 1;
-			const { text, markup } = await buildListarPage(env, domain, page);
+			const { text, markup } = await buildListarPage(env, domain, page, rest[1]);
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
+		} else if (kind === 'lp' && domain) {
+			const { text, markup } = await buildListarEntry(env, domain);
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 		} else if (kind === 'f' && domain && rest[0] && domain.fields.some((f) => f.id === rest[1] && f.editable)) {
 			if (!hasRole(role, ACTION_ROLE.editar)) {
@@ -2766,7 +2847,7 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else if (!hasRole(role, ACTION_ROLE[route.action])) {
 				alert = insufficientRoleAlert();
 			} else if (route.action === 'listar') {
-				const { text, markup } = await buildListarPage(env, route.domain, 1);
+				const { text, markup } = await buildListarEntry(env, route.domain);
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 			} else if (route.action === 'consultar') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, consultarPromptText(route.domain), { reply_markup: { force_reply: true } });

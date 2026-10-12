@@ -397,7 +397,11 @@ describe('telegram inventory bot webhook', () => {
 		await runWebhook(telegramUpdate(111111111, 1, '/foo'));
 
 		expect(calledMethods()).toEqual(['sendMessage']);
-		expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({ text: '🖥️ Equipo', callback_data: encodeCb(['d', 'e']), style: 'primary' });
+		expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({
+			text: '🖥️ Equipo',
+			callback_data: encodeCb(['d', 'e']),
+			style: 'primary',
+		});
 		expect(getGoogleAccessToken).not.toHaveBeenCalled();
 	});
 
@@ -869,8 +873,10 @@ describe('telegram inventory bot webhook', () => {
 		});
 	});
 
+	// equipo's /le opens a Dirección picker first (see 'Equipo Listar by
+	// Dirección' below); its unfiltered "Todas" pages are the same
+	// buildListarPage output these generic tests cover for the other domains.
 	describe.each<[string, DomainId]>([
-		['/le', 'equipo'],
 		['/ls', 'servidor'],
 		['/li', 'impresora'],
 		['/lf', 'ip-libre'],
@@ -1000,6 +1006,162 @@ describe('telegram inventory bot webhook', () => {
 				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
 				expect(bodyOf(0).text).toContain('página 6 de 6');
 			});
+		});
+	});
+
+	describe('Equipo Listar by Dirección (picker first, then the filtered paginated list)', () => {
+		const direccionIndex = DOMAINS.equipo.fields.findIndex((f) => f.id === 'direccion');
+		const noControlIndex = keyIndexOf(DOMAINS.equipo);
+
+		function equipoRow(i: number, direccion: string) {
+			const row = DOMAINS.equipo.fields.map(() => '');
+			row[0] = `usuario-${i}`;
+			row[1] = `10.0.0.${i}`;
+			row[direccionIndex] = direccion;
+			row[noControlIndex] = `EQ-${i}`;
+			return row;
+		}
+
+		// Distinct sorted (locale 'es'): 'Administración' < 'Dirección General de Tecnologías de la Información y Comunicaciones' < 'Óptica' < 'Sistemas'
+		const LONG = 'Dirección General de Tecnologías de la Información y Comunicaciones';
+		const rows = [
+			equipoRow(1, 'Sistemas'),
+			equipoRow(2, 'Administración'),
+			equipoRow(3, LONG),
+			equipoRow(4, ''),
+			equipoRow(5, 'Sistemas'),
+			equipoRow(6, '  Óptica  '),
+		];
+
+		it('/le shows a picker of distinct non-blank direcciones (sorted, es) plus Todas and (Sin dirección), not the list', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/le'));
+
+			expect(fetchRows).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, expect.objectContaining({ id: 'equipo' }));
+			expect(calledMethods()).toEqual(['sendMessage']);
+			expect(bodyOf(0).text).toBe('Elige una dirección:');
+			expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
+				[{ text: 'Todas', callback_data: encodeCb(['l', 'e', '1']) }],
+				[{ text: 'Administración', callback_data: encodeCb(['l', 'e', '1', '0']) }],
+				[{ text: LONG, callback_data: encodeCb(['l', 'e', '1', '1']) }],
+				[{ text: 'Óptica', callback_data: encodeCb(['l', 'e', '1', '2']) }],
+				[{ text: 'Sistemas', callback_data: encodeCb(['l', 'e', '1', '3']) }],
+				[{ text: '(Sin dirección)', callback_data: encodeCb(['l', 'e', '1', '-']) }],
+				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+			]);
+		});
+
+		it('omits "(Sin dirección)" when every row has a dirección', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [equipoRow(1, 'Sistemas')] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/le'));
+
+			const texts = bodyOf(0)
+				.reply_markup.inline_keyboard.flat()
+				.map((b: { text: string }) => b.text);
+			expect(texts).toEqual(['Todas', 'Sistemas', '◀ Menú']);
+		});
+
+		it('tapping Listar in the action selector also opens the picker (via editMessageText)', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows });
+
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['a', '/le'])));
+
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			expect(bodyOf(0).text).toBe('Elige una dirección:');
+		});
+
+		it('tapping a dirección shows only its equipos, with the dirección in the header and a back-to-picker row', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows });
+
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', 'e', '1', '3'])));
+
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			const body = bodyOf(0);
+			expect(body.text).toBe('Equipo — Sistemas — página 1 de 1');
+			const keyboardRows = body.reply_markup.inline_keyboard;
+			expect(keyboardRows.slice(0, -2).map((r: { callback_data: string }[]) => r[0].callback_data)).toEqual([
+				encodeCb(['c', 'e', 'EQ-1']),
+				encodeCb(['c', 'e', 'EQ-5']),
+			]);
+			expect(keyboardRows.at(-2)).toEqual([{ text: '◀ Direcciones', callback_data: encodeCb(['lp', 'e']) }]);
+			expect(keyboardRows.at(-1)).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
+		});
+
+		it('a padded dirección cell still matches its trimmed picker entry', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows });
+
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', 'e', '1', '2'])));
+
+			const keyboardRows = bodyOf(0).reply_markup.inline_keyboard;
+			expect(keyboardRows[0][0].callback_data).toBe(encodeCb(['c', 'e', 'EQ-6']));
+			expect(keyboardRows).toHaveLength(3);
+		});
+
+		it('"(Sin dirección)" lists only the rows with a blank dirección', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows });
+
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', 'e', '1', '-'])));
+
+			const body = bodyOf(0);
+			expect(body.text).toBe('Equipo — (Sin dirección) — página 1 de 1');
+			expect(body.reply_markup.inline_keyboard[0][0].callback_data).toBe(encodeCb(['c', 'e', 'EQ-4']));
+			expect(body.reply_markup.inline_keyboard).toHaveLength(3);
+		});
+
+		it('"Todas" keeps the unfiltered listing (no back-to-picker filter token in nav)', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows });
+
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', 'e', '1'])));
+
+			expect(bodyOf(0).text).toBe('Equipo — página 1 de 1');
+			const keyboardRows = bodyOf(0).reply_markup.inline_keyboard;
+			expect(keyboardRows.slice(0, -1)).toHaveLength(6);
+			expect(keyboardRows.flat().some((b: { callback_data: string }) => b.callback_data === encodeCb(['lp', 'e']))).toBe(false);
+		});
+
+		it('pagination preserves the filter token in ◀/▶/⏮/⏭ callbacks', async () => {
+			const many = Array.from({ length: 35 }, (_, i) => equipoRow(i, i % 2 === 0 ? 'Sistemas' : 'Administración'));
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: many });
+
+			// 'Sistemas' is index 1 (after 'Administración'); 18 rows -> 2 pages.
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', 'e', '1', '1'])));
+
+			const body = bodyOf(0);
+			expect(body.text).toBe('Equipo — Sistemas — página 1 de 2');
+			const navRow = body.reply_markup.inline_keyboard.at(-3);
+			expect(navRow).toEqual([{ text: '▶', callback_data: encodeCb(['l', 'e', '2', '1']) }]);
+
+			fetchSpy.mockClear();
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', 'e', '2', '1'])));
+			expect(bodyOf(0).text).toBe('Equipo — Sistemas — página 2 de 2');
+			expect(bodyOf(0).reply_markup.inline_keyboard.slice(0, -3)).toHaveLength(8);
+		});
+
+		it('"◀ Direcciones" (lp) re-opens the picker via editMessageText', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows });
+
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['lp', 'e'])));
+
+			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+			expect(bodyOf(0).text).toBe('Elige una dirección:');
+		});
+
+		it('a stale index (dirección list changed since the picker was shown) re-shows the picker instead of a wrong list', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows });
+
+			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['l', 'e', '1', '9'])));
+
+			expect(bodyOf(0).text).toBe('Esa dirección ya no está en la lista. Elige una dirección:');
+		});
+
+		it('other domains keep listing directly (no picker)', async () => {
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+
+			await runWebhook(telegramUpdate(111111111, 1, '/ls'));
+
+			expect(bodyOf(0).text).toBe('No hay registros de servidor.');
 		});
 	});
 
@@ -3724,7 +3886,11 @@ describe('telegram inventory bot webhook', () => {
 			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['m'])));
 
 			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
-			expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({ text: '🖥️ Equipo', callback_data: encodeCb(['d', 'e']), style: 'primary' });
+			expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({
+				text: '🖥️ Equipo',
+				callback_data: encodeCb(['d', 'e']),
+				style: 'primary',
+			});
 		});
 
 		it('tapping "Listar" in the action selector executes the listing directly', async () => {

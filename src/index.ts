@@ -89,7 +89,7 @@ const ACTION_ROLE: Record<ActionId, Role> = {
 	crear: 'editor',
 };
 
-const MENU_PROMPT = 'Elige un tipo de registro:';
+const MENU_PROMPT = '📂 Elige un tipo de registro:';
 
 // Lecturas de Tóner is deliberately NOT a DomainConfig (see the big comment
 // on the handlers below) -- 't' ("tóner") is its callback-data/alias letter,
@@ -194,12 +194,32 @@ function chunk<T>(items: T[], size: number): T[][] {
 	return rows;
 }
 
+// Per-category emoji, keyed by the same letter used in the menu's callback
+// data. Only the main-menu button text gets it -- domain.label / *_LABEL stay
+// plain because they're also interpolated into sentences ("No encontré
+// equipo ...", "Equipo — página 1 de 3"), where an emoji would read oddly.
+const MENU_EMOJI: Record<string, string> = {
+	e: '🖥️',
+	s: '🗄️',
+	i: '🖨️',
+	f: '🌐',
+	[TONER_LETTER]: '💧',
+	[REPORTES_LETTER]: '📋',
+	[STOCK_LETTER]: '📦',
+};
+
+// 'primary' (blue) only on these top-level category buttons, so the entry
+// point reads as distinct from the plain action/nav buttons deeper in.
+function menuCategoryButton(letter: string, label: string): InlineKeyboardButton {
+	return button(`${MENU_EMOJI[letter]} ${label}`, encodeCb(['d', letter]), 'primary');
+}
+
 function domainMenuKeyboard(): InlineKeyboardMarkup {
 	const buttons = [
-		...Object.values(DOMAINS).map((d) => button(d.label, encodeCb(['d', d.letter]))),
-		button(TONER_LABEL, encodeCb(['d', TONER_LETTER])),
-		button(REPORTES_LABEL, encodeCb(['d', REPORTES_LETTER])),
-		button(STOCK_LABEL, encodeCb(['d', STOCK_LETTER])),
+		...Object.values(DOMAINS).map((d) => menuCategoryButton(d.letter, d.label)),
+		menuCategoryButton(TONER_LETTER, TONER_LABEL),
+		menuCategoryButton(REPORTES_LETTER, REPORTES_LABEL),
+		menuCategoryButton(STOCK_LETTER, STOCK_LABEL),
 	];
 	return keyboard(chunk(buttons, 2));
 }

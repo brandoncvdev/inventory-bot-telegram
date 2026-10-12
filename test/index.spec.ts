@@ -397,7 +397,7 @@ describe('telegram inventory bot webhook', () => {
 		await runWebhook(telegramUpdate(111111111, 1, '/foo'));
 
 		expect(calledMethods()).toEqual(['sendMessage']);
-		expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({ text: 'Equipo', callback_data: encodeCb(['d', 'e']) });
+		expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({ text: '🖥️ Equipo', callback_data: encodeCb(['d', 'e']), style: 'primary' });
 		expect(getGoogleAccessToken).not.toHaveBeenCalled();
 	});
 
@@ -1740,7 +1740,7 @@ describe('telegram inventory bot webhook', () => {
 			await runWebhook(telegramUpdate(111111111, 1, '/menu'));
 
 			const rows = bodyOf(0).reply_markup.inline_keyboard;
-			expect(rows.flat()).toContainEqual({ text: 'Lecturas de Tóner', callback_data: encodeCb(['d', 't']) });
+			expect(rows.flat()).toContainEqual({ text: '💧 Lecturas de Tóner', callback_data: encodeCb(['d', 't']), style: 'primary' });
 		});
 
 		it('tapping it opens a 3-action selector (Listar/Crear/Informe), fetching no token', async () => {
@@ -2412,7 +2412,7 @@ describe('telegram inventory bot webhook', () => {
 			await runWebhook(telegramUpdate(111111111, 1, '/menu'));
 
 			const rows = bodyOf(0).reply_markup.inline_keyboard;
-			expect(rows.flat()).toContainEqual({ text: 'Stock de Consumibles', callback_data: encodeCb(['d', 'k']) });
+			expect(rows.flat()).toContainEqual({ text: '📦 Stock de Consumibles', callback_data: encodeCb(['d', 'k']), style: 'primary' });
 		});
 
 		it('tapping it opens a 2-action selector (Listar/Agregar stock), fetching no token', async () => {
@@ -2641,7 +2641,7 @@ describe('telegram inventory bot webhook', () => {
 			await runWebhook(telegramUpdate(111111111, 1, '/menu'));
 
 			const rows = bodyOf(0).reply_markup.inline_keyboard;
-			expect(rows.flat()).toContainEqual({ text: 'Reportes', callback_data: encodeCb(['d', 'r']) });
+			expect(rows.flat()).toContainEqual({ text: '📋 Reportes', callback_data: encodeCb(['d', 'r']), style: 'primary' });
 		});
 
 		it('tapping it opens a 3-action selector (Listar reportes/Actualizar reporte/Crear reporte), fetching no token', async () => {
@@ -3639,19 +3639,20 @@ describe('telegram inventory bot webhook', () => {
 			const rows = bodyOf(0).reply_markup.inline_keyboard;
 			expect(rows).toEqual([
 				[
-					{ text: 'Equipo', callback_data: encodeCb(['d', 'e']) },
-					{ text: 'Servidor', callback_data: encodeCb(['d', 's']) },
+					{ text: '🖥️ Equipo', callback_data: encodeCb(['d', 'e']), style: 'primary' },
+					{ text: '🗄️ Servidor', callback_data: encodeCb(['d', 's']), style: 'primary' },
 				],
 				[
-					{ text: 'Impresora', callback_data: encodeCb(['d', 'i']) },
-					{ text: 'IP Libre', callback_data: encodeCb(['d', 'f']) },
+					{ text: '🖨️ Impresora', callback_data: encodeCb(['d', 'i']), style: 'primary' },
+					{ text: '🌐 IP Libre', callback_data: encodeCb(['d', 'f']), style: 'primary' },
 				],
 				[
-					{ text: 'Lecturas de Tóner', callback_data: encodeCb(['d', 't']) },
-					{ text: 'Reportes', callback_data: encodeCb(['d', 'r']) },
+					{ text: '💧 Lecturas de Tóner', callback_data: encodeCb(['d', 't']), style: 'primary' },
+					{ text: '📋 Reportes', callback_data: encodeCb(['d', 'r']), style: 'primary' },
 				],
-				[{ text: 'Stock de Consumibles', callback_data: encodeCb(['d', 'k']) }],
+				[{ text: '📦 Stock de Consumibles', callback_data: encodeCb(['d', 'k']), style: 'primary' }],
 			]);
+			expect(bodyOf(0).text).toBe('📂 Elige un tipo de registro:');
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});
 
@@ -3723,7 +3724,7 @@ describe('telegram inventory bot webhook', () => {
 			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['m'])));
 
 			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
-			expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({ text: 'Equipo', callback_data: encodeCb(['d', 'e']) });
+			expect(bodyOf(0).reply_markup.inline_keyboard[0][0]).toEqual({ text: '🖥️ Equipo', callback_data: encodeCb(['d', 'e']), style: 'primary' });
 		});
 
 		it('tapping "Listar" in the action selector executes the listing directly', async () => {

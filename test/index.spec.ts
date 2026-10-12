@@ -2691,6 +2691,20 @@ describe('telegram inventory bot webhook', () => {
 				expect(text).not.toContain('—  —');
 			});
 
+			it('prefixes each line with its # REPORTE PROVEEDOR when present, and omits it cleanly when blank', async () => {
+				vi.mocked(findAllReports).mockResolvedValue([
+					['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'pendiente de pedido', '', '', '', ''],
+					['2026-09-02', '172.16.1.099', 'tinta', 'azul', 'd2', 'entregado', '2026-09-02', 'P123', '2026-09-03', ''],
+				]);
+
+				await runWebhook(telegramUpdate(111111111, 1, '/lr'));
+
+				const lines = bodyOf(0).text.split('\n');
+				expect(lines).toContain('#P123 — 2026-09-02 — 172.16.1.099 — azul — entregado');
+				expect(lines).toContain('2026-09-01 — 172.16.1.028 — negro — pendiente de pedido');
+				expect(bodyOf(0).text).not.toMatch(/#\s*—/);
+			});
+
 			it('tapping "Listar reportes" shows the same listing via editMessageText', async () => {
 				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rl'])));
 

@@ -2069,9 +2069,15 @@ async function handleConfirmReportesCrear(env: Env, userId: string, chatId: numb
 // COLOR is a tinta-only concept -- blank for limpieza/correctivo, so this
 // falls back to DESCRIPCION (e.g. "Limpieza G. y Mantenimiento", or the
 // correctivo detalle) rather than rendering a bare " — " with nothing between the dashes.
+// The # REPORTE PROVEEDOR (column H) leads the line when it's known, since it's
+// what gets quoted to the provider; a tinta report has none until its
+// levantamiento, so a blank one is dropped entirely (no bare "#" or empty
+// " — " segment). A "#" typed by hand into the cell is stripped so it isn't doubled.
 function reporteLineLabel(row: string[]): string {
-	const [fecha, ip, , color, descripcion, estado] = row;
-	return `${fecha} — ${ip} — ${color || descripcion} — ${estado}`;
+	const [fecha, ip, , color, descripcion, estado, , numeroReporte] = row;
+	const numero = (numeroReporte ?? '').trim().replace(/^#\s*/, '');
+	const base = `${fecha} — ${ip} — ${color || descripcion} — ${estado}`;
+	return numero ? `#${numero} — ${base}` : base;
 }
 
 // Reportes' Listar mirrors buildStockListarPage's shape -- a global listing

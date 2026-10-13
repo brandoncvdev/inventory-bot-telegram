@@ -1,6 +1,14 @@
+/**
+ * Bot API's optional button color (InlineKeyboardButton.style): "primary"
+ * (blue), "success" (green) or "danger" (red). Clients that predate it just
+ * ignore the field and render their default style, so it's safe to send.
+ */
+export type ButtonStyle = 'primary' | 'success' | 'danger';
+
 export interface InlineKeyboardButton {
 	text: string;
 	callback_data: string;
+	style?: ButtonStyle;
 }
 
 export interface InlineKeyboardMarkup {
@@ -13,8 +21,10 @@ export interface ForceReplyMarkup {
 
 export type ReplyMarkup = InlineKeyboardMarkup | ForceReplyMarkup;
 
-export function button(text: string, callback_data: string): InlineKeyboardButton {
-	return { text, callback_data };
+export function button(text: string, callback_data: string, style?: ButtonStyle): InlineKeyboardButton {
+	// Omit the key entirely when unstyled (rather than sending style: undefined)
+	// so every existing button's payload stays byte-for-byte what it was.
+	return style ? { text, callback_data, style } : { text, callback_data };
 }
 
 export function keyboard(rows: InlineKeyboardButton[][]): InlineKeyboardMarkup {
@@ -73,7 +83,7 @@ export async function sendMessage(
 	botToken: string,
 	chatId: number,
 	text: string,
-	extra?: { reply_markup?: ReplyMarkup },
+	extra?: { reply_markup?: ReplyMarkup; parse_mode?: 'HTML' },
 ): Promise<Response> {
 	return callTelegramApi(botToken, 'sendMessage', { chat_id: chatId, text, ...extra });
 }
@@ -83,7 +93,7 @@ export async function editMessageText(
 	chatId: number,
 	messageId: number,
 	text: string,
-	extra?: { reply_markup?: ReplyMarkup },
+	extra?: { reply_markup?: ReplyMarkup; parse_mode?: 'HTML' },
 ): Promise<Response> {
 	return callTelegramApi(botToken, 'editMessageText', { chat_id: chatId, message_id: messageId, text, ...extra });
 }

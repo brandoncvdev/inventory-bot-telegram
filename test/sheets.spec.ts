@@ -48,7 +48,7 @@ describe('sheets.ts', () => {
 
 			const [url, init] = fetchSpy.mock.calls[0];
 			expect(url).toBe(
-				`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent("'Inventario Equipos'!A:G")}`,
+				`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/${encodeURIComponent("'Inventario Equipos'!A:X")}`,
 			);
 			expect((init as RequestInit).headers).toMatchObject({ Authorization: `Bearer ${TOKEN}` });
 			expect(result.header).toEqual(['usuario', 'ip', 'mac address', 'hostname', 'direccion', 'subdireccion', 'no-control']);
@@ -331,6 +331,35 @@ describe('sheets.ts', () => {
 				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
 
 			await expect(updateCells(TOKEN, SHEET_ID, DOMAINS.equipo, 5, [{ fieldId: 'usuario', value: 'Juan' }])).resolves.not.toThrow();
+		});
+
+		it("equipo's view-only extra columns (H..X) don't gate the write: a drifted/missing extra header still lets core fields be edited", async () => {
+			fetchSpy
+				.mockResolvedValueOnce(
+					jsonResponse({
+						values: [['USUARIO', 'IP', 'MAC ADDRESS', 'HOSTNAME', 'DIRECCION', 'SUBDIRECCION', 'NO. CONTROL', 'Revisado?', 'MARCA']],
+					}),
+				)
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			await updateCells(TOKEN, SHEET_ID, DOMAINS.equipo, 5, [{ fieldId: 'hostname', value: 'PC-01' }]);
+
+			const body = JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string);
+			expect(body.data).toEqual([{ range: "'Inventario Equipos'!D5", values: [['PC-01']] }]);
+		});
+
+		it('insertRow writes an appended equipo row across A..X (24 cells), so the extras land blank, never shifted', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(jsonResponse({ sheets: [{ properties: { sheetId: 7, title: 'Inventario Equipos' } }] }))
+				.mockResolvedValueOnce(jsonResponse({}))
+				.mockResolvedValueOnce(jsonResponse({}));
+			const values = DOMAINS.equipo.fields.map((f) => (f.id === 'usuario' ? 'Juan' : ''));
+
+			await insertRow(TOKEN, SHEET_ID, DOMAINS.equipo, 10, values);
+
+			const body = JSON.parse((fetchSpy.mock.calls[2][1] as RequestInit).body as string);
+			expect(body.range).toBe("'Inventario Equipos'!A10:X10");
+			expect(body.values[0]).toHaveLength(24);
 		});
 
 		it('regression: writes a field whose sheet header contains "#" (Impresoras) using the derived column, never the raw header text', async () => {

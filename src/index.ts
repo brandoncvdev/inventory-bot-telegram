@@ -89,7 +89,12 @@ const ACTION_ROLE: Record<ActionId, Role> = {
 	crear: 'editor',
 };
 
-const MENU_PROMPT = 'Elige un tipo de registro:';
+// HTML-formatted (bold title), so every send/edit of it must pass
+// MENU_PROMPT_OPTIONS' parse_mode. Telegram offers no message background
+// color -- that's set by each client's theme -- so bold + icon is the most
+// distinctive styling available for a text message.
+const MENU_PROMPT = '🏠 <b>Menú Principal</b>';
+const MENU_PROMPT_PARSE_MODE = 'HTML' as const;
 
 // Lecturas de Tóner is deliberately NOT a DomainConfig (see the big comment
 // on the handlers below) -- 't' ("tóner") is its callback-data/alias letter,
@@ -194,12 +199,32 @@ function chunk<T>(items: T[], size: number): T[][] {
 	return rows;
 }
 
+// Per-category emoji, keyed by the same letter used in the menu's callback
+// data. Only the main-menu button text gets it -- domain.label / *_LABEL stay
+// plain because they're also interpolated into sentences ("No encontré
+// equipo ...", "Equipo — página 1 de 3"), where an emoji would read oddly.
+const MENU_EMOJI: Record<string, string> = {
+	e: '🖥️',
+	s: '🗄️',
+	i: '🖨️',
+	f: '🌐',
+	[TONER_LETTER]: '💧',
+	[REPORTES_LETTER]: '📋',
+	[STOCK_LETTER]: '📦',
+};
+
+// 'primary' (blue) only on these top-level category buttons, so the entry
+// point reads as distinct from the plain action/nav buttons deeper in.
+function menuCategoryButton(letter: string, label: string): InlineKeyboardButton {
+	return button(`${MENU_EMOJI[letter]} ${label}`, encodeCb(['d', letter]), 'primary');
+}
+
 function domainMenuKeyboard(): InlineKeyboardMarkup {
 	const buttons = [
-		...Object.values(DOMAINS).map((d) => button(d.label, encodeCb(['d', d.letter]))),
-		button(TONER_LABEL, encodeCb(['d', TONER_LETTER])),
-		button(REPORTES_LABEL, encodeCb(['d', REPORTES_LETTER])),
-		button(STOCK_LABEL, encodeCb(['d', STOCK_LETTER])),
+		...Object.values(DOMAINS).map((d) => menuCategoryButton(d.letter, d.label)),
+		menuCategoryButton(TONER_LETTER, TONER_LABEL),
+		menuCategoryButton(REPORTES_LETTER, REPORTES_LABEL),
+		menuCategoryButton(STOCK_LETTER, STOCK_LABEL),
 	];
 	return keyboard(chunk(buttons, 2));
 }
@@ -295,15 +320,47 @@ function notFoundText(domain: DomainConfig, key: string): string {
 	return `No encontré ${domain.label.toLowerCase()} con clave "${key}".`;
 }
 
+// "Label: value" lines for the given subset of a domain's fields, looked up
+// by each field's own column index (not its position in the subset). A blank
+// cell renders as "Label: " -- and so does one Sheets left off the end of a
+// short row (it omits trailing empty cells), rather than "Label: undefined".
+function fieldLines(domain: DomainConfig, row: string[], include: (field: DomainConfig['fields'][number]) => boolean): string {
+	return domain.fields
+		.map((field, index) => ({ field, value: row[index] ?? '' }))
+		.filter(({ field }) => include(field))
+		.map(({ field, value }) => `${field.label}: ${value}`)
+		.join('\n');
+}
+
 async function sendConsultarCard(env: Env, chatId: number, domain: DomainConfig, found: FoundRow, role: Role, prefix?: string) {
 	const key = keyOf(domain, found.row);
-	const fields = domain.fields.map((field, index) => `${field.label}: ${found.row[index]}`).join('\n');
+	// Extra (view-only detail) fields stay off the card, behind "Ver más".
+	const fields = fieldLines(domain, found.row, (f) => !f.extra);
 	const text = prefix ? `${prefix}\n\n${fields}` : fields;
 	// Only offer the Editar shortcut to a role that could actually use it.
-	const rows = hasRole(role, ACTION_ROLE.editar)
-		? [[button('✏️ Editar', encodeCb(['v', domain.letter, key]))], menuButtonRow()]
-		: [menuButtonRow()];
+	const rows = [
+		...(hasRole(role, ACTION_ROLE.editar) ? [[button('✏️ Editar', encodeCb(['v', domain.letter, key]))]] : []),
+		// Ver más is consultar-level (viewer+), so every role that can see the card gets it.
+		...(domain.fields.some((f) => f.extra) ? [[button('➕ Ver más', encodeCb(['vm', domain.letter, key]))]] : []),
+		menuButtonRow(),
+	];
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: keyboard(rows) });
+}
+
+// "Ver más": the card's extra fields, sent as a new message (the card stays
+// above it for reference). Looked up by exact key -- the callback carries the
+// row's key (No. Control for equipo), same as the card's Editar shortcut.
+async function handleVerMas(env: Env, chatId: number, domain: DomainConfig, key: string): Promise<void> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, key);
+	if (!found) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, notFoundText(domain, key), { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+	const text = `${domain.label} ${key} — más detalles:\n\n${fieldLines(domain, found.row, (f) => f.extra === true)}`;
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, {
+		reply_markup: keyboard([[button('◀ Volver', encodeCb(['c', domain.letter, key]))], menuButtonRow()]),
+	});
 }
 
 /** Splits a consultar query into 1+ identifiers -- comma-separated only (e.g.
@@ -1521,31 +1578,109 @@ async function handleCancelFlow(env: Env, callbackQuery: any): Promise<void> {
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, cancelMessageFor(flow?.kind), { reply_markup: keyboard([menuButtonRow()]) });
 }
 
-async function buildListarPage(env: Env, domain: DomainConfig, page: number): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
+// Listar's filter token (the optional 4th callback part after the page):
+// absent = "Todas" (unfiltered), FILTER_BLANK_TOKEN = rows whose filter field
+// is blank, otherwise the index of the value in filterValues()' sorted list.
+// Trade-off: the raw value can't safely go in callback_data (direcciones are
+// long and accented, easily past Telegram's 64-byte limit), so the index is
+// re-resolved against a fresh fetch on every tap. If a value is added/removed
+// between rendering the picker and tapping it the index can shift onto a
+// neighboring value -- the resolved value is always printed in the list's
+// header so a shift is visible, and an index past the end re-shows the picker.
+const FILTER_BLANK_TOKEN = '-';
+const LISTAR_PICKER_PROMPT = 'Elige una dirección:';
+const LISTAR_BLANK_LABEL = '(Sin dirección)';
+
+function filterFieldIndex(domain: DomainConfig): number {
+	return domain.listFilterFieldId ? domain.fields.findIndex((f) => f.id === domain.listFilterFieldId) : -1;
+}
+
+/** Distinct non-blank (trimmed) values of the domain's list filter field, sorted for Spanish. */
+function filterValues(rows: string[][], fieldIndex: number): string[] {
+	const values = new Set(rows.map((row) => (row[fieldIndex] ?? '').trim()).filter(Boolean));
+	return [...values].sort((a, b) => a.localeCompare(b, 'es'));
+}
+
+function buildListarPicker(domain: DomainConfig, rows: string[][], prefix?: string): { text: string; markup: InlineKeyboardMarkup } {
+	const fieldIndex = filterFieldIndex(domain);
+	const values = filterValues(rows, fieldIndex);
+	const hasBlank = rows.some((row) => !(row[fieldIndex] ?? '').trim());
+
+	// One value per row: direcciones are long enough that two per row would truncate.
+	const valueRows = values.map((value, index) => [button(value, encodeCb(['l', domain.letter, '1', String(index)]))]);
+	const rowsOut = [
+		[button('Todas', encodeCb(['l', domain.letter, '1']))],
+		...valueRows,
+		...(hasBlank ? [[button(LISTAR_BLANK_LABEL, encodeCb(['l', domain.letter, '1', FILTER_BLANK_TOKEN]))]] : []),
+		menuButtonRow(),
+	];
+	const text = prefix ? `${prefix} ${LISTAR_PICKER_PROMPT}` : LISTAR_PICKER_PROMPT;
+	return { text, markup: keyboard(rowsOut) };
+}
+
+/** Listar's entry point: the filter picker for a domain with listFilterFieldId, page 1 otherwise. */
+async function buildListarEntry(env: Env, domain: DomainConfig): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
+	if (filterFieldIndex(domain) === -1) return buildListarPage(env, domain, 1);
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	const { rows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+	// Nothing to pick from in an empty tab -- go straight to "No hay registros".
+	if (rows.length === 0) return buildListarPage(env, domain, 1);
+	return buildListarPicker(domain, rows);
+}
+
+async function buildListarPage(
+	env: Env,
+	domain: DomainConfig,
+	page: number,
+	filterToken?: string,
+): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { rows: allRows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+
+	const fieldIndex = filterFieldIndex(domain);
+	let rows = allRows;
+	let filterLabel: string | undefined;
+	if (filterToken !== undefined && fieldIndex !== -1) {
+		if (filterToken === FILTER_BLANK_TOKEN) {
+			filterLabel = LISTAR_BLANK_LABEL;
+			rows = allRows.filter((row) => !(row[fieldIndex] ?? '').trim());
+		} else {
+			filterLabel = filterValues(allRows, fieldIndex)[Number(filterToken)];
+			if (filterLabel === undefined) return buildListarPicker(domain, allRows, 'Esa dirección ya no está en la lista.');
+			rows = allRows.filter((row) => (row[fieldIndex] ?? '').trim() === filterLabel);
+		}
+	}
+	const tokenPart = filterLabel !== undefined && filterToken !== undefined ? [filterToken] : [];
+
 	const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
 	const currentPage = Math.min(Math.max(page, 1), totalPages);
 	const start = (currentPage - 1) * PAGE_SIZE;
 	const pageRows = rows.slice(start, start + PAGE_SIZE);
 
+	const title = filterLabel !== undefined ? `${domain.label} — ${filterLabel}` : domain.label;
 	const text =
-		pageRows.length > 0 ? `${domain.label} — página ${currentPage} de ${totalPages}` : `No hay registros de ${domain.label.toLowerCase()}.`;
+		pageRows.length > 0 ? `${title} — página ${currentPage} de ${totalPages}` : `No hay registros de ${domain.label.toLowerCase()}.`;
 
 	const rowButtons = pageRows.map((row) => [button(domain.listLabel(row), encodeCb(['c', domain.letter, keyOf(domain, row)]))]);
 
 	// No page-indicator button here: "página X de Y" already lives in the
 	// message text above, so the nav row is icon-only and never gets crowded
-	// even with all 4 buttons showing.
+	// even with all 4 buttons showing. The filter token (if any) rides along
+	// on every nav callback so paging never drops the chosen filter.
+	const pageCb = (target: number) => encodeCb(['l', domain.letter, String(target), ...tokenPart]);
 	const navRow = [];
 	// ⏮/⏭ only add value once ◀/▶ alone would take more than one tap to reach
 	// the first/last page — otherwise they'd just duplicate ◀/▶.
-	if (currentPage > 2) navRow.push(button('⏮', encodeCb(['l', domain.letter, '1'])));
-	if (currentPage > 1) navRow.push(button('◀', encodeCb(['l', domain.letter, String(currentPage - 1)])));
-	if (currentPage < totalPages) navRow.push(button('▶', encodeCb(['l', domain.letter, String(currentPage + 1)])));
-	if (currentPage < totalPages - 1) navRow.push(button('⏭', encodeCb(['l', domain.letter, String(totalPages)])));
+	if (currentPage > 2) navRow.push(button('⏮', pageCb(1)));
+	if (currentPage > 1) navRow.push(button('◀', pageCb(currentPage - 1)));
+	if (currentPage < totalPages) navRow.push(button('▶', pageCb(currentPage + 1)));
+	if (currentPage < totalPages - 1) navRow.push(button('⏭', pageCb(totalPages)));
 
-	return { text, markup: keyboard([...rowButtons, ...(navRow.length > 0 ? [navRow] : []), menuButtonRow()]) };
+	// A filtered list gets a way back to the picker, so choosing another
+	// dirección doesn't mean starting over from /menu.
+	const pickerRow = tokenPart.length > 0 ? [[button('◀ Direcciones', encodeCb(['lp', domain.letter]))]] : [];
+
+	return { text, markup: keyboard([...rowButtons, ...(navRow.length > 0 ? [navRow] : []), ...pickerRow, menuButtonRow()]) };
 }
 
 function tonerLineLabel(row: string[]): string {
@@ -1652,7 +1787,7 @@ async function handleTonerListarReply(env: Env, chatId: number, input: string, r
 }
 
 async function handleListar(env: Env, chatId: number, domain: DomainConfig) {
-	const { text, markup } = await buildListarPage(env, domain, 1);
+	const { text, markup } = await buildListarEntry(env, domain);
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
 }
 
@@ -2069,9 +2204,15 @@ async function handleConfirmReportesCrear(env: Env, userId: string, chatId: numb
 // COLOR is a tinta-only concept -- blank for limpieza/correctivo, so this
 // falls back to DESCRIPCION (e.g. "Limpieza G. y Mantenimiento", or the
 // correctivo detalle) rather than rendering a bare " — " with nothing between the dashes.
+// The # REPORTE PROVEEDOR (column H) leads the line when it's known, since it's
+// what gets quoted to the provider; a tinta report has none until its
+// levantamiento, so a blank one is dropped entirely (no bare "#" or empty
+// " — " segment). A "#" typed by hand into the cell is stripped so it isn't doubled.
 function reporteLineLabel(row: string[]): string {
-	const [fecha, ip, , color, descripcion, estado] = row;
-	return `${fecha} — ${ip} — ${color || descripcion} — ${estado}`;
+	const [fecha, ip, , color, descripcion, estado, , numeroReporte] = row;
+	const numero = (numeroReporte ?? '').trim().replace(/^#\s*/, '');
+	const base = `${fecha} — ${ip} — ${color || descripcion} — ${estado}`;
+	return numero ? `#${numero} — ${base}` : base;
 }
 
 // Reportes' Listar mirrors buildStockListarPage's shape -- a global listing
@@ -2535,6 +2676,8 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				await handleIpDetail(env, chatId, domain, rest[0], role);
 			}
+		} else if (kind === 'vm' && domain && rest[0]) {
+			await handleVerMas(env, chatId, domain, rest[0]);
 		} else if (kind === 'b' && domain && rest[0]) {
 			if (!hasRole(role, 'admin')) {
 				alert = insufficientRoleAlert();
@@ -2543,7 +2686,10 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			}
 		} else if (kind === 'l' && domain) {
 			const page = Number(rest[0]) || 1;
-			const { text, markup } = await buildListarPage(env, domain, page);
+			const { text, markup } = await buildListarPage(env, domain, page, rest[1]);
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
+		} else if (kind === 'lp' && domain) {
+			const { text, markup } = await buildListarEntry(env, domain);
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 		} else if (kind === 'f' && domain && rest[0] && domain.fields.some((f) => f.id === rest[1] && f.editable)) {
 			if (!hasRole(role, ACTION_ROLE.editar)) {
@@ -2724,7 +2870,10 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			const { text, markup } = await buildTonerListarPage(env, letter!, page);
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 		} else if (kind === 'm') {
-			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, MENU_PROMPT, {
+				reply_markup: domainMenuKeyboard(),
+				parse_mode: MENU_PROMPT_PARSE_MODE,
+			});
 		} else if (kind === 'v' && domain && rest[0]) {
 			if (!hasRole(role, ACTION_ROLE.editar)) {
 				alert = insufficientRoleAlert();
@@ -2740,7 +2889,7 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else if (!hasRole(role, ACTION_ROLE[route.action])) {
 				alert = insufficientRoleAlert();
 			} else if (route.action === 'listar') {
-				const { text, markup } = await buildListarPage(env, route.domain, 1);
+				const { text, markup } = await buildListarEntry(env, route.domain);
 				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 			} else if (route.action === 'consultar') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, consultarPromptText(route.domain), { reply_markup: { force_reply: true } });
@@ -2961,7 +3110,10 @@ export default {
 			} else if (command === '/lk') {
 				await handleStockListar(env, chatId, role);
 			} else if (command === '/menu') {
-				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, {
+					reply_markup: domainMenuKeyboard(),
+					parse_mode: MENU_PROMPT_PARSE_MODE,
+				});
 			} else if (command === '/consultar' || command === '/editar') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, DEPRECATION_NOTICE, { reply_markup: keyboard([menuButtonRow()]) });
 			} else if (!command.startsWith('/')) {
@@ -2971,7 +3123,10 @@ export default {
 			} else {
 				const route = resolveAlias(command);
 				if (!route) {
-					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, {
+						reply_markup: domainMenuKeyboard(),
+						parse_mode: MENU_PROMPT_PARSE_MODE,
+					});
 				} else if (route.action === 'consultar') {
 					// parts[1] alone would silently truncate a space-separated multi-key
 					// query (e.g. "/ce EQ-01 EQ-05") to just its first key -- join

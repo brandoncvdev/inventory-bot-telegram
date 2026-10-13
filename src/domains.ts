@@ -5,6 +5,13 @@ export interface FieldDef {
 	label: string;
 	sheetHeader: string;
 	editable: boolean;
+	/**
+	 * View-only detail column: left off the Consultar card and shown only via
+	 * its "Ver más" button, never offered in the Editar field picker (always
+	 * paired with editable: false), and not required to match the live header
+	 * for updateCells' schema check -- see sheets.ts.
+	 */
+	extra?: boolean;
 }
 
 export const ACTIONS = ['consultar', 'editar', 'listar', 'crear'] as const;
@@ -32,6 +39,13 @@ export interface DomainConfig {
 	 * it lives in" -- always resolve it via keyIndexOf/keyOf, never assume 0.
 	 */
 	keyFieldId: string;
+	/**
+	 * When set, Listar first shows a picker of this field's distinct values
+	 * (plus "Todas" / "(Sin ...)") and then the usual paginated list filtered
+	 * to the chosen one -- see index.ts's buildListarPicker. Unset = Listar
+	 * goes straight to the unfiltered list, as before.
+	 */
+	listFilterFieldId?: string;
 }
 
 export const DOMAINS: Record<DomainId, DomainConfig> = {
@@ -49,6 +63,32 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 			{ id: 'direccion', label: 'Dirección', sheetHeader: 'DIRECCION', editable: true },
 			{ id: 'subdireccion', label: 'Subdirección', sheetHeader: 'SUBDIRECCION', editable: true },
 			{ id: 'no-control', label: 'No. Control', sheetHeader: 'NO. CONTROL', editable: false },
+			// H..X: hardware/inventory detail, view-only behind the card's
+			// "Ver más" (see FieldDef.extra). Order MUST match the sheet's columns
+			// exactly -- field index N is column N (columnLetter/rangeOf).
+			{ id: 'revisado', label: 'Revisado', sheetHeader: 'REVISADO', editable: false, extra: true },
+			{ id: 'marca', label: 'Marca', sheetHeader: 'MARCA', editable: false, extra: true },
+			{ id: 'modelo', label: 'Modelo', sheetHeader: 'MODELO', editable: false, extra: true },
+			{ id: 'pc-laptop', label: 'PC / Laptop', sheetHeader: 'PC / LAPTOP', editable: false, extra: true },
+			{ id: 'procesador', label: 'Procesador', sheetHeader: 'PROCESADOR', editable: false, extra: true },
+			{ id: 'ghz', label: 'GHz', sheetHeader: 'GHz', editable: false, extra: true },
+			{ id: 'ram-instalada', label: 'RAM instalada', sheetHeader: 'RAM INSTALADA', editable: false, extra: true },
+			{ id: 'modulos-instalados', label: 'Módulos instalados', sheetHeader: 'MODULOS INSTALADOS', editable: false, extra: true },
+			{ id: 'slots-ram', label: 'Slots RAM', sheetHeader: 'SLOTS RAM', editable: false, extra: true },
+			{ id: 'ram-max', label: 'RAM máx. (GB)', sheetHeader: 'RAM MAX (GB)', editable: false, extra: true },
+			{ id: 'tipo-ram', label: 'Tipo RAM', sheetHeader: 'TIPO RAM', editable: false, extra: true },
+			{ id: 'tipo-disco', label: 'Tipo disco', sheetHeader: 'TIPO DISCO', editable: false, extra: true },
+			{ id: 'disco', label: 'Disco (GB)', sheetHeader: 'DISCO (GB)', editable: false, extra: true },
+			{
+				id: 'cantidad-requerida',
+				label: 'Cantidad requerida (cambio)',
+				sheetHeader: 'CANTIDAD REQUERIDA (CAMBIO)',
+				editable: false,
+				extra: true,
+			},
+			{ id: 'cambio-equipo', label: 'Cambio de equipo', sheetHeader: 'CAMBIO DE EQUIPO', editable: false, extra: true },
+			{ id: 'so', label: 'S.O.', sheetHeader: 'S.O', editable: false, extra: true },
+			{ id: 'observaciones', label: 'Observaciones', sheetHeader: 'OBSERVACIONES', editable: false, extra: true },
 		],
 		// Crear here is its own guided flow (No. Control -> Usuario -> IP picked
 		// from IPs Libres), not ip-libre's single-prompt Crear -- see index.ts's
@@ -61,6 +101,7 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 		// line break vs. collapsing it -- verify live after deploy.
 		listLabel: (row) => `${row[0]}\n${row[1]}`,
 		searchField: 'usuario',
+		listFilterFieldId: 'direccion',
 	},
 	servidor: {
 		id: 'servidor',

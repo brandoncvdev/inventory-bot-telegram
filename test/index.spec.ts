@@ -3915,7 +3915,8 @@ describe('telegram inventory bot webhook', () => {
 				],
 				[{ text: '📦 Stock de Consumibles', callback_data: encodeCb(['d', 'k']), style: 'primary' }],
 			]);
-			expect(bodyOf(0).text).toBe('📂 Elige un tipo de registro:');
+			expect(bodyOf(0).text).toBe('🏠 <b>Menú Principal</b>');
+			expect(bodyOf(0).parse_mode).toBe('HTML');
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});
 
@@ -3992,6 +3993,8 @@ describe('telegram inventory bot webhook', () => {
 				callback_data: encodeCb(['d', 'e']),
 				style: 'primary',
 			});
+			expect(bodyOf(0).text).toBe('🏠 <b>Menú Principal</b>');
+			expect(bodyOf(0).parse_mode).toBe('HTML');
 		});
 
 		it('tapping "Listar" in the action selector executes the listing directly', async () => {

@@ -89,7 +89,12 @@ const ACTION_ROLE: Record<ActionId, Role> = {
 	crear: 'editor',
 };
 
-const MENU_PROMPT = '📂 Elige un tipo de registro:';
+// HTML-formatted (bold title), so every send/edit of it must pass
+// MENU_PROMPT_OPTIONS' parse_mode. Telegram offers no message background
+// color -- that's set by each client's theme -- so bold + icon is the most
+// distinctive styling available for a text message.
+const MENU_PROMPT = '🏠 <b>Menú Principal</b>';
+const MENU_PROMPT_PARSE_MODE = 'HTML' as const;
 
 // Lecturas de Tóner is deliberately NOT a DomainConfig (see the big comment
 // on the handlers below) -- 't' ("tóner") is its callback-data/alias letter,
@@ -2865,7 +2870,10 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			const { text, markup } = await buildTonerListarPage(env, letter!, page);
 			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
 		} else if (kind === 'm') {
-			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
+			await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, MENU_PROMPT, {
+				reply_markup: domainMenuKeyboard(),
+				parse_mode: MENU_PROMPT_PARSE_MODE,
+			});
 		} else if (kind === 'v' && domain && rest[0]) {
 			if (!hasRole(role, ACTION_ROLE.editar)) {
 				alert = insufficientRoleAlert();
@@ -3102,7 +3110,10 @@ export default {
 			} else if (command === '/lk') {
 				await handleStockListar(env, chatId, role);
 			} else if (command === '/menu') {
-				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
+				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, {
+					reply_markup: domainMenuKeyboard(),
+					parse_mode: MENU_PROMPT_PARSE_MODE,
+				});
 			} else if (command === '/consultar' || command === '/editar') {
 				await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, DEPRECATION_NOTICE, { reply_markup: keyboard([menuButtonRow()]) });
 			} else if (!command.startsWith('/')) {
@@ -3112,7 +3123,10 @@ export default {
 			} else {
 				const route = resolveAlias(command);
 				if (!route) {
-					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, { reply_markup: domainMenuKeyboard() });
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, MENU_PROMPT, {
+						reply_markup: domainMenuKeyboard(),
+						parse_mode: MENU_PROMPT_PARSE_MODE,
+					});
 				} else if (route.action === 'consultar') {
 					// parts[1] alone would silently truncate a space-separated multi-key
 					// query (e.g. "/ce EQ-01 EQ-05") to just its first key -- join

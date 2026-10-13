@@ -83,7 +83,7 @@ export async function sendMessage(
 	botToken: string,
 	chatId: number,
 	text: string,
-	extra?: { reply_markup?: ReplyMarkup },
+	extra?: { reply_markup?: ReplyMarkup; parse_mode?: 'HTML' },
 ): Promise<Response> {
 	return callTelegramApi(botToken, 'sendMessage', { chat_id: chatId, text, ...extra });
 }
@@ -93,7 +93,7 @@ export async function editMessageText(
 	chatId: number,
 	messageId: number,
 	text: string,
-	extra?: { reply_markup?: ReplyMarkup },
+	extra?: { reply_markup?: ReplyMarkup; parse_mode?: 'HTML' },
 ): Promise<Response> {
 	return callTelegramApi(botToken, 'editMessageText', { chat_id: chatId, message_id: messageId, text, ...extra });
 }

@@ -90,9 +90,9 @@ export const DOMAINS: Record<DomainId, DomainConfig> = {
 			{ id: 'so', label: 'S.O.', sheetHeader: 'S.O', editable: false, extra: true },
 			{ id: 'observaciones', label: 'Observaciones', sheetHeader: 'OBSERVACIONES', editable: false, extra: true },
 		],
-		// Crear here is its own guided flow (No. Control -> Usuario -> IP picked
-		// from IPs Libres), not ip-libre's single-prompt Crear -- see index.ts's
-		// handleEquipoCrearPrompt.
+		// Crear here is its own guided flow (Área picker, which auto-assigns the
+		// No. Control -> Usuario -> IP picked from IPs Libres), not ip-libre's
+		// single-prompt Crear -- see index.ts's handleEquipoCrearPrompt.
 		actions: ['consultar', 'editar', 'listar', 'crear'],
 		// Usuario + IP only (no. control dropped from display): IP is what's
 		// actually used to spot a device while scrolling a paginated list, and a

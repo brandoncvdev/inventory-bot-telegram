@@ -12,6 +12,7 @@ import {
 	type DomainId,
 } from './domains';
 import { findInsertionIndex, isValidIpv4 } from './ip';
+import { EQUIPO_AREAS, findEquipoArea, nextNoControl, pickDireccion, type EquipoArea } from './equipoControl';
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
 import { findAllTonerReadings, findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
@@ -617,15 +618,19 @@ async function handleCrearReply(env: Env, userId: string, chatId: number, flow: 
 // Equipos' Crear is its own guided flow (kind 'equipoCrear'), separate from
 // ip-libre's single-prompt Crear above -- startCrear routes each domain's
 // "Crear" button / /n<letter> alias to the right one:
-//   1. force_reply for the No. Control (equipoCrearStage 'noControl') --
-//      rejected if empty or already used by another equipo.
+//   1. inline Área picker (equipoCrearStage 'area', kind 'ea' carrying the
+//      EQUIPO_AREAS prefix) -- the tap assigns the next No. Control for that
+//      prefix (MAX + 1, see equipoControl.ts) and shows it; nobody types it.
 //   2. force_reply for the Usuario (stage 'usuario') -- rejected if empty.
 //   3. inline picker of every IP in IPs Libres (stage 'ip', paginated like
 //      Listar, kinds 'ei' to pick / 'ep' to page). An empty IPs Libres ends the
 //      flow right there -- there's nothing to assign.
 //   4. Confirmar/Cancelar, same shared 'y'/'x' as every other guided flow.
-// MAC/Hostname/Dirección/Subdirección are left blank, filled later via Editar.
-const EQUIPO_NO_CONTROL_PROMPT = 'Escribe el No. Control del nuevo equipo:';
+//      The No. Control is recomputed right before the write, so two people
+//      creating in the same área at once can't both get the same number.
+// DIRECCION is learned from the área's existing rows (see pickDireccion);
+// MAC/Hostname/Subdirección are left blank, filled later via Editar.
+const EQUIPO_AREA_PROMPT = 'Elige el área del nuevo equipo:';
 const EQUIPO_USUARIO_PROMPT = 'Escribe el Usuario del nuevo equipo:';
 
 async function startCrear(env: Env, userId: string, chatId: number, domain: DomainConfig, role: Role): Promise<void> {
@@ -636,14 +641,34 @@ async function startCrear(env: Env, userId: string, chatId: number, domain: Doma
 	}
 }
 
+/** The No. Control to assign and the DIRECCION to write for a new equipo of
+ * `area`, both derived from Inventario Equipos' current rows. */
+function equipoCrearAssignment(rows: string[][], area: EquipoArea): { noControl: string; direccion: string } {
+	const domain = DOMAINS.equipo;
+	const direccionIndex = domain.fields.findIndex((f) => f.id === 'direccion');
+	const entries = rows.map((row) => ({ noControl: keyOf(domain, row), direccion: row[direccionIndex] ?? '' }));
+	return {
+		noControl: nextNoControl(
+			area.prefix,
+			entries.map((entry) => entry.noControl),
+		),
+		direccion: pickDireccion(area, entries),
+	};
+}
+
 async function handleEquipoCrearPrompt(env: Env, userId: string, chatId: number, role: Role): Promise<void> {
 	if (!hasRole(role, ACTION_ROLE.crear)) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
 		return;
 	}
 
-	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EQUIPO_NO_CONTROL_PROMPT, {
-		reply_markup: { force_reply: true },
+	// One área per row: the full labels ("DOPS — Operaciones y Soporte") are too long to sit two abreast without Telegram truncating them.
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EQUIPO_AREA_PROMPT, {
+		reply_markup: keyboard([
+			...EQUIPO_AREAS.map((area) => [button(`${area.prefix} — ${area.short}`, encodeCb(['ea', area.prefix]))]),
+			[button('❌ Cancelar', encodeCb(['x']))],
+			menuButtonRow(),
+		]),
 	});
 	const promptMessageId = await extractSentMessageId(promptResponse);
 
@@ -653,7 +678,7 @@ async function handleEquipoCrearPrompt(env: Env, userId: string, chatId: number,
 		kind: 'equipoCrear',
 		domain: 'equipo',
 		key: '',
-		equipoCrearStage: 'noControl',
+		equipoCrearStage: 'area',
 		chatId,
 		promptMessageId,
 		createdAt: now,
@@ -662,24 +687,33 @@ async function handleEquipoCrearPrompt(env: Env, userId: string, chatId: number,
 	await putFlow(env.FLOW_KV, userId, flow);
 }
 
-async function handleEquipoCrearNoControlReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
-	const noControl = text.trim();
-	if (!noControl) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe el No. Control del nuevo equipo.');
-		return;
+async function handleEquipoCrearAreaTap(env: Env, callbackQuery: any, prefix: string): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const flow = await getFlow(env.FLOW_KV, userId);
+	const area = findEquipoArea(prefix);
+	// A tap on an old picker (flow gone or already past this step) or a forged
+	// prefix both just bounce -- the área is only ever chosen once per flow.
+	if (flow?.kind !== 'equipoCrear' || flow.equipoCrearStage !== 'area' || !area) {
+		return { text: EDIT_EXPIRED, show_alert: true };
 	}
 
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	// Flow stays open on a duplicate (same as ip-libre's duplicate-IP check), so
-	// the user can just reply again with a different No. Control.
-	if (await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.equipo, noControl)) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Ya existe un equipo con No. Control "${noControl}". Escribe otro.`);
-		return;
-	}
+	const { rows } = await fetchRows(accessToken, env.SHEET_ID, DOMAINS.equipo);
+	const { noControl } = equipoCrearAssignment(rows, area);
 
-	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EQUIPO_USUARIO_PROMPT, { reply_markup: { force_reply: true } });
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No. Control asignado: ${noControl}\n${EQUIPO_USUARIO_PROMPT}`, {
+		reply_markup: { force_reply: true },
+	});
 	const promptMessageId = await extractSentMessageId(promptResponse);
-	await putFlow(env.FLOW_KV, userId, { ...flow, key: noControl, equipoCrearStage: 'usuario', promptMessageId });
+	await putFlow(env.FLOW_KV, userId, {
+		...flow,
+		key: noControl,
+		equipoCrearArea: area.prefix,
+		equipoCrearStage: 'usuario',
+		promptMessageId,
+	});
+	return undefined;
 }
 
 /** One page of the IP picker (same 10/page + ⏮◀▶⏭ shape as buildListarPage),
@@ -777,9 +811,25 @@ async function handleEquipoCrearIpTap(env: Env, callbackQuery: any, ip: string):
 	const flow = await getEquipoCrearIpFlow(env, userId);
 	if (!flow) return { text: EDIT_EXPIRED, show_alert: true };
 
-	await putFlow(env.FLOW_KV, userId, { ...flow, value: ip });
+	const area = findEquipoArea(flow.equipoCrearArea ?? '');
+	if (!area) return { text: EDIT_EXPIRED, show_alert: true };
 
-	const lines = ['¿Agregar este equipo?', `No. Control: ${flow.key}`, `Usuario: ${flow.equipoCrearUsuario}`, `IP: ${ip}`];
+	// Re-derived from fresh rows (rather than reusing flow.key) so the summary
+	// shows what Confirmar will actually write, even if another equipo of the
+	// same área was added while this user was typing the Usuario.
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { rows } = await fetchRows(accessToken, env.SHEET_ID, DOMAINS.equipo);
+	const { noControl, direccion } = equipoCrearAssignment(rows, area);
+	await putFlow(env.FLOW_KV, userId, { ...flow, key: noControl, value: ip });
+
+	const lines = [
+		'¿Agregar este equipo?',
+		`Área: ${area.prefix} — ${area.name}`,
+		`Dirección: ${direccion}`,
+		`No. Control: ${noControl}`,
+		`Usuario: ${flow.equipoCrearUsuario}`,
+		`IP: ${ip}`,
+	];
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'), {
 		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
 	});
@@ -788,9 +838,16 @@ async function handleEquipoCrearIpTap(env: Env, callbackQuery: any, ip: string):
 
 async function handleConfirmEquipoCrear(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
 	const domain = DOMAINS.equipo;
-	const noControl = flow.key;
+	const shownNoControl = flow.key;
 	const usuario = flow.equipoCrearUsuario!;
 	const ip = flow.value!;
+	const area = findEquipoArea(flow.equipoCrearArea ?? '');
+	if (!area) {
+		// Only a flow saved before the Área step existed can lack it -- there's
+		// no prefix to number from, so make the user start over.
+		await clearFlow(env.FLOW_KV, userId);
+		return { text: EDIT_EXPIRED, show_alert: true };
+	}
 	const restartRows = () => keyboard([[button('➕ Crear equipo', encodeCb(['a', aliasFor('crear', domain.id)]))], menuButtonRow()]);
 
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
@@ -806,13 +863,10 @@ async function handleConfirmEquipoCrear(env: Env, userId: string, chatId: number
 
 	const { rows } = await fetchRows(accessToken, env.SHEET_ID, domain);
 	const ipIndex = domain.fields.findIndex((f) => f.id === 'ip');
-	if (rows.some((row) => keyOf(domain, row).trim() === noControl)) {
-		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Ya existe un equipo con No. Control "${noControl}". Vuelve a empezar.`, {
-			reply_markup: restartRows(),
-		});
-		return undefined;
-	}
+	// Race: recomputed from these just-read rows rather than trusting the
+	// number shown earlier -- if someone else took it meanwhile, this simply
+	// moves on to the next free one (MAX + 1) instead of writing a duplicate.
+	const { noControl, direccion } = equipoCrearAssignment(rows, area);
 	const ipOwner = rows.find((row) => (row[ipIndex] ?? '').trim() === ip);
 	if (ipOwner) {
 		await clearFlow(env.FLOW_KV, userId);
@@ -827,7 +881,7 @@ async function handleConfirmEquipoCrear(env: Env, userId: string, chatId: number
 
 	// Built from domain.fields so every value lands in its own column no
 	// matter how the tab orders them (No. Control is the LAST column here).
-	const captured: Record<string, string> = { usuario, ip, 'no-control': noControl };
+	const captured: Record<string, string> = { usuario, ip, direccion, 'no-control': noControl };
 	const values = domain.fields.map((f) => captured[f.id] ?? '');
 	// Appended after the last data row: unlike IPs Libres (kept sorted by
 	// findInsertionIndex), Inventario Equipos has no ordering to preserve.
@@ -841,10 +895,14 @@ async function handleConfirmEquipoCrear(env: Env, userId: string, chatId: number
 		action: 'crear',
 		domain: domain.id,
 		key: noControl,
-		detail: `Usuario: ${usuario}, IP: ${ip} (tomada de IPs libres)`,
+		detail: `Usuario: ${usuario}, IP: ${ip} (tomada de IPs libres), Dirección: ${direccion}`,
 	});
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué el equipo ${noControl} (${usuario}) con IP ${ip}.`, {
+	let doneText = `Agregué el equipo ${noControl} (${usuario}) con IP ${ip}.`;
+	if (noControl !== shownNoControl) {
+		doneText += `\nNota: el No. Control ${shownNoControl} ya lo tomó otro equipo, así que se asignó ${noControl}.`;
+	}
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, doneText, {
 		reply_markup: keyboard([menuButtonRow()]),
 	});
 	return undefined;
@@ -1141,10 +1199,11 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
 			return;
 		}
-		if (flow.equipoCrearStage === 'noControl') {
-			await handleEquipoCrearNoControlReply(env, userId, chatId, flow, message.text as string);
-		} else if (flow.equipoCrearStage === 'usuario') {
+		if (flow.equipoCrearStage === 'usuario') {
 			await handleEquipoCrearUsuarioReply(env, userId, chatId, flow, message.text as string);
+		} else if (flow.equipoCrearStage === 'area') {
+			// The Área step is a button picker too -- a typed área isn't a pick.
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Elige el área con los botones.');
 		} else {
 			// Stage 'ip' is a button picker -- a typed reply to it isn't an IP pick.
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Elige la IP con los botones.');
@@ -2795,6 +2854,9 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				await handleReportesCrearCorrectivoTap(env, callbackQuery, letter);
 			}
+		} else if (kind === 'ea' && letter) {
+			// 'ea' repurposes the `letter` slot for the área prefix, same as 'ei' does for the IP.
+			alert = hasRole(role, ACTION_ROLE.crear) ? await handleEquipoCrearAreaTap(env, callbackQuery, letter) : insufficientRoleAlert();
 		} else if (kind === 'ei' && letter) {
 			// 'ei' repurposes the `letter` slot for the picked IP, same as 'rcl' does.
 			alert = hasRole(role, ACTION_ROLE.crear) ? await handleEquipoCrearIpTap(env, callbackQuery, letter) : insufficientRoleAlert();

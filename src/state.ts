@@ -15,8 +15,9 @@ import type { DomainId } from './domains';
  * then a motivo button starts 'detalle' (correctivo only) or 'numero'
  * (both motivos end here -- the # de reporte is asked last, right before
  * the Confirmar/Cancelar summary)), or creating a new equipo ('equipoCrear'
- * -- see equipoCrearStage below: No. Control, then Usuario, then an IP picked
- * from IPs Libres, then Confirmar/Cancelar).
+ * -- see equipoCrearStage below: an Área button (which auto-assigns the No.
+ * Control), then Usuario, then an IP picked from IPs Libres, then
+ * Confirmar/Cancelar).
  */
 export type FlowKind = 'edit' | 'create' | 'delete' | 'toner' | 'reporte' | 'stock' | 'reporteCrear' | 'equipoCrear';
 
@@ -53,10 +54,11 @@ export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | '
 export type ReporteCrearStage = 'ip' | 'detalle' | 'numero';
 
 /** Which step of the Equipos "Crear" flow is in progress (kind 'equipoCrear'
- * only): 'noControl' and 'usuario' are force_reply steps; 'ip' is an inline
- * button picker listing the rows of IPs Libres (tapping one fills `value` and
- * shows the Confirmar/Cancelar summary). */
-export type EquipoCrearStage = 'noControl' | 'usuario' | 'ip';
+ * only): 'area' is an inline button picker of EQUIPO_AREAS (tapping one
+ * assigns the next No. Control for its prefix); 'usuario' is a force_reply
+ * step; 'ip' is an inline button picker listing the rows of IPs Libres
+ * (tapping one fills `value` and shows the Confirmar/Cancelar summary). */
+export type EquipoCrearStage = 'area' | 'usuario' | 'ip';
 
 /**
  * KV-backed guided flow state (edit/create/delete), one active flow per user.
@@ -71,7 +73,8 @@ export interface FlowState {
 	domain: DomainId;
 	/** 'edit'/'delete': the existing row's key. 'create': unused until the new value is captured.
 	 * 'reporteCrear': unused at stage 'ip'; the resolved printer's IP from stage 'detalle' onward.
-	 * 'equipoCrear': unused at stage 'noControl'; the new equipo's No. Control from stage 'usuario' onward. */
+	 * 'equipoCrear': unused at stage 'area'; from stage 'usuario' onward, the No. Control last shown to the
+	 * user -- only a display value: confirm recomputes it from fresh rows (see equipoCrearArea). */
 	key: string;
 	/** 'edit' only. */
 	fieldId?: string;
@@ -137,6 +140,11 @@ export interface FlowState {
 	/** 'equipoCrear' only: the Usuario, captured at stage 'usuario' and carried
 	 * forward to the confirm step (kept out of `value`, which holds the IP). */
 	equipoCrearUsuario?: string;
+	/** 'equipoCrear' only: the tapped área's No. Control prefix (e.g. 'DPF'),
+	 * set at stage 'area'. Only the prefix is kept -- the No. Control and
+	 * DIRECCION are both re-derived from fresh rows at confirm time, so a row
+	 * added meanwhile can never make this flow write a duplicate key. */
+	equipoCrearArea?: string;
 	createdAt: number;
 	expiresAt: number;
 }

@@ -66,9 +66,7 @@ vi.mock('../src/stock', () => ({
 	seedStockPorImpresora: vi.fn(),
 }));
 
-vi.mock('../src/reportes', async (importOriginal) => ({
-	// Pure helper -- kept real so Listar's estado filter is exercised for real.
-	isReporteClosed: (await importOriginal<typeof import('../src/reportes')>()).isReporteClosed,
+vi.mock('../src/reportes', () => ({
 	createTintaReport: vi.fn(),
 	createLimpiezaReport: vi.fn(),
 	createCorrectivoReport: vi.fn(),
@@ -3165,9 +3163,6 @@ describe('telegram inventory bot webhook', () => {
 				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
 					[
 						{ text: 'Pendientes', callback_data: encodeCb(['rp', '1', 'p']) },
-						{ text: 'Cerrados', callback_data: encodeCb(['rp', '1', 'c']) },
-					],
-					[
 						{ text: 'Entregados', callback_data: encodeCb(['rp', '1', 'e']) },
 						{ text: 'Todos', callback_data: encodeCb(['rp', '1', 't']) },
 					],
@@ -3218,6 +3213,9 @@ describe('telegram inventory bot webhook', () => {
 				['2026-09-02', '172.16.1.099', 'tinta', 'azul', 'd2', 'entregado', '2026-09-02', 'P1', '2026-09-03', ''],
 				['2026-09-03', '172.16.1.050', 'correctivo', '', 'ADF presenta fallas', 'en proceso', '', 'C7', '', ''],
 				['2026-09-04', '172.16.1.060', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'cerrado', '', 'L9', '', ''],
+				['2026-09-05', '172.16.1.070', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'Pendiente ', '', 'L10', '', ''],
+				['2026-09-06', '172.16.1.080', 'tinta', 'rosa', 'd3', 'Entregado', '2026-09-06', 'P2', '2026-09-07', ''],
+				['2026-09-07', '172.16.1.090', 'tinta', 'negro', 'd4', 'esperando entrega', '2026-09-07', 'P3', '', ''],
 			];
 
 			it('the listing keeps the filter buttons below it (active one marked) so switching needs no trip back', async () => {
@@ -3226,12 +3224,9 @@ describe('telegram inventory bot webhook', () => {
 				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 't'])));
 
 				const rows = bodyOf(0).reply_markup.inline_keyboard;
-				expect(rows.slice(-3)).toEqual([
+				expect(rows.slice(-2)).toEqual([
 					[
 						{ text: 'Pendientes', callback_data: encodeCb(['rp', '1', 'p']) },
-						{ text: 'Cerrados', callback_data: encodeCb(['rp', '1', 'c']) },
-					],
-					[
 						{ text: 'Entregados', callback_data: encodeCb(['rp', '1', 'e']) },
 						{ text: '• Todos', callback_data: encodeCb(['rp', '1', 't']) },
 					],
@@ -3239,7 +3234,7 @@ describe('telegram inventory bot webhook', () => {
 				]);
 			});
 
-			it('filtering by Pendientes shows only open reports (any TIPO) and marks the active filter', async () => {
+			it("filtering by Pendientes shows only ESTADO 'pendiente…' reports (case/space-insensitive) and marks the active filter", async () => {
 				vi.mocked(findAllReports).mockResolvedValue(MIXED_REPORTS);
 
 				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 'p'])));
@@ -3248,26 +3243,14 @@ describe('telegram inventory bot webhook', () => {
 				const text = bodyOf(0).text;
 				expect(text).toContain('pendientes');
 				expect(text).toContain('172.16.1.028');
-				expect(text).toContain('172.16.1.050');
-				expect(text).not.toContain('172.16.1.099');
-				expect(text).not.toContain('172.16.1.060');
-				expect(bodyOf(0).reply_markup.inline_keyboard.at(-3)[0].text).toBe('• Pendientes');
+				expect(text).toContain('172.16.1.070');
+				for (const ip of ['172.16.1.099', '172.16.1.050', '172.16.1.060', '172.16.1.080', '172.16.1.090']) {
+					expect(text).not.toContain(ip);
+				}
+				expect(bodyOf(0).reply_markup.inline_keyboard.at(-2)[0].text).toBe('• Pendientes');
 			});
 
-			it("filtering by Cerrados shows only ESTADO 'cerrado' reports", async () => {
-				vi.mocked(findAllReports).mockResolvedValue(MIXED_REPORTS);
-
-				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 'c'])));
-
-				const text = bodyOf(0).text;
-				expect(text).toContain('cerrados');
-				expect(text).toContain('172.16.1.060');
-				expect(text).not.toContain('172.16.1.099');
-				expect(text).not.toContain('172.16.1.028');
-				expect(text).not.toContain('172.16.1.050');
-			});
-
-			it("filtering by Entregados shows only ESTADO 'entregado' reports", async () => {
+			it("filtering by Entregados shows only ESTADO 'entregado' reports (case/space-insensitive)", async () => {
 				vi.mocked(findAllReports).mockResolvedValue(MIXED_REPORTS);
 
 				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 'e'])));
@@ -3275,18 +3258,23 @@ describe('telegram inventory bot webhook', () => {
 				const text = bodyOf(0).text;
 				expect(text).toContain('entregados');
 				expect(text).toContain('172.16.1.099');
-				expect(text).not.toContain('172.16.1.060');
-				expect(text).not.toContain('172.16.1.028');
-				expect(text).not.toContain('172.16.1.050');
+				expect(text).toContain('172.16.1.080');
+				for (const ip of ['172.16.1.028', '172.16.1.050', '172.16.1.060', '172.16.1.070', '172.16.1.090']) {
+					expect(text).not.toContain(ip);
+				}
 			});
 
 			it('an empty filtered listing says so, still offering the filter buttons', async () => {
 				vi.mocked(findAllReports).mockResolvedValue([MIXED_REPORTS[0]]);
 
-				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 'c'])));
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 'e'])));
 
-				expect(bodyOf(0).text).toBe('No hay reportes cerrados.');
-				expect(bodyOf(0).reply_markup.inline_keyboard.at(-3).map((b: { text: string }) => b.text)).toEqual(['Pendientes', '• Cerrados']);
+				expect(bodyOf(0).text).toBe('No hay reportes entregados.');
+				expect(bodyOf(0).reply_markup.inline_keyboard.at(-2).map((b: { text: string }) => b.text)).toEqual([
+					'Pendientes',
+					'• Entregados',
+					'Todos',
+				]);
 			});
 
 			it('page nav keeps the active filter', async () => {

@@ -24,7 +24,6 @@ import {
 	createTintaReport,
 	findAllReports,
 	findOpenReportsByIp,
-	isReporteClosed,
 	recordCierre,
 	recordEntrega,
 	recordInicio,
@@ -2286,10 +2285,17 @@ function reporteLineLabel(row: string[]): string {
 }
 
 // Listar reportes' estado filter, picked before anything is listed and
-// carried in the 'rp' callback's 3rd slot so paging keeps it. 'p' = still open
-// at any stage (TIPO-aware, see isReporteClosed), 'c' = ESTADO 'cerrado'
-// (limpieza/correctivo), 'e' = ESTADO 'entregado' (tinta), 't' = everything.
-type ReportesFiltro = 'p' | 'c' | 'e' | 't';
+// carried in the 'rp' callback's 3rd slot so paging keeps it. Matches the
+// ESTADO text itself (trimmed, case-insensitive, since the sheet is also
+// edited by hand): 'p' = starts with "pendiente" (limpieza/correctivo's
+// "pendiente" and tinta's "pendiente de pedido"), 'e' = "entregado",
+// 't' = everything. In-between estados (esperando entrega, en proceso) and
+// "cerrado" only show under Todos.
+type ReportesFiltro = 'p' | 'e' | 't';
+
+function normalizedEstado(row: string[]): string {
+	return (row[5] ?? '').trim().toLowerCase();
+}
 
 const REPORTES_FILTROS: { id: ReportesFiltro; label: string; empty: string; header: string; matches: (row: string[]) => boolean }[] = [
 	{
@@ -2297,21 +2303,14 @@ const REPORTES_FILTROS: { id: ReportesFiltro; label: string; empty: string; head
 		label: 'Pendientes',
 		empty: 'No hay reportes pendientes.',
 		header: `${REPORTES_LABEL} pendientes`,
-		matches: (row) => !isReporteClosed(row[2], row[5]),
-	},
-	{
-		id: 'c',
-		label: 'Cerrados',
-		empty: 'No hay reportes cerrados.',
-		header: `${REPORTES_LABEL} cerrados`,
-		matches: (row) => row[5] === 'cerrado',
+		matches: (row) => normalizedEstado(row).startsWith('pendiente'),
 	},
 	{
 		id: 'e',
 		label: 'Entregados',
 		empty: 'No hay reportes entregados.',
 		header: `${REPORTES_LABEL} entregados`,
-		matches: (row) => row[5] === 'entregado',
+		matches: (row) => normalizedEstado(row) === 'entregado',
 	},
 	{ id: 't', label: 'Todos', empty: 'No hay reportes registrados.', header: REPORTES_LABEL, matches: () => true },
 ];
@@ -2322,12 +2321,9 @@ function parseReportesFiltro(raw: string | undefined): ReportesFiltro {
 	return REPORTES_FILTROS.find((f) => f.id === raw)?.id ?? 't';
 }
 
-// 2x2 filter buttons; `active` (if any) is marked so the listing shows which one is applied.
+// One row of filter buttons; `active` (if any) is marked so the listing shows which one is applied.
 function reportesFiltroRows(active?: ReportesFiltro): InlineKeyboardButton[][] {
-	return chunk(
-		REPORTES_FILTROS.map((f) => button(f.id === active ? `• ${f.label}` : f.label, encodeCb(['rp', '1', f.id]))),
-		2,
-	);
+	return [REPORTES_FILTROS.map((f) => button(f.id === active ? `• ${f.label}` : f.label, encodeCb(['rp', '1', f.id])))];
 }
 
 // Reportes' Listar mirrors buildStockListarPage's shape -- a global listing

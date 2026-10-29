@@ -253,7 +253,7 @@ export async function findOpenTintaReportsByIp(accessToken: string, sheetId: str
 /** TIPO-aware "is this report closed?" check: tinta's terminal ESTADO is
  * 'entregado', limpieza/correctivo's is 'cerrado' -- two different ESTADO
  * vocabularies (TintaEstado vs VisitaEstado) sharing one ESTADO column. */
-export function isReporteClosed(tipo: string, estado: string): boolean {
+function isReporteClosed(tipo: string, estado: string): boolean {
 	return tipo === 'tinta' ? estado === 'entregado' : estado === 'cerrado';
 }
 

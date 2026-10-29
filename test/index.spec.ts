@@ -3156,13 +3156,32 @@ describe('telegram inventory bot webhook', () => {
 		});
 
 		describe('Listar reportes', () => {
-			it('/lr and the button both show the reports listing, most-recent-first, paginated', async () => {
+			it('/lr and the button both open the estado picker first, without fetching any report', async () => {
+				await runWebhook(telegramUpdate(111111111, 1, '/lr'));
+
+				expect(findAllReports).not.toHaveBeenCalled();
+				expect(getGoogleAccessToken).not.toHaveBeenCalled();
+				expect(bodyOf(0).text).toBe('¿Qué reportes quieres ver?');
+				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
+					[
+						{ text: 'Pendientes', callback_data: encodeCb(['rp', '1', 'p']) },
+						{ text: 'Cerrados', callback_data: encodeCb(['rp', '1', 'c']) },
+					],
+					[
+						{ text: 'Entregados', callback_data: encodeCb(['rp', '1', 'e']) },
+						{ text: 'Todos', callback_data: encodeCb(['rp', '1', 't']) },
+					],
+					[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+				]);
+			});
+
+			it('picking Todos shows every report, most-recent-first', async () => {
 				vi.mocked(findAllReports).mockResolvedValue([
 					['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'pendiente de pedido', '', '', '', ''],
 					['2026-09-02', '172.16.1.099', 'tinta', 'azul', 'd2', 'entregado', '2026-09-02', 'P1', '2026-09-03', ''],
 				]);
 
-				await runWebhook(telegramUpdate(111111111, 1, '/lr'));
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 't'])));
 
 				const text = bodyOf(0).text;
 				expect(text.indexOf('172.16.1.099')).toBeLessThan(text.indexOf('172.16.1.028'));
@@ -3173,7 +3192,7 @@ describe('telegram inventory bot webhook', () => {
 					['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF presenta fallas', 'pendiente', '', '', '', ''],
 				]);
 
-				await runWebhook(telegramUpdate(111111111, 1, '/lr'));
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 't'])));
 
 				const text = bodyOf(0).text;
 				expect(text).toContain('ADF presenta fallas');
@@ -3186,7 +3205,7 @@ describe('telegram inventory bot webhook', () => {
 					['2026-09-02', '172.16.1.099', 'tinta', 'azul', 'd2', 'entregado', '2026-09-02', 'P123', '2026-09-03', ''],
 				]);
 
-				await runWebhook(telegramUpdate(111111111, 1, '/lr'));
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 't'])));
 
 				const lines = bodyOf(0).text.split('\n');
 				expect(lines).toContain('#P123 — 2026-09-02 — 172.16.1.099 — azul — entregado');
@@ -3201,18 +3220,23 @@ describe('telegram inventory bot webhook', () => {
 				['2026-09-04', '172.16.1.060', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'cerrado', '', 'L9', '', ''],
 			];
 
-			it('the listing offers Pendientes/Cerrados/Todos filter buttons above the menu row', async () => {
+			it('the listing keeps the filter buttons below it (active one marked) so switching needs no trip back', async () => {
 				vi.mocked(findAllReports).mockResolvedValue(MIXED_REPORTS);
 
-				await runWebhook(telegramUpdate(111111111, 1, '/lr'));
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 't'])));
 
 				const rows = bodyOf(0).reply_markup.inline_keyboard;
-				expect(rows.at(-2)).toEqual([
-					{ text: 'Pendientes', callback_data: encodeCb(['rp', '1', 'p']) },
-					{ text: 'Cerrados', callback_data: encodeCb(['rp', '1', 'c']) },
-					{ text: '• Todos', callback_data: encodeCb(['rp', '1', 't']) },
+				expect(rows.slice(-3)).toEqual([
+					[
+						{ text: 'Pendientes', callback_data: encodeCb(['rp', '1', 'p']) },
+						{ text: 'Cerrados', callback_data: encodeCb(['rp', '1', 'c']) },
+					],
+					[
+						{ text: 'Entregados', callback_data: encodeCb(['rp', '1', 'e']) },
+						{ text: '• Todos', callback_data: encodeCb(['rp', '1', 't']) },
+					],
+					[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 				]);
-				expect(rows.at(-1)).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
 			});
 
 			it('filtering by Pendientes shows only open reports (any TIPO) and marks the active filter', async () => {
@@ -3227,18 +3251,31 @@ describe('telegram inventory bot webhook', () => {
 				expect(text).toContain('172.16.1.050');
 				expect(text).not.toContain('172.16.1.099');
 				expect(text).not.toContain('172.16.1.060');
-				expect(bodyOf(0).reply_markup.inline_keyboard.at(-2)[0].text).toBe('• Pendientes');
+				expect(bodyOf(0).reply_markup.inline_keyboard.at(-3)[0].text).toBe('• Pendientes');
 			});
 
-			it('filtering by Cerrados shows only entregado/cerrado reports', async () => {
+			it("filtering by Cerrados shows only ESTADO 'cerrado' reports", async () => {
 				vi.mocked(findAllReports).mockResolvedValue(MIXED_REPORTS);
 
 				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 'c'])));
 
 				const text = bodyOf(0).text;
 				expect(text).toContain('cerrados');
-				expect(text).toContain('172.16.1.099');
 				expect(text).toContain('172.16.1.060');
+				expect(text).not.toContain('172.16.1.099');
+				expect(text).not.toContain('172.16.1.028');
+				expect(text).not.toContain('172.16.1.050');
+			});
+
+			it("filtering by Entregados shows only ESTADO 'entregado' reports", async () => {
+				vi.mocked(findAllReports).mockResolvedValue(MIXED_REPORTS);
+
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 'e'])));
+
+				const text = bodyOf(0).text;
+				expect(text).toContain('entregados');
+				expect(text).toContain('172.16.1.099');
+				expect(text).not.toContain('172.16.1.060');
 				expect(text).not.toContain('172.16.1.028');
 				expect(text).not.toContain('172.16.1.050');
 			});
@@ -3249,11 +3286,7 @@ describe('telegram inventory bot webhook', () => {
 				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rp', '1', 'c'])));
 
 				expect(bodyOf(0).text).toBe('No hay reportes cerrados.');
-				expect(bodyOf(0).reply_markup.inline_keyboard.at(-2).map((b: { text: string }) => b.text)).toEqual([
-					'Pendientes',
-					'• Cerrados',
-					'Todos',
-				]);
+				expect(bodyOf(0).reply_markup.inline_keyboard.at(-3).map((b: { text: string }) => b.text)).toEqual(['Pendientes', '• Cerrados']);
 			});
 
 			it('page nav keeps the active filter', async () => {
@@ -3276,10 +3309,12 @@ describe('telegram inventory bot webhook', () => {
 				expect(bodyOf(0).reply_markup.inline_keyboard[0]).toContainEqual({ text: '▶', callback_data: encodeCb(['rp', '2', 'p']) });
 			});
 
-			it('tapping "Listar reportes" shows the same listing via editMessageText', async () => {
+			it('tapping "Listar reportes" shows the same estado picker via editMessageText', async () => {
 				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rl'])));
 
 				expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
+				expect(bodyOf(0).text).toBe('¿Qué reportes quieres ver?');
+				expect(findAllReports).not.toHaveBeenCalled();
 			});
 
 			it('a viewer can list reportes (viewer+)', async () => {

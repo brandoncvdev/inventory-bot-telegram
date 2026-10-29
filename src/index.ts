@@ -2285,19 +2285,49 @@ function reporteLineLabel(row: string[]): string {
 	return numero ? `#${numero} — ${base}` : base;
 }
 
-// Listar reportes' estado filter, carried in the 'rp' callback's 3rd slot so
-// paging keeps it. 'p' = still open at any stage, 'c' = terminal ESTADO
-// (TIPO-aware, see isReporteClosed), 't' = everything.
-type ReportesFiltro = 'p' | 'c' | 't';
+// Listar reportes' estado filter, picked before anything is listed and
+// carried in the 'rp' callback's 3rd slot so paging keeps it. 'p' = still open
+// at any stage (TIPO-aware, see isReporteClosed), 'c' = ESTADO 'cerrado'
+// (limpieza/correctivo), 'e' = ESTADO 'entregado' (tinta), 't' = everything.
+type ReportesFiltro = 'p' | 'c' | 'e' | 't';
 
-const REPORTES_FILTROS: { id: ReportesFiltro; label: string; empty: string; header: string }[] = [
-	{ id: 'p', label: 'Pendientes', empty: 'No hay reportes pendientes.', header: `${REPORTES_LABEL} pendientes` },
-	{ id: 'c', label: 'Cerrados', empty: 'No hay reportes cerrados.', header: `${REPORTES_LABEL} cerrados` },
-	{ id: 't', label: 'Todos', empty: 'No hay reportes registrados.', header: REPORTES_LABEL },
+const REPORTES_FILTROS: { id: ReportesFiltro; label: string; empty: string; header: string; matches: (row: string[]) => boolean }[] = [
+	{
+		id: 'p',
+		label: 'Pendientes',
+		empty: 'No hay reportes pendientes.',
+		header: `${REPORTES_LABEL} pendientes`,
+		matches: (row) => !isReporteClosed(row[2], row[5]),
+	},
+	{
+		id: 'c',
+		label: 'Cerrados',
+		empty: 'No hay reportes cerrados.',
+		header: `${REPORTES_LABEL} cerrados`,
+		matches: (row) => row[5] === 'cerrado',
+	},
+	{
+		id: 'e',
+		label: 'Entregados',
+		empty: 'No hay reportes entregados.',
+		header: `${REPORTES_LABEL} entregados`,
+		matches: (row) => row[5] === 'entregado',
+	},
+	{ id: 't', label: 'Todos', empty: 'No hay reportes registrados.', header: REPORTES_LABEL, matches: () => true },
 ];
 
+const REPORTES_FILTRO_PROMPT = '¿Qué reportes quieres ver?';
+
 function parseReportesFiltro(raw: string | undefined): ReportesFiltro {
-	return raw === 'p' || raw === 'c' ? raw : 't';
+	return REPORTES_FILTROS.find((f) => f.id === raw)?.id ?? 't';
+}
+
+// 2x2 filter buttons; `active` (if any) is marked so the listing shows which one is applied.
+function reportesFiltroRows(active?: ReportesFiltro): InlineKeyboardButton[][] {
+	return chunk(
+		REPORTES_FILTROS.map((f) => button(f.id === active ? `• ${f.label}` : f.label, encodeCb(['rp', '1', f.id]))),
+		2,
+	);
 }
 
 // Reportes' Listar mirrors buildStockListarPage's shape -- a global listing
@@ -2309,9 +2339,8 @@ async function buildReportesListarPage(
 ): Promise<{ text: string; markup: InlineKeyboardMarkup }> {
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	const chronological = await findAllReports(accessToken, env.SHEET_ID);
-	const filtered = filtro === 't' ? chronological : chronological.filter((row) => isReporteClosed(row[2], row[5]) === (filtro === 'c'));
-	const mostRecentFirst = [...filtered].reverse();
 	const filtroInfo = REPORTES_FILTROS.find((f) => f.id === filtro)!;
+	const mostRecentFirst = chronological.filter(filtroInfo.matches).reverse();
 
 	const totalPages = Math.max(1, Math.ceil(mostRecentFirst.length / PAGE_SIZE));
 	const currentPage = Math.min(Math.max(page, 1), totalPages);
@@ -2328,9 +2357,7 @@ async function buildReportesListarPage(
 	if (currentPage < totalPages) navRow.push(button('▶', pageCb(currentPage + 1)));
 	if (currentPage < totalPages - 1) navRow.push(button('⏭', pageCb(totalPages)));
 
-	const filtroRow = REPORTES_FILTROS.map((f) => button(f.id === filtro ? `• ${f.label}` : f.label, encodeCb(['rp', '1', f.id])));
-
-	return { text, markup: keyboard([...(navRow.length > 0 ? [navRow] : []), filtroRow, menuButtonRow()]) };
+	return { text, markup: keyboard([...(navRow.length > 0 ? [navRow] : []), ...reportesFiltroRows(filtro), menuButtonRow()]) };
 }
 
 async function handleReportesListar(env: Env, chatId: number, role: Role): Promise<void> {
@@ -2338,8 +2365,9 @@ async function handleReportesListar(env: Env, chatId: number, role: Role): Promi
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
 		return;
 	}
-	const { text, markup } = await buildReportesListarPage(env, 1);
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: markup });
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTES_FILTRO_PROMPT, {
+		reply_markup: keyboard([...reportesFiltroRows(), menuButtonRow()]),
+	});
 }
 
 // Same tappable pick-list shape as ambiguousMatchesKeyboard, adjusted for
@@ -2701,9 +2729,14 @@ async function handleStockUsarTap(env: Env, callbackQuery: any, colorId: string,
 	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
 	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
 
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Confirmas que instalaste un tóner ${modelo} ${colorId} en ${ip}? Se restará 1 del stock.`, {
-		reply_markup: keyboard([[button('Confirmar', encodeCb(['sc', colorId, ip])), button('❌ Cancelar', encodeCb(['x']))]]),
-	});
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`¿Confirmas que instalaste un tóner ${modelo} ${colorId} en ${ip}? Se restará 1 del stock.`,
+		{
+			reply_markup: keyboard([[button('Confirmar', encodeCb(['sc', colorId, ip])), button('❌ Cancelar', encodeCb(['x']))]]),
+		},
+	);
 }
 
 // Confirmar tap from handleStockUsarTap's screen above: the actual
@@ -2811,8 +2844,9 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			if (!hasRole(role, ACTION_ROLE.listar)) {
 				alert = insufficientRoleAlert();
 			} else {
-				const { text, markup } = await buildReportesListarPage(env, 1);
-				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, text, { reply_markup: markup });
+				await editMessageText(env.TELEGRAM_BOT_TOKEN, chatId, messageId, REPORTES_FILTRO_PROMPT, {
+					reply_markup: keyboard([...reportesFiltroRows(), menuButtonRow()]),
+				});
 			}
 		} else if (kind === 'ru') {
 			if (!hasRole(role, ACTION_ROLE.editar)) {

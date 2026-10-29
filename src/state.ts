@@ -145,6 +145,10 @@ export interface FlowState {
 	 * DIRECCION are both re-derived from fresh rows at confirm time, so a row
 	 * added meanwhile can never make this flow write a duplicate key. */
 	equipoCrearArea?: string;
+	/** 'stock' only: 'instalar' when the flow was started from Stock → Instalar
+	 * tóner (the color tap then consumes 1 unit via the su/sc confirm step);
+	 * unset means the original Agregar stock flow (the color tap adds 1 unit). */
+	stockAccion?: 'instalar';
 	createdAt: number;
 	expiresAt: number;
 }

@@ -8,6 +8,7 @@ import {
 	findOpenReportsByIp,
 	findOpenTintaReportsByIp,
 	getReporteRow,
+	isReporteClosed,
 	recordCierre,
 	recordEntrega,
 	recordInicio,
@@ -543,6 +544,20 @@ describe('reportes.ts', () => {
 			fetchSpy.mockResolvedValue(valuesResponse([HEADER]));
 
 			expect(await findAllReports(TOKEN, SHEET_ID)).toEqual([]);
+		});
+	});
+
+	describe('isReporteClosed', () => {
+		it("treats tinta as closed only at 'entregado'", () => {
+			expect(isReporteClosed('tinta', 'entregado')).toBe(true);
+			expect(isReporteClosed('tinta', 'esperando entrega')).toBe(false);
+			expect(isReporteClosed('tinta', 'cerrado')).toBe(false);
+		});
+
+		it("treats limpieza/correctivo as closed only at 'cerrado'", () => {
+			expect(isReporteClosed('limpieza', 'cerrado')).toBe(true);
+			expect(isReporteClosed('correctivo', 'en proceso')).toBe(false);
+			expect(isReporteClosed('correctivo', 'entregado')).toBe(false);
 		});
 	});
 });

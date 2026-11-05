@@ -78,6 +78,10 @@ export interface FlowState {
 	key: string;
 	/** 'edit' only. */
 	fieldId?: string;
+	/** 'edit' only, button-limited fields (impresora Tipo, Dirección): the
+	 * options offered at field-pick time, so an 'ev' tap's index always
+	 * resolves against the exact list the user saw. */
+	editChoices?: string[];
 	chatId: number;
 	promptMessageId: number;
 	/**

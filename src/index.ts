@@ -10,6 +10,7 @@ import {
 	type ActionId,
 	type DomainConfig,
 	type DomainId,
+	type FieldDef,
 } from './domains';
 import { findInsertionIndex, isValidIpv4 } from './ip';
 import { EQUIPO_AREAS, findEquipoArea, nextNoControl, pickDireccion, type EquipoArea } from './equipoControl';
@@ -525,14 +526,6 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 		});
 	}
 
-	const promptResponse = await sendMessage(
-		env.TELEGRAM_BOT_TOKEN,
-		chatId,
-		`Escribe el nuevo valor para ${field.label} de ${key} (responde a este mensaje).`,
-		{ reply_markup: { force_reply: true } },
-	);
-	const promptMessageId = await extractSentMessageId(promptResponse);
-
 	const now = Date.now();
 	const flow: FlowState = {
 		v: 1,
@@ -541,11 +534,88 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 		key,
 		fieldId,
 		chatId,
-		promptMessageId,
+		promptMessageId: 0,
 		createdAt: now,
 		expiresAt: now + FLOW_TTL_MS,
 	};
-	await putFlow(env.FLOW_KV, userId, flow);
+
+	const choices = await editChoicesFor(env, domain, field);
+	if (choices.length > 0) {
+		const optionRows = chunk(
+			choices.map((choice, index) => button(choice, encodeCb(['ev', String(index)]))),
+			2,
+		);
+		const otherRow = field.id === 'direccion' ? [[button('✏️ Escribir otra', encodeCb(['ew']))]] : [];
+		const response = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Elige el nuevo valor de ${field.label} para ${key}:`, {
+			reply_markup: keyboard([...optionRows, ...otherRow, [button('❌ Cancelar', encodeCb(['x']))]]),
+		});
+		await putFlow(env.FLOW_KV, userId, { ...flow, editChoices: choices, promptMessageId: await extractSentMessageId(response) });
+		return;
+	}
+
+	await sendEditValuePrompt(env, userId, chatId, flow);
+}
+
+const IMPRESORA_TIPOS = ['B/N', 'COLOR'];
+
+/** Fields whose value should be picked, not typed, to avoid typos: impresora
+ * Tipo (drives how many toner values are asked) and any Dirección (drives the
+ * Listar-by-Dirección picker), offered from the direcciones already on record.
+ * An empty list means "free text" (also the fallback when no Dirección exists yet). */
+async function editChoicesFor(env: Env, domain: DomainConfig, field: FieldDef): Promise<string[]> {
+	if (domain.id === 'impresora' && field.id === 'tipo') return IMPRESORA_TIPOS;
+	if (field.id !== 'direccion') return [];
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { rows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+	const index = domain.fields.indexOf(field);
+	const values = new Set(rows.map((row) => (row[index] ?? '').trim()).filter(Boolean));
+	return [...values].sort((a, b) => a.localeCompare(b, 'es'));
+}
+
+async function sendEditValuePrompt(env: Env, userId: string, chatId: number, flow: FlowState): Promise<void> {
+	const field = DOMAINS[flow.domain].fields.find((f) => f.id === flow.fieldId)!;
+	const response = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Escribe el nuevo valor de ${field.label} para ${flow.key}:`, {
+		reply_markup: { force_reply: true },
+	});
+	await putFlow(env.FLOW_KV, userId, { ...flow, promptMessageId: await extractSentMessageId(response) });
+}
+
+/** Stores the new value and shows the current -> new summary with Confirmar/Cancelar. */
+async function showEditSummary(env: Env, userId: string, chatId: number, flow: FlowState, newValue: string): Promise<void> {
+	const domain = DOMAINS[flow.domain];
+	const field = domain.fields.find((f) => f.id === flow.fieldId)!;
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, flow.key);
+	const currentValue = found ? (found.row[domain.fields.indexOf(field)] ?? '') : '';
+
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: newValue });
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${field.label}: ${currentValue || '(vacío)'} → ${newValue}`, {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+	});
+}
+
+/** 'ev' tap: one of the options offered by handleFieldPick. */
+async function handleEditChoiceTap(env: Env, callbackQuery: any, index: number): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const flow = await getFlow(env.FLOW_KV, userId);
+	const choice = flow?.kind === 'edit' ? flow.editChoices?.[index] : undefined;
+	if (!flow || choice === undefined) return { text: EDIT_EXPIRED, show_alert: true };
+	await showEditSummary(env, userId, chatId, flow, choice);
+	return undefined;
+}
+
+/** 'ew' tap ("Escribir otra"): same edit, but typed. */
+async function handleEditWriteOtherTap(env: Env, callbackQuery: any): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'edit') return { text: EDIT_EXPIRED, show_alert: true };
+	await sendEditValuePrompt(env, userId, chatId, flow);
+	return undefined;
 }
 
 function cancelMessageFor(kind: FlowKind | undefined): string {
@@ -1319,16 +1389,33 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 	const domain = DOMAINS[flow.domain];
 	const field = domain.fields.find((f) => f.id === flow.fieldId)!;
 	const newValue = message.text as string;
+	const trimmed = newValue.trim();
 
-	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, flow.key);
-	const currentValue = found ? (found.row[domain.fields.indexOf(field)] ?? '') : '';
+	if (domain.id === 'impresora' && field.id === 'tipo') {
+		const tipo = IMPRESORA_TIPOS.find((t) => t === trimmed.toUpperCase());
+		if (!tipo) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `"${trimmed}" no es un Tipo válido. Elige B/N o COLOR.`);
+			return;
+		}
+		await showEditSummary(env, userId, chatId, flow, tipo);
+		return;
+	}
 
-	await putFlow(env.FLOW_KV, userId, { ...flow, value: newValue });
+	if (field.id === 'ip') {
+		if (!isValidIpv4(trimmed)) {
+			await sendMessage(
+				env.TELEGRAM_BOT_TOKEN,
+				chatId,
+				`"${trimmed}" no es una IP válida. Escribe una IP completa, por ejemplo 172.16.1.50.`,
+			);
+			await sendEditValuePrompt(env, userId, chatId, flow);
+			return;
+		}
+		await showEditSummary(env, userId, chatId, flow, trimmed);
+		return;
+	}
 
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${field.label}: ${currentValue || '(vacío)'} → ${newValue}`, {
-		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
-	});
+	await showEditSummary(env, userId, chatId, flow, newValue);
 }
 
 async function handleConfirmCreate(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
@@ -3064,6 +3151,11 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				await handleStockUsarConfirmTap(env, callbackQuery, letter, rest[0]);
 			}
+		} else if (kind === 'ev' && letter) {
+			// 'ev' repurposes the `letter` slot for the picked option's index.
+			alert = hasRole(role, ACTION_ROLE.editar) ? await handleEditChoiceTap(env, callbackQuery, Number(letter)) : insufficientRoleAlert();
+		} else if (kind === 'ew') {
+			alert = hasRole(role, ACTION_ROLE.editar) ? await handleEditWriteOtherTap(env, callbackQuery) : insufficientRoleAlert();
 		} else if (kind === 'tb' && (letter === 'bien' || letter === 'bajo')) {
 			alert = hasRole(role, ACTION_ROLE.crear) ? await handleTonerBnStatusTap(env, callbackQuery, letter) : insufficientRoleAlert();
 		} else if (kind === 'tc') {

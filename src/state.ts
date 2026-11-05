@@ -97,6 +97,11 @@ export interface FlowState {
 	value?: string;
 	/** 'toner' only: which step of the Crear flow is in progress. */
 	tonerStage?: TonerStage;
+	/** 'toner' only, COLOR printers at stage 'values': the colors captured so
+	 * far, space-separated in Negro/Azul/Rosa/Amarillo order (e.g. "80 45"),
+	 * while the remaining ones are still being asked one at a time. `value`
+	 * stays unset until all four are in, so Confirmar can't fire on a partial reading. */
+	tonerParcial?: string;
 	/** 'toner' only: the printer's TIPO, resolved once at the 'ip' step and
 	 * carried forward so 'values' knows how many numbers to expect. */
 	tonerTipo?: 'B/N' | 'COLOR';

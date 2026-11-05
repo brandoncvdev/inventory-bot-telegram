@@ -104,7 +104,6 @@ const TONER_LETTER = 't';
 const TONER_LABEL = 'Lecturas de Tóner';
 const TONER_CREAR_IP_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora:';
 const TONER_LISTAR_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora para ver su historial:';
-const TONER_INVALID_VALUE = 'Valor inválido. Escribe';
 const LOW_TONER_THRESHOLD = 20;
 const TONER_SEED_CAPTURADO_POR = 'Migración inicial';
 
@@ -1052,15 +1051,6 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 	// (NEGRO only) is the safe fallback.
 	const tonerTipo: 'B/N' | 'COLOR' = (found.row[tipoIndex] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
 
-	// B/N also accepts "bien"/"bajo": some real B/N units only ever display a
-	// qualitative status, never a percentage.
-	const promptText =
-		tonerTipo === 'COLOR'
-			? 'Escribe NEGRO AZUL ROSA AMARILLO (0-100, separados por espacio):'
-			: 'Escribe el valor de NEGRO (0-100, o "bien"/"bajo" si el equipo no da un número):';
-	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, promptText, { reply_markup: { force_reply: true } });
-	const promptMessageId = await extractSentMessageId(promptResponse);
-
 	const now = Date.now();
 	const nextFlow: FlowState = {
 		v: 1,
@@ -1070,11 +1060,17 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 		tonerStage: 'values',
 		tonerTipo,
 		chatId,
-		promptMessageId,
+		promptMessageId: 0,
 		createdAt: now,
 		expiresAt: now + FLOW_TTL_MS,
 	};
-	await putFlow(env.FLOW_KV, userId, nextFlow);
+	// B/N also accepts "bien"/"bajo": some real B/N units only ever display a
+	// qualitative status, never a percentage -- offered as buttons so it never
+	// has to be typed. Sent before the prompt so the force_reply box stays open.
+	if (tonerTipo === 'B/N') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, TONER_BN_STATUS_TEXT, { reply_markup: tonerBnStatusKeyboard() });
+	}
+	await sendTonerValuePrompt(env, userId, chatId, nextFlow, []);
 }
 
 /** A NEGRO reading is normally a 0-100 percentage, but some real B/N units
@@ -1107,28 +1103,117 @@ function negroDisplay(negro: NegroLevel): string {
 	return typeof negro === 'number' ? `${negro}%` : negro;
 }
 
-async function handleTonerValuesReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+const TONER_BN_STATUS_TEXT = '¿La impresora no muestra un número? Elige cómo se ve el tóner:';
+
+function tonerBnStatusKeyboard(): InlineKeyboardMarkup {
+	return keyboard([[button('Bien', encodeCb(['tb', 'bien'])), button('Bajo', encodeCb(['tb', 'bajo']))]]);
+}
+
+/** One color per prompt (Negro, then Azul/Rosa/Amarillo for COLOR), with what
+ * was already captured shown above it -- typing four space-separated numbers
+ * in a fixed order was the main source of capture mistakes. */
+function tonerValuePromptText(tonerTipo: 'B/N' | 'COLOR', done: number[]): string {
+	const { label } = TONER_COLOR_LABELS[done.length];
+	const step = tonerTipo === 'COLOR' ? `${label} (${done.length + 1} de 4)` : label;
+	const ask = `${step}: escribe el % de tóner que marca la impresora (del 0 al 100).\nEjemplo: 80`;
+	const progress = done.map((value, i) => `${TONER_COLOR_LABELS[i].label}: ${value}% ✓`);
+	return progress.length > 0 ? `${progress.join('\n')}\n\n${ask}` : ask;
+}
+
+async function sendTonerValuePrompt(env: Env, userId: string, chatId: number, flow: FlowState, done: number[]): Promise<void> {
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, tonerValuePromptText(flow.tonerTipo!, done), {
+		reply_markup: { force_reply: true },
+	});
+	const promptMessageId = await extractSentMessageId(promptResponse);
+	await putFlow(env.FLOW_KV, userId, {
+		...flow,
+		promptMessageId,
+		tonerParcial: done.length > 0 ? done.join(' ') : undefined,
+		value: undefined,
+	});
+}
+
+/** A single 0-100 integer, tolerating spaces and a trailing "%" ("80 %"). */
+function parseTonerPercent(text: string): number | null {
+	const match = text.trim().match(/^(\d{1,3})\s*%?$/);
+	if (!match) return null;
+	const value = Number(match[1]);
+	return value <= 100 ? value : null;
+}
+
+/** Stores the complete reading in `value` and shows the Confirmar/Cancelar summary. */
+async function showTonerSummary(env: Env, userId: string, chatId: number, flow: FlowState, valueText: string): Promise<void> {
 	const tonerTipo = flow.tonerTipo!;
-	const values = parseTonerValues(text, tonerTipo);
+	const [negro, azul, rosa, amarillo] = parseTonerValues(valueText, tonerTipo)!;
+	await putFlow(env.FLOW_KV, userId, { ...flow, tonerParcial: undefined, value: valueText });
 
-	if (!values) {
-		const expectedLabel =
-			tonerTipo === 'COLOR'
-				? 'NEGRO AZUL ROSA AMARILLO como entero(s) entre 0 y 100.'
-				: 'NEGRO como número entre 0 y 100, o "bien"/"bajo".';
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${TONER_INVALID_VALUE} ${expectedLabel}`);
-		return;
-	}
-
-	await putFlow(env.FLOW_KV, userId, { ...flow, value: text.trim() });
-
-	const [negro, azul, rosa, amarillo] = values;
-	const lines = [`NEGRO: ${negroDisplay(negro)}`];
-	if (tonerTipo === 'COLOR') lines.push(`AZUL: ${azul}%`, `ROSA: ${rosa}%`, `AMARILLO: ${amarillo}%`);
+	const lines = [`Negro: ${negroDisplay(negro)}`];
+	if (tonerTipo === 'COLOR') lines.push(`Azul: ${azul}%`, `Rosa: ${rosa}%`, `Amarillo: ${amarillo}%`);
 
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Registrar esta lectura para ${flow.key}?\n${lines.join('\n')}`, {
 		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
 	});
+}
+
+async function handleTonerValuesReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const input = text.trim();
+
+	if (flow.tonerTipo === 'B/N') {
+		const status = input.toLowerCase();
+		if (status === 'bien' || status === 'bajo') {
+			await showTonerSummary(env, userId, chatId, flow, status);
+			return;
+		}
+		const value = parseTonerPercent(input);
+		if (value === null) {
+			await sendMessage(
+				env.TELEGRAM_BOT_TOKEN,
+				chatId,
+				`"${input}" no es un valor válido. Escribe un número del 0 al 100 (ejemplo: 80), o usa los botones Bien / Bajo.`,
+			);
+			await sendTonerValuePrompt(env, userId, chatId, flow, []);
+			return;
+		}
+		await showTonerSummary(env, userId, chatId, flow, String(value));
+		return;
+	}
+
+	const done = flow.tonerParcial ? flow.tonerParcial.split(' ').map(Number) : [];
+	// Old habit: all four values in one line at the first step still works.
+	if (done.length === 0 && parseTonerValues(input, 'COLOR')) {
+		await showTonerSummary(env, userId, chatId, flow, input.split(/\s+/).join(' '));
+		return;
+	}
+
+	const value = parseTonerPercent(input);
+	if (value === null) {
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			`"${input}" no es un valor válido. Escribe solo un número del 0 al 100, por ejemplo 80.`,
+		);
+		await sendTonerValuePrompt(env, userId, chatId, flow, done);
+		return;
+	}
+
+	const next = [...done, value];
+	if (next.length < 4) {
+		await sendTonerValuePrompt(env, userId, chatId, flow, next);
+		return;
+	}
+	await showTonerSummary(env, userId, chatId, flow, next.join(' '));
+}
+
+/** Bien/Bajo button tap on a B/N printer's value step -- same summary as typing it. */
+async function handleTonerBnStatusTap(env: Env, callbackQuery: any, status: 'bien' | 'bajo'): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'toner' || flow.tonerStage !== 'values' || flow.tonerTipo !== 'B/N') {
+		return { text: EDIT_EXPIRED, show_alert: true };
+	}
+	await showTonerSummary(env, userId, chatId, flow, status);
+	return undefined;
 }
 
 async function handleFlowReply(env: Env, userId: string, chatId: number, message: any, role: Role): Promise<void> {
@@ -2979,6 +3064,8 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				await handleStockUsarConfirmTap(env, callbackQuery, letter, rest[0]);
 			}
+		} else if (kind === 'tb' && (letter === 'bien' || letter === 'bajo')) {
+			alert = hasRole(role, ACTION_ROLE.crear) ? await handleTonerBnStatusTap(env, callbackQuery, letter) : insufficientRoleAlert();
 		} else if (kind === 'tc') {
 			if (!hasRole(role, ACTION_ROLE.crear)) {
 				alert = insufficientRoleAlert();

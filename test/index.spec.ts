@@ -2405,9 +2405,31 @@ describe('telegram inventory bot webhook', () => {
 				expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ key: '172.16.1.099' }));
 			});
 
-			it('an ambiguous last octet (matches 2+ printers) asks for the full IP instead of guessing', async () => {
+			it('an ambiguous last octet (matches 2+ printers) offers them as buttons and keeps the flow alive', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
 				vi.mocked(findRowByKey).mockResolvedValue(null);
+				vi.mocked(fetchRows).mockResolvedValue({
+					header: [],
+					rows: [
+						['172.16.1.099', 'Recepción', '', '', '', 'B/N', '', ''],
+						['172.16.2.099', 'Almacén', '', '', '', 'B/N', '', ''],
+					],
+				});
+
+				await runWebhook(telegramReply(111111111, 1, '099', 501));
+
+				expect(sentTexts()[0]).toBe('Hay 2 impresoras que coinciden con "099". Elige una:');
+				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
+					[{ text: '172.16.1.099 — Recepción', callback_data: encodeCb(['ap', 'tc', '172.16.1.099']) }],
+					[{ text: '172.16.2.099 — Almacén', callback_data: encodeCb(['ap', 'tc', '172.16.2.099']) }],
+					[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+				]);
+				expect(clearFlow).not.toHaveBeenCalled();
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('tapping one of the ambiguous printers continues the capture for that printer', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingTonerIpFlow());
 				vi.mocked(fetchRows).mockResolvedValue({
 					header: [],
 					rows: [
@@ -2416,13 +2438,19 @@ describe('telegram inventory bot webhook', () => {
 					],
 				});
 
-				await runWebhook(telegramReply(111111111, 1, '099', 501));
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['ap', 'tc', '172.16.2.099'])));
 
-				const text = sentTexts()[0];
-				expect(text).toContain('172.16.1.099');
-				expect(text).toContain('172.16.2.099');
-				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(bodyOf(1).text).toBe(TONER_BN_PROMPT);
+				expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ key: '172.16.2.099', tonerStage: 'values' }));
+			});
+
+			it('tapping an ambiguous-printer button after the capture expired alerts instead of guessing', async () => {
+				vi.mocked(getFlow).mockResolvedValue(null);
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['ap', 'tc', '172.16.2.099'])));
+
 				expect(putFlow).not.toHaveBeenCalled();
+				expect(bodyOf(0)).toMatchObject({ show_alert: true });
 			});
 
 			it('a B/N printer (TIPO unset, treated the same as B/N) only prompts for NEGRO', async () => {
@@ -2928,6 +2956,27 @@ describe('telegram inventory bot webhook', () => {
 				expect(sentTexts()).toEqual(['Consulta cancelada.']);
 			});
 
+			it('an ambiguous identifier offers the matching printers as buttons; tapping one shows its history', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.099'], ['172.16.2.099']] });
+
+				await runWebhook(telegramReply(111111111, 1, '099', 501, TONER_LISTAR_PROMPT));
+
+				const callbacks = bodyOf(0).reply_markup.inline_keyboard.flat().map((b: { callback_data: string }) => b.callback_data);
+				expect(callbacks).toEqual([encodeCb(['ap', 'tl', '172.16.1.099']), encodeCb(['ap', 'tl', '172.16.2.099']), encodeCb(['m'])]);
+
+				fetchSpy.mockClear();
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['ap', 'tl', '172.16.2.099'])));
+				expect(findTonerReadingsByIp).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, '172.16.2.099');
+			});
+
+			it('a viewer can pick an ambiguous printer for its history (viewer+)', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.2.099']] });
+
+				await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['ap', 'tl', '172.16.2.099'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(findTonerReadingsByIp).toHaveBeenCalled();
+			});
+
 			it('replying with an IP shows its history, most-recent-first, paginated', async () => {
 				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.099']] });
 				vi.mocked(findTonerReadingsByIp).mockResolvedValue([
@@ -3199,7 +3248,7 @@ describe('telegram inventory bot webhook', () => {
 				expect(putFlow).not.toHaveBeenCalled();
 			});
 
-			it('an ambiguous identifier asks for the full IP instead of guessing, no color buttons', async () => {
+			it('an ambiguous identifier offers the matching printers as buttons (no color buttons yet), keeping the flow', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingStockFlow());
 				vi.mocked(findRowByKey).mockResolvedValue(null);
 				vi.mocked(fetchRows).mockResolvedValue({
@@ -3209,11 +3258,21 @@ describe('telegram inventory bot webhook', () => {
 
 				await runWebhook(telegramReply(111111111, 1, '099', 601));
 
-				const text = sentTexts()[0];
-				expect(text).toContain('172.16.1.099');
-				expect(text).toContain('172.16.2.099');
-				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
-				expect(putFlow).not.toHaveBeenCalled();
+				const callbacks = bodyOf(0).reply_markup.inline_keyboard.flat().map((b: { callback_data: string }) => b.callback_data);
+				expect(callbacks).toEqual([encodeCb(['ap', 'k', '172.16.1.099']), encodeCb(['ap', 'k', '172.16.2.099']), encodeCb(['m'])]);
+				expect(clearFlow).not.toHaveBeenCalled();
+			});
+
+			it('tapping an ambiguous printer continues to the cartridge buttons for it', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingStockFlow());
+				vi.mocked(fetchRows).mockResolvedValue({
+					header: [],
+					rows: [printerRow({ ip: '172.16.1.099' }), printerRow({ ip: '172.16.2.099' })],
+				});
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['ap', 'k', '172.16.2.099'])));
+
+				expect(bodyOf(0).reply_markup.inline_keyboard[0][0].callback_data).toBe(encodeCb(['ks', 'negro', '172.16.2.099']));
 			});
 
 			it('replying "cancelar" at the ip step clears the flow without writing', async () => {
@@ -3585,6 +3644,19 @@ describe('telegram inventory bot webhook', () => {
 
 				expect(sentTexts()[0]).toContain('10.0.0.99');
 				expect(findOpenReportsByIp).not.toHaveBeenCalled();
+			});
+
+			it('an ambiguous identifier offers the matching printers as buttons; tapping one looks up its open reports', async () => {
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['172.16.1.099'], ['172.16.2.099']] });
+				vi.mocked(findOpenReportsByIp).mockResolvedValue([]);
+
+				await runWebhook(telegramReply(111111111, 1, '099', 501, REPORTES_ACTUALIZAR_PROMPT));
+
+				const callbacks = bodyOf(0).reply_markup.inline_keyboard.flat().map((b: { callback_data: string }) => b.callback_data);
+				expect(callbacks).toEqual([encodeCb(['ap', 'ru', '172.16.1.099']), encodeCb(['ap', 'ru', '172.16.2.099']), encodeCb(['m'])]);
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['ap', 'ru', '172.16.2.099'])));
+				expect(findOpenReportsByIp).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, '172.16.2.099');
 			});
 
 			it('a printer with zero open reports is told nothing is pending, no flow started', async () => {
@@ -4048,7 +4120,7 @@ describe('telegram inventory bot webhook', () => {
 				expect(putFlow).not.toHaveBeenCalled();
 			});
 
-			it('an ambiguous identifier asks for the full IP instead of guessing, no motivo buttons', async () => {
+			it('an ambiguous identifier offers the matching printers as buttons (no motivo buttons yet), keeping the flow', async () => {
 				vi.mocked(getFlow).mockResolvedValue(pendingReporteCrearFlow());
 				vi.mocked(fetchRows).mockResolvedValue({
 					header: [],
@@ -4057,10 +4129,9 @@ describe('telegram inventory bot webhook', () => {
 
 				await runWebhook(telegramReply(111111111, 1, '099', 801));
 
-				const text = sentTexts()[0];
-				expect(text).toContain('172.16.1.099');
-				expect(text).toContain('172.16.2.099');
-				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				const callbacks = bodyOf(0).reply_markup.inline_keyboard.flat().map((b: { callback_data: string }) => b.callback_data);
+				expect(callbacks).toEqual([encodeCb(['ap', 'rn', '172.16.1.099']), encodeCb(['ap', 'rn', '172.16.2.099']), encodeCb(['m'])]);
+				expect(clearFlow).not.toHaveBeenCalled();
 				expect(putFlow).not.toHaveBeenCalled();
 			});
 

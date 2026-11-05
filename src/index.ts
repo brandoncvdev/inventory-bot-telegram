@@ -1082,9 +1082,57 @@ function ambiguousMatchesKeyboard(domain: DomainConfig, matches: FoundRow[]): In
 	return keyboard([...rows, menuButtonRow()]);
 }
 
-function ambiguousIpText(input: string, matches: FoundRow[]): string {
-	const ips = matches.map((m) => m.row[0]);
-	return `Hay ${ips.length} impresoras que coinciden con "${input}":\n${ips.join('\n')}\nEscribe la IP completa.`;
+/** Where an ambiguous-printer pick ('ap') resumes: Toner Crear, Toner Listar,
+ * Stock Agregar/Instalar, Reportes Crear, Reportes Actualizar. */
+type AmbiguousPrinterContext = 'tc' | 'tl' | 'k' | 'rn' | 'ru';
+
+// An ambiguous identifier (e.g. a last octet shared by two printers) used to
+// end the flow with "Escribe la IP completa", forcing a restart -- now the
+// matches are tappable and the flow (if any) stays alive.
+async function sendAmbiguousPrinters(
+	env: Env,
+	chatId: number,
+	ctx: AmbiguousPrinterContext,
+	input: string,
+	matches: FoundRow[],
+): Promise<void> {
+	const rows = matches.map(({ row }) => [button(DOMAINS.impresora.listLabel(row), encodeCb(['ap', ctx, row[0].trim()]))]);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Hay ${matches.length} impresoras que coinciden con "${input}". Elige una:`, {
+		reply_markup: keyboard([...rows, menuButtonRow()]),
+	});
+}
+
+/** 'ap' tap: re-runs the step that hit the ambiguity with the picked printer's
+ * full IP, which resolves exactly. Flow-backed steps require that flow to still
+ * be at its printer step; role checks stay inside each step's own handler. */
+async function handleAmbiguousPrinterTap(env: Env, callbackQuery: any, ctx: string, ip: string, role: Role): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+
+	if (ctx === 'tl') {
+		await handleTonerListarReply(env, chatId, ip, role);
+		return undefined;
+	}
+	if (ctx === 'ru') {
+		await handleReportesActualizarReply(env, userId, chatId, ip, role);
+		return undefined;
+	}
+
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (ctx === 'tc' && flow?.kind === 'toner' && flow.tonerStage === 'ip') {
+		await handleTonerIpReply(env, userId, chatId, flow, ip, role);
+		return undefined;
+	}
+	if (ctx === 'k' && flow?.kind === 'stock') {
+		if (!hasRole(role, flow.stockAccion === 'instalar' ? ACTION_ROLE.editar : ACTION_ROLE.crear)) return insufficientRoleAlert();
+		await handleStockAgregarReply(env, userId, chatId, flow, ip);
+		return undefined;
+	}
+	if (ctx === 'rn' && flow?.kind === 'reporteCrear' && flow.reporteCrearStage === 'ip') {
+		await handleReportesCrearIpReply(env, userId, chatId, flow, ip, role);
+		return undefined;
+	}
+	return { text: EDIT_EXPIRED, show_alert: true };
 }
 
 async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string, role: Role): Promise<void> {
@@ -1106,10 +1154,8 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
-			reply_markup: keyboard([menuButtonRow()]),
-		});
+		// Keep the flow: tapping one of the printers continues it (kind 'ap').
+		await sendAmbiguousPrinters(env, chatId, 'tc', input, resolution.matches);
 		return;
 	}
 
@@ -2010,9 +2056,7 @@ async function handleTonerListarReply(env: Env, chatId: number, input: string, r
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
-			reply_markup: keyboard([menuButtonRow()]),
-		});
+		await sendAmbiguousPrinters(env, chatId, 'tl', input, resolution.matches);
 		return;
 	}
 
@@ -2136,10 +2180,8 @@ async function handleStockAgregarReply(env: Env, userId: string, chatId: number,
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
-			reply_markup: keyboard([menuButtonRow()]),
-		});
+		// Keep the flow: tapping one of the printers continues it (kind 'ap').
+		await sendAmbiguousPrinters(env, chatId, 'k', input, resolution.matches);
 		return;
 	}
 
@@ -2234,10 +2276,8 @@ async function handleReportesCrearIpReply(
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
-			reply_markup: keyboard([menuButtonRow()]),
-		});
+		// Keep the flow: tapping one of the printers continues it (kind 'ap').
+		await sendAmbiguousPrinters(env, chatId, 'rn', input, resolution.matches);
 		return;
 	}
 
@@ -2709,9 +2749,7 @@ async function handleReportesActualizarReply(env: Env, userId: string, chatId: n
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
-			reply_markup: keyboard([menuButtonRow()]),
-		});
+		await sendAmbiguousPrinters(env, chatId, 'ru', input, resolution.matches);
 		return;
 	}
 
@@ -3151,6 +3189,9 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				await handleStockUsarConfirmTap(env, callbackQuery, letter, rest[0]);
 			}
+		} else if (kind === 'ap' && letter && rest[0]) {
+			// 'ap' repurposes the `letter` slot for the AmbiguousPrinterContext.
+			alert = await handleAmbiguousPrinterTap(env, callbackQuery, letter, rest[0], role);
 		} else if (kind === 'ev' && letter) {
 			// 'ev' repurposes the `letter` slot for the picked option's index.
 			alert = hasRole(role, ACTION_ROLE.editar) ? await handleEditChoiceTap(env, callbackQuery, Number(letter)) : insufficientRoleAlert();

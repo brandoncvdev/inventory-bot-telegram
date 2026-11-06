@@ -144,7 +144,8 @@ const REPORTE_INICIO_PROMPT = 'Escribe la fecha de inicio (visita del técnico) 
 const REPORTE_CIERRE_FECHA_PROMPT = 'Escribe la fecha de cierre en formato YYYY-MM-DD:';
 // Observaciones is its own step now (previously typed on the same line as the
 // fecha de cierre) -- always asked, "-" is how you opt out of it.
-const REPORTE_CIERRE_OBSERVACIONES_PROMPT = 'Escribe observaciones sobre lo resuelto. Si no quieres agregar, escribe "-":';
+const REPORTE_CIERRE_OBSERVACIONES_PROMPT = 'Escribe observaciones sobre lo resuelto:';
+const REPORTE_CIERRE_SIN_OBS_TEXT = '¿No hay nada que agregar? Usa el botón:';
 
 // Reportes' Crear flow reuses TONER_CREAR_IP_PROMPT's exact text (defined above) --
 // it's the same "resolve this printer" question, no need for a second near-identical
@@ -2824,6 +2825,11 @@ async function handleReporteValueReply(env: Env, userId: string, chatId: number,
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Fecha inválida. Escribe la fecha de cierre en formato YYYY-MM-DD.');
 			return;
 		}
+		// Inline buttons and force_reply can't share a message: the button goes
+		// first so the reply box stays active on the prompt that follows it.
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CIERRE_SIN_OBS_TEXT, {
+			reply_markup: keyboard([[button('Sin observaciones', encodeCb(['so']))]]),
+		});
 		const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CIERRE_OBSERVACIONES_PROMPT, {
 			reply_markup: { force_reply: true },
 		});
@@ -2837,7 +2843,10 @@ async function handleReporteValueReply(env: Env, userId: string, chatId: number,
 	}
 
 	// cierre-observaciones: "-" (or blank) opts out, any other text is kept as-is.
-	const observaciones = value === '-' ? '' : value;
+	await showCierreSummary(env, userId, chatId, flow, value === '-' ? '' : value);
+}
+
+async function showCierreSummary(env: Env, userId: string, chatId: number, flow: FlowState, observaciones: string): Promise<void> {
 	await putFlow(env.FLOW_KV, userId, { ...flow, value: observaciones });
 	const obsLine = observaciones ? `\nObservaciones: ${observaciones}` : '';
 	await sendMessage(
@@ -2846,6 +2855,16 @@ async function handleReporteValueReply(env: Env, userId: string, chatId: number,
 		`¿Registrar cierre del reporte de ${flow.key} con fecha ${flow.reporteFechaCierre}?${obsLine}`,
 		{ reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]) },
 	);
+}
+
+async function handleCierreSinObservacionesTap(env: Env, callbackQuery: any): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'reporte' || flow.reporteStage !== 'cierre-observaciones') {
+		return { text: EDIT_EXPIRED, show_alert: true };
+	}
+	await showCierreSummary(env, userId, callbackQuery.message.chat.id, flow, '');
+	return undefined;
 }
 
 // ip-libre has no Consultar: tapping a row in Listar shows this minimal
@@ -3197,6 +3216,8 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			alert = hasRole(role, ACTION_ROLE.editar) ? await handleEditChoiceTap(env, callbackQuery, Number(letter)) : insufficientRoleAlert();
 		} else if (kind === 'ew') {
 			alert = hasRole(role, ACTION_ROLE.editar) ? await handleEditWriteOtherTap(env, callbackQuery) : insufficientRoleAlert();
+		} else if (kind === 'so') {
+			alert = hasRole(role, ACTION_ROLE.editar) ? await handleCierreSinObservacionesTap(env, callbackQuery) : insufficientRoleAlert();
 		} else if (kind === 'tb' && (letter === 'bien' || letter === 'bajo')) {
 			alert = hasRole(role, ACTION_ROLE.crear) ? await handleTonerBnStatusTap(env, callbackQuery, letter) : insufficientRoleAlert();
 		} else if (kind === 'tc') {
@@ -3324,6 +3345,23 @@ export default {
 				console.error(err);
 			}
 			return new Response('ok');
+		}
+
+		// Plain text (no "Responder") while a flow waits for typed input is taken
+		// as the answer to its open prompt; slash commands always run as commands.
+		// Borrar and any flow already holding a value wait for a button instead,
+		// so plain text there keeps its usual meaning (an equipo lookup).
+		if (!message.text.trim().startsWith('/')) {
+			const openFlow = await getFlow(env.FLOW_KV, userId);
+			if (openFlow?.promptMessageId && openFlow.kind !== 'delete' && openFlow.value === undefined) {
+				try {
+					await handleFlowReply(env, userId, chatId, { ...message, reply_to_message: { message_id: openFlow.promptMessageId } }, role);
+				} catch (err) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR, { reply_markup: keyboard([menuButtonRow()]) });
+					console.error(err);
+				}
+				return new Response('ok');
+			}
 		}
 
 		const parts = message.text.trim().split(' ');

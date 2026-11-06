@@ -396,6 +396,35 @@ describe('telegram inventory bot webhook', () => {
 			]);
 		});
 
+		it('still consults the equipo when the open flow is a Borrar confirmation (it waits for a button, not text)', async () => {
+			const row = DOMAINS.equipo.fields.map((_, index) => (index === keyIndexOf(DOMAINS.equipo) ? 'EQ-01' : `value-${index}`));
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
+			vi.mocked(getFlow).mockResolvedValue(pendingDeleteFlow());
+
+			await runWebhook(telegramUpdate(111111111, 1, 'EQ-01'));
+
+			expect(bodyOf(0).text).toContain(`${DOMAINS.equipo.fields[keyIndexOf(DOMAINS.equipo)].label}: EQ-01`);
+		});
+
+		it('still consults the equipo when the open flow already waits for Confirmar', async () => {
+			const row = DOMAINS.equipo.fields.map((_, index) => (index === keyIndexOf(DOMAINS.equipo) ? 'EQ-01' : `value-${index}`));
+			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [row] });
+			vi.mocked(getFlow).mockResolvedValue(pendingFlow({ value: 'Ana' }));
+
+			await runWebhook(telegramUpdate(111111111, 1, 'EQ-01'));
+
+			expect(putFlow).not.toHaveBeenCalled();
+			expect(bodyOf(0).text).toContain(`${DOMAINS.equipo.fields[keyIndexOf(DOMAINS.equipo)].label}: EQ-01`);
+		});
+
+		it('takes plain text as the new value when an edit prompt is open', async () => {
+			vi.mocked(getFlow).mockResolvedValue(pendingFlow());
+
+			await runWebhook(telegramUpdate(111111111, 1, 'Ana'));
+
+			expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ value: 'Ana' }));
+		});
+
 		it('replies with the not-found message and a Menú button for a control number that does not exist', async () => {
 			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
 
@@ -3927,13 +3956,15 @@ describe('telegram inventory bot webhook', () => {
 				describe('cierre: fecha decision, then observaciones', () => {
 					it('tapping "Usar hoy" advances straight to the observaciones force_reply, fecha fixed to today', async () => {
 						vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'cierre', reporteColor: '' }));
+						fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 702 } }));
 						fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 703 } }));
 
 						await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['rh'])));
 
 						expect(recordCierre).not.toHaveBeenCalled();
-						expect(bodyOf(0).text).toContain('observaciones');
-						expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+						expect(bodyOf(0).reply_markup.inline_keyboard[0][0].text).toBe('Sin observaciones');
+						expect(bodyOf(1).text).toContain('observaciones');
+						expect(bodyOf(1).reply_markup).toEqual({ force_reply: true });
 						expect(putFlow).toHaveBeenCalledWith(
 							testEnv.FLOW_KV,
 							'111111111',
@@ -3966,12 +3997,17 @@ describe('telegram inventory bot webhook', () => {
 
 					it('a valid typed cierre date advances to the observaciones force_reply, fecha stored', async () => {
 						vi.mocked(getFlow).mockResolvedValue(pendingReporteFlow({ reporteStage: 'cierre', reporteColor: '' }));
+						fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 704 } }));
 						fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 705 } }));
 
 						await runWebhook(telegramReply(111111111, 1, '2026-09-06', 701));
 
 						expect(recordCierre).not.toHaveBeenCalled();
-						expect(bodyOf(0).text).toContain('observaciones');
+						expect(bodyOf(0).reply_markup.inline_keyboard[0]).toEqual([
+							{ text: 'Sin observaciones', callback_data: encodeCb(['so']) },
+						]);
+						expect(bodyOf(1).text).toContain('observaciones');
+						expect(bodyOf(1).reply_markup).toEqual({ force_reply: true });
 						expect(putFlow).toHaveBeenCalledWith(
 							testEnv.FLOW_KV,
 							'111111111',
@@ -3991,6 +4027,51 @@ describe('telegram inventory bot webhook', () => {
 						expect(bodyOf(0).text).not.toContain('Observaciones');
 						const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
 						expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Confirmar', 'Cancelar']);
+					});
+
+					it('tapping Sin observaciones shows Confirmar/Cancelar with no observaciones, value stored empty', async () => {
+						vi.mocked(getFlow).mockResolvedValue(
+							pendingReporteFlow({ reporteStage: 'cierre-observaciones', reporteFechaCierre: '2026-09-06', reporteColor: '' }),
+						);
+
+						await runWebhook(telegramCallback(111111111, 1, 704, encodeCb(['so'])));
+
+						expect(recordCierre).not.toHaveBeenCalled();
+						expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ value: '' }));
+						const summary = sentTexts().find((t) => t.includes('¿Registrar cierre'));
+						expect(summary).toContain('2026-09-06');
+						expect(summary).not.toContain('Observaciones');
+					});
+
+					it('tapping Sin observaciones without a cierre-observaciones flow is rejected, nothing stored', async () => {
+						vi.mocked(getFlow).mockResolvedValue(null);
+
+						await runWebhook(telegramCallback(111111111, 1, 704, encodeCb(['so'])));
+
+						expect(putFlow).not.toHaveBeenCalled();
+						expect(sentTexts().some((t) => t.includes('¿Registrar cierre'))).toBe(false);
+					});
+
+					it('plain text (not a reply) while the observaciones prompt is open is taken as the answer', async () => {
+						vi.mocked(getFlow).mockResolvedValue(
+							pendingReporteFlow({ reporteStage: 'cierre-observaciones', reporteFechaCierre: '2026-09-06', reporteColor: '' }),
+						);
+
+						await runWebhook(telegramUpdate(111111111, 1, 'Se cambió el fusor'));
+
+						expect(bodyOf(0).text).toContain('Se cambió el fusor');
+						expect(bodyOf(0).text).toContain('¿Registrar cierre');
+					});
+
+					it('a slash command while a flow is open still runs the command, not the flow', async () => {
+						vi.mocked(getFlow).mockResolvedValue(
+							pendingReporteFlow({ reporteStage: 'cierre-observaciones', reporteFechaCierre: '2026-09-06', reporteColor: '' }),
+						);
+
+						await runWebhook(telegramUpdate(111111111, 1, '/menu'));
+
+						expect(putFlow).not.toHaveBeenCalled();
+						expect(sentTexts().some((t) => t.includes('¿Registrar cierre'))).toBe(false);
 					});
 
 					it('replying with real text shows those observaciones in the Confirmar/Cancelar summary', async () => {

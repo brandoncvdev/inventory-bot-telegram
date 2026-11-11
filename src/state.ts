@@ -78,6 +78,10 @@ export interface FlowState {
 	key: string;
 	/** 'edit' only. */
 	fieldId?: string;
+	/** 'edit' only, button-limited fields (impresora Tipo, Dirección): the
+	 * options offered at field-pick time, so an 'ev' tap's index always
+	 * resolves against the exact list the user saw. */
+	editChoices?: string[];
 	chatId: number;
 	promptMessageId: number;
 	/**
@@ -97,6 +101,11 @@ export interface FlowState {
 	value?: string;
 	/** 'toner' only: which step of the Crear flow is in progress. */
 	tonerStage?: TonerStage;
+	/** 'toner' only, COLOR printers at stage 'values': the colors captured so
+	 * far, space-separated in Negro/Azul/Rosa/Amarillo order (e.g. "80 45"),
+	 * while the remaining ones are still being asked one at a time. `value`
+	 * stays unset until all four are in, so Confirmar can't fire on a partial reading. */
+	tonerParcial?: string;
 	/** 'toner' only: the printer's TIPO, resolved once at the 'ip' step and
 	 * carried forward so 'values' knows how many numbers to expect. */
 	tonerTipo?: 'B/N' | 'COLOR';

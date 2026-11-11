@@ -10,6 +10,7 @@ import {
 	type ActionId,
 	type DomainConfig,
 	type DomainId,
+	type FieldDef,
 } from './domains';
 import { findInsertionIndex, isValidIpv4 } from './ip';
 import { EQUIPO_AREAS, findEquipoArea, nextNoControl, pickDireccion, type EquipoArea } from './equipoControl';
@@ -104,7 +105,6 @@ const TONER_LETTER = 't';
 const TONER_LABEL = 'Lecturas de Tóner';
 const TONER_CREAR_IP_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora:';
 const TONER_LISTAR_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora para ver su historial:';
-const TONER_INVALID_VALUE = 'Valor inválido. Escribe';
 const LOW_TONER_THRESHOLD = 20;
 const TONER_SEED_CAPTURADO_POR = 'Migración inicial';
 
@@ -144,7 +144,8 @@ const REPORTE_INICIO_PROMPT = 'Escribe la fecha de inicio (visita del técnico) 
 const REPORTE_CIERRE_FECHA_PROMPT = 'Escribe la fecha de cierre en formato YYYY-MM-DD:';
 // Observaciones is its own step now (previously typed on the same line as the
 // fecha de cierre) -- always asked, "-" is how you opt out of it.
-const REPORTE_CIERRE_OBSERVACIONES_PROMPT = 'Escribe observaciones sobre lo resuelto. Si no quieres agregar, escribe "-":';
+const REPORTE_CIERRE_OBSERVACIONES_PROMPT = 'Escribe observaciones sobre lo resuelto:';
+const REPORTE_CIERRE_SIN_OBS_TEXT = '¿No hay nada que agregar? Usa el botón:';
 
 // Reportes' Crear flow reuses TONER_CREAR_IP_PROMPT's exact text (defined above) --
 // it's the same "resolve this printer" question, no need for a second near-identical
@@ -526,14 +527,6 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 		});
 	}
 
-	const promptResponse = await sendMessage(
-		env.TELEGRAM_BOT_TOKEN,
-		chatId,
-		`Escribe el nuevo valor para ${field.label} de ${key} (responde a este mensaje).`,
-		{ reply_markup: { force_reply: true } },
-	);
-	const promptMessageId = await extractSentMessageId(promptResponse);
-
 	const now = Date.now();
 	const flow: FlowState = {
 		v: 1,
@@ -542,11 +535,88 @@ async function handleFieldPick(env: Env, callbackQuery: any, domain: DomainConfi
 		key,
 		fieldId,
 		chatId,
-		promptMessageId,
+		promptMessageId: 0,
 		createdAt: now,
 		expiresAt: now + FLOW_TTL_MS,
 	};
-	await putFlow(env.FLOW_KV, userId, flow);
+
+	const choices = await editChoicesFor(env, domain, field);
+	if (choices.length > 0) {
+		const optionRows = chunk(
+			choices.map((choice, index) => button(choice, encodeCb(['ev', String(index)]))),
+			2,
+		);
+		const otherRow = field.id === 'direccion' ? [[button('✏️ Escribir otra', encodeCb(['ew']))]] : [];
+		const response = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Elige el nuevo valor de ${field.label} para ${key}:`, {
+			reply_markup: keyboard([...optionRows, ...otherRow, [button('❌ Cancelar', encodeCb(['x']))]]),
+		});
+		await putFlow(env.FLOW_KV, userId, { ...flow, editChoices: choices, promptMessageId: await extractSentMessageId(response) });
+		return;
+	}
+
+	await sendEditValuePrompt(env, userId, chatId, flow);
+}
+
+const IMPRESORA_TIPOS = ['B/N', 'COLOR'];
+
+/** Fields whose value should be picked, not typed, to avoid typos: impresora
+ * Tipo (drives how many toner values are asked) and any Dirección (drives the
+ * Listar-by-Dirección picker), offered from the direcciones already on record.
+ * An empty list means "free text" (also the fallback when no Dirección exists yet). */
+async function editChoicesFor(env: Env, domain: DomainConfig, field: FieldDef): Promise<string[]> {
+	if (domain.id === 'impresora' && field.id === 'tipo') return IMPRESORA_TIPOS;
+	if (field.id !== 'direccion') return [];
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { rows } = await fetchRows(accessToken, env.SHEET_ID, domain);
+	const index = domain.fields.indexOf(field);
+	const values = new Set(rows.map((row) => (row[index] ?? '').trim()).filter(Boolean));
+	return [...values].sort((a, b) => a.localeCompare(b, 'es'));
+}
+
+async function sendEditValuePrompt(env: Env, userId: string, chatId: number, flow: FlowState): Promise<void> {
+	const field = DOMAINS[flow.domain].fields.find((f) => f.id === flow.fieldId)!;
+	const response = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Escribe el nuevo valor de ${field.label} para ${flow.key}:`, {
+		reply_markup: { force_reply: true },
+	});
+	await putFlow(env.FLOW_KV, userId, { ...flow, promptMessageId: await extractSentMessageId(response) });
+}
+
+/** Stores the new value and shows the current -> new summary with Confirmar/Cancelar. */
+async function showEditSummary(env: Env, userId: string, chatId: number, flow: FlowState, newValue: string): Promise<void> {
+	const domain = DOMAINS[flow.domain];
+	const field = domain.fields.find((f) => f.id === flow.fieldId)!;
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, flow.key);
+	const currentValue = found ? (found.row[domain.fields.indexOf(field)] ?? '') : '';
+
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: newValue });
+
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${field.label}: ${currentValue || '(vacío)'} → ${newValue}`, {
+		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+	});
+}
+
+/** 'ev' tap: one of the options offered by handleFieldPick. */
+async function handleEditChoiceTap(env: Env, callbackQuery: any, index: number): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const flow = await getFlow(env.FLOW_KV, userId);
+	const choice = flow?.kind === 'edit' ? flow.editChoices?.[index] : undefined;
+	if (!flow || choice === undefined) return { text: EDIT_EXPIRED, show_alert: true };
+	await showEditSummary(env, userId, chatId, flow, choice);
+	return undefined;
+}
+
+/** 'ew' tap ("Escribir otra"): same edit, but typed. */
+async function handleEditWriteOtherTap(env: Env, callbackQuery: any): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'edit') return { text: EDIT_EXPIRED, show_alert: true };
+	await sendEditValuePrompt(env, userId, chatId, flow);
+	return undefined;
 }
 
 function cancelMessageFor(kind: FlowKind | undefined): string {
@@ -1013,9 +1083,57 @@ function ambiguousMatchesKeyboard(domain: DomainConfig, matches: FoundRow[]): In
 	return keyboard([...rows, menuButtonRow()]);
 }
 
-function ambiguousIpText(input: string, matches: FoundRow[]): string {
-	const ips = matches.map((m) => m.row[0]);
-	return `Hay ${ips.length} impresoras que coinciden con "${input}":\n${ips.join('\n')}\nEscribe la IP completa.`;
+/** Where an ambiguous-printer pick ('ap') resumes: Toner Crear, Toner Listar,
+ * Stock Agregar/Instalar, Reportes Crear, Reportes Actualizar. */
+type AmbiguousPrinterContext = 'tc' | 'tl' | 'k' | 'rn' | 'ru';
+
+// An ambiguous identifier (e.g. a last octet shared by two printers) used to
+// end the flow with "Escribe la IP completa", forcing a restart -- now the
+// matches are tappable and the flow (if any) stays alive.
+async function sendAmbiguousPrinters(
+	env: Env,
+	chatId: number,
+	ctx: AmbiguousPrinterContext,
+	input: string,
+	matches: FoundRow[],
+): Promise<void> {
+	const rows = matches.map(({ row }) => [button(DOMAINS.impresora.listLabel(row), encodeCb(['ap', ctx, row[0].trim()]))]);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Hay ${matches.length} impresoras que coinciden con "${input}". Elige una:`, {
+		reply_markup: keyboard([...rows, menuButtonRow()]),
+	});
+}
+
+/** 'ap' tap: re-runs the step that hit the ambiguity with the picked printer's
+ * full IP, which resolves exactly. Flow-backed steps require that flow to still
+ * be at its printer step; role checks stay inside each step's own handler. */
+async function handleAmbiguousPrinterTap(env: Env, callbackQuery: any, ctx: string, ip: string, role: Role): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+
+	if (ctx === 'tl') {
+		await handleTonerListarReply(env, chatId, ip, role);
+		return undefined;
+	}
+	if (ctx === 'ru') {
+		await handleReportesActualizarReply(env, userId, chatId, ip, role);
+		return undefined;
+	}
+
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (ctx === 'tc' && flow?.kind === 'toner' && flow.tonerStage === 'ip') {
+		await handleTonerIpReply(env, userId, chatId, flow, ip, role);
+		return undefined;
+	}
+	if (ctx === 'k' && flow?.kind === 'stock') {
+		if (!hasRole(role, flow.stockAccion === 'instalar' ? ACTION_ROLE.editar : ACTION_ROLE.crear)) return insufficientRoleAlert();
+		await handleStockAgregarReply(env, userId, chatId, flow, ip);
+		return undefined;
+	}
+	if (ctx === 'rn' && flow?.kind === 'reporteCrear' && flow.reporteCrearStage === 'ip') {
+		await handleReportesCrearIpReply(env, userId, chatId, flow, ip, role);
+		return undefined;
+	}
+	return { text: EDIT_EXPIRED, show_alert: true };
 }
 
 async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string, role: Role): Promise<void> {
@@ -1037,10 +1155,8 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
-			reply_markup: keyboard([menuButtonRow()]),
-		});
+		// Keep the flow: tapping one of the printers continues it (kind 'ap').
+		await sendAmbiguousPrinters(env, chatId, 'tc', input, resolution.matches);
 		return;
 	}
 
@@ -1052,15 +1168,6 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 	// (NEGRO only) is the safe fallback.
 	const tonerTipo: 'B/N' | 'COLOR' = (found.row[tipoIndex] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
 
-	// B/N also accepts "bien"/"bajo": some real B/N units only ever display a
-	// qualitative status, never a percentage.
-	const promptText =
-		tonerTipo === 'COLOR'
-			? 'Escribe NEGRO AZUL ROSA AMARILLO (0-100, separados por espacio):'
-			: 'Escribe el valor de NEGRO (0-100, o "bien"/"bajo" si el equipo no da un número):';
-	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, promptText, { reply_markup: { force_reply: true } });
-	const promptMessageId = await extractSentMessageId(promptResponse);
-
 	const now = Date.now();
 	const nextFlow: FlowState = {
 		v: 1,
@@ -1070,11 +1177,17 @@ async function handleTonerIpReply(env: Env, userId: string, chatId: number, flow
 		tonerStage: 'values',
 		tonerTipo,
 		chatId,
-		promptMessageId,
+		promptMessageId: 0,
 		createdAt: now,
 		expiresAt: now + FLOW_TTL_MS,
 	};
-	await putFlow(env.FLOW_KV, userId, nextFlow);
+	// B/N also accepts "bien"/"bajo": some real B/N units only ever display a
+	// qualitative status, never a percentage -- offered as buttons so it never
+	// has to be typed. Sent before the prompt so the force_reply box stays open.
+	if (tonerTipo === 'B/N') {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, TONER_BN_STATUS_TEXT, { reply_markup: tonerBnStatusKeyboard() });
+	}
+	await sendTonerValuePrompt(env, userId, chatId, nextFlow, []);
 }
 
 /** A NEGRO reading is normally a 0-100 percentage, but some real B/N units
@@ -1107,28 +1220,117 @@ function negroDisplay(negro: NegroLevel): string {
 	return typeof negro === 'number' ? `${negro}%` : negro;
 }
 
-async function handleTonerValuesReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+const TONER_BN_STATUS_TEXT = '¿La impresora no muestra un número? Elige cómo se ve el tóner:';
+
+function tonerBnStatusKeyboard(): InlineKeyboardMarkup {
+	return keyboard([[button('Bien', encodeCb(['tb', 'bien'])), button('Bajo', encodeCb(['tb', 'bajo']))]]);
+}
+
+/** One color per prompt (Negro, then Azul/Rosa/Amarillo for COLOR), with what
+ * was already captured shown above it -- typing four space-separated numbers
+ * in a fixed order was the main source of capture mistakes. */
+function tonerValuePromptText(tonerTipo: 'B/N' | 'COLOR', done: number[]): string {
+	const { label } = TONER_COLOR_LABELS[done.length];
+	const step = tonerTipo === 'COLOR' ? `${label} (${done.length + 1} de 4)` : label;
+	const ask = `${step}: escribe el % de tóner que marca la impresora (del 0 al 100).\nEjemplo: 80`;
+	const progress = done.map((value, i) => `${TONER_COLOR_LABELS[i].label}: ${value}% ✓`);
+	return progress.length > 0 ? `${progress.join('\n')}\n\n${ask}` : ask;
+}
+
+async function sendTonerValuePrompt(env: Env, userId: string, chatId: number, flow: FlowState, done: number[]): Promise<void> {
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, tonerValuePromptText(flow.tonerTipo!, done), {
+		reply_markup: { force_reply: true },
+	});
+	const promptMessageId = await extractSentMessageId(promptResponse);
+	await putFlow(env.FLOW_KV, userId, {
+		...flow,
+		promptMessageId,
+		tonerParcial: done.length > 0 ? done.join(' ') : undefined,
+		value: undefined,
+	});
+}
+
+/** A single 0-100 integer, tolerating spaces and a trailing "%" ("80 %"). */
+function parseTonerPercent(text: string): number | null {
+	const match = text.trim().match(/^(\d{1,3})\s*%?$/);
+	if (!match) return null;
+	const value = Number(match[1]);
+	return value <= 100 ? value : null;
+}
+
+/** Stores the complete reading in `value` and shows the Confirmar/Cancelar summary. */
+async function showTonerSummary(env: Env, userId: string, chatId: number, flow: FlowState, valueText: string): Promise<void> {
 	const tonerTipo = flow.tonerTipo!;
-	const values = parseTonerValues(text, tonerTipo);
+	const [negro, azul, rosa, amarillo] = parseTonerValues(valueText, tonerTipo)!;
+	await putFlow(env.FLOW_KV, userId, { ...flow, tonerParcial: undefined, value: valueText });
 
-	if (!values) {
-		const expectedLabel =
-			tonerTipo === 'COLOR'
-				? 'NEGRO AZUL ROSA AMARILLO como entero(s) entre 0 y 100.'
-				: 'NEGRO como número entre 0 y 100, o "bien"/"bajo".';
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${TONER_INVALID_VALUE} ${expectedLabel}`);
-		return;
-	}
-
-	await putFlow(env.FLOW_KV, userId, { ...flow, value: text.trim() });
-
-	const [negro, azul, rosa, amarillo] = values;
-	const lines = [`NEGRO: ${negroDisplay(negro)}`];
-	if (tonerTipo === 'COLOR') lines.push(`AZUL: ${azul}%`, `ROSA: ${rosa}%`, `AMARILLO: ${amarillo}%`);
+	const lines = [`Negro: ${negroDisplay(negro)}`];
+	if (tonerTipo === 'COLOR') lines.push(`Azul: ${azul}%`, `Rosa: ${rosa}%`, `Amarillo: ${amarillo}%`);
 
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Registrar esta lectura para ${flow.key}?\n${lines.join('\n')}`, {
 		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
 	});
+}
+
+async function handleTonerValuesReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const input = text.trim();
+
+	if (flow.tonerTipo === 'B/N') {
+		const status = input.toLowerCase();
+		if (status === 'bien' || status === 'bajo') {
+			await showTonerSummary(env, userId, chatId, flow, status);
+			return;
+		}
+		const value = parseTonerPercent(input);
+		if (value === null) {
+			await sendMessage(
+				env.TELEGRAM_BOT_TOKEN,
+				chatId,
+				`"${input}" no es un valor válido. Escribe un número del 0 al 100 (ejemplo: 80), o usa los botones Bien / Bajo.`,
+			);
+			await sendTonerValuePrompt(env, userId, chatId, flow, []);
+			return;
+		}
+		await showTonerSummary(env, userId, chatId, flow, String(value));
+		return;
+	}
+
+	const done = flow.tonerParcial ? flow.tonerParcial.split(' ').map(Number) : [];
+	// Old habit: all four values in one line at the first step still works.
+	if (done.length === 0 && parseTonerValues(input, 'COLOR')) {
+		await showTonerSummary(env, userId, chatId, flow, input.split(/\s+/).join(' '));
+		return;
+	}
+
+	const value = parseTonerPercent(input);
+	if (value === null) {
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			`"${input}" no es un valor válido. Escribe solo un número del 0 al 100, por ejemplo 80.`,
+		);
+		await sendTonerValuePrompt(env, userId, chatId, flow, done);
+		return;
+	}
+
+	const next = [...done, value];
+	if (next.length < 4) {
+		await sendTonerValuePrompt(env, userId, chatId, flow, next);
+		return;
+	}
+	await showTonerSummary(env, userId, chatId, flow, next.join(' '));
+}
+
+/** Bien/Bajo button tap on a B/N printer's value step -- same summary as typing it. */
+async function handleTonerBnStatusTap(env: Env, callbackQuery: any, status: 'bien' | 'bajo'): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'toner' || flow.tonerStage !== 'values' || flow.tonerTipo !== 'B/N') {
+		return { text: EDIT_EXPIRED, show_alert: true };
+	}
+	await showTonerSummary(env, userId, chatId, flow, status);
+	return undefined;
 }
 
 async function handleFlowReply(env: Env, userId: string, chatId: number, message: any, role: Role): Promise<void> {
@@ -1234,16 +1436,33 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 	const domain = DOMAINS[flow.domain];
 	const field = domain.fields.find((f) => f.id === flow.fieldId)!;
 	const newValue = message.text as string;
+	const trimmed = newValue.trim();
 
-	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-	const found = await findRowByKey(accessToken, env.SHEET_ID, domain, flow.key);
-	const currentValue = found ? (found.row[domain.fields.indexOf(field)] ?? '') : '';
+	if (domain.id === 'impresora' && field.id === 'tipo') {
+		const tipo = IMPRESORA_TIPOS.find((t) => t === trimmed.toUpperCase());
+		if (!tipo) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `"${trimmed}" no es un Tipo válido. Elige B/N o COLOR.`);
+			return;
+		}
+		await showEditSummary(env, userId, chatId, flow, tipo);
+		return;
+	}
 
-	await putFlow(env.FLOW_KV, userId, { ...flow, value: newValue });
+	if (field.id === 'ip') {
+		if (!isValidIpv4(trimmed)) {
+			await sendMessage(
+				env.TELEGRAM_BOT_TOKEN,
+				chatId,
+				`"${trimmed}" no es una IP válida. Escribe una IP completa, por ejemplo 172.16.1.50.`,
+			);
+			await sendEditValuePrompt(env, userId, chatId, flow);
+			return;
+		}
+		await showEditSummary(env, userId, chatId, flow, trimmed);
+		return;
+	}
 
-	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${field.label}: ${currentValue || '(vacío)'} → ${newValue}`, {
-		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
-	});
+	await showEditSummary(env, userId, chatId, flow, newValue);
 }
 
 async function handleConfirmCreate(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
@@ -1838,9 +2057,7 @@ async function handleTonerListarReply(env: Env, chatId: number, input: string, r
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
-			reply_markup: keyboard([menuButtonRow()]),
-		});
+		await sendAmbiguousPrinters(env, chatId, 'tl', input, resolution.matches);
 		return;
 	}
 
@@ -1964,10 +2181,8 @@ async function handleStockAgregarReply(env: Env, userId: string, chatId: number,
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
-			reply_markup: keyboard([menuButtonRow()]),
-		});
+		// Keep the flow: tapping one of the printers continues it (kind 'ap').
+		await sendAmbiguousPrinters(env, chatId, 'k', input, resolution.matches);
 		return;
 	}
 
@@ -2062,10 +2277,8 @@ async function handleReportesCrearIpReply(
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await clearFlow(env.FLOW_KV, userId);
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
-			reply_markup: keyboard([menuButtonRow()]),
-		});
+		// Keep the flow: tapping one of the printers continues it (kind 'ap').
+		await sendAmbiguousPrinters(env, chatId, 'rn', input, resolution.matches);
 		return;
 	}
 
@@ -2537,9 +2750,7 @@ async function handleReportesActualizarReply(env: Env, userId: string, chatId: n
 		return;
 	}
 	if (resolution.kind === 'ambiguous') {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, ambiguousIpText(input, resolution.matches), {
-			reply_markup: keyboard([menuButtonRow()]),
-		});
+		await sendAmbiguousPrinters(env, chatId, 'ru', input, resolution.matches);
 		return;
 	}
 
@@ -2614,6 +2825,11 @@ async function handleReporteValueReply(env: Env, userId: string, chatId: number,
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Fecha inválida. Escribe la fecha de cierre en formato YYYY-MM-DD.');
 			return;
 		}
+		// Inline buttons and force_reply can't share a message: the button goes
+		// first so the reply box stays active on the prompt that follows it.
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CIERRE_SIN_OBS_TEXT, {
+			reply_markup: keyboard([[button('Sin observaciones', encodeCb(['so']))]]),
+		});
 		const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CIERRE_OBSERVACIONES_PROMPT, {
 			reply_markup: { force_reply: true },
 		});
@@ -2627,7 +2843,10 @@ async function handleReporteValueReply(env: Env, userId: string, chatId: number,
 	}
 
 	// cierre-observaciones: "-" (or blank) opts out, any other text is kept as-is.
-	const observaciones = value === '-' ? '' : value;
+	await showCierreSummary(env, userId, chatId, flow, value === '-' ? '' : value);
+}
+
+async function showCierreSummary(env: Env, userId: string, chatId: number, flow: FlowState, observaciones: string): Promise<void> {
 	await putFlow(env.FLOW_KV, userId, { ...flow, value: observaciones });
 	const obsLine = observaciones ? `\nObservaciones: ${observaciones}` : '';
 	await sendMessage(
@@ -2636,6 +2855,16 @@ async function handleReporteValueReply(env: Env, userId: string, chatId: number,
 		`¿Registrar cierre del reporte de ${flow.key} con fecha ${flow.reporteFechaCierre}?${obsLine}`,
 		{ reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]) },
 	);
+}
+
+async function handleCierreSinObservacionesTap(env: Env, callbackQuery: any): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'reporte' || flow.reporteStage !== 'cierre-observaciones') {
+		return { text: EDIT_EXPIRED, show_alert: true };
+	}
+	await showCierreSummary(env, userId, callbackQuery.message.chat.id, flow, '');
+	return undefined;
 }
 
 // ip-libre has no Consultar: tapping a row in Listar shows this minimal
@@ -2979,6 +3208,18 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				await handleStockUsarConfirmTap(env, callbackQuery, letter, rest[0]);
 			}
+		} else if (kind === 'ap' && letter && rest[0]) {
+			// 'ap' repurposes the `letter` slot for the AmbiguousPrinterContext.
+			alert = await handleAmbiguousPrinterTap(env, callbackQuery, letter, rest[0], role);
+		} else if (kind === 'ev' && letter) {
+			// 'ev' repurposes the `letter` slot for the picked option's index.
+			alert = hasRole(role, ACTION_ROLE.editar) ? await handleEditChoiceTap(env, callbackQuery, Number(letter)) : insufficientRoleAlert();
+		} else if (kind === 'ew') {
+			alert = hasRole(role, ACTION_ROLE.editar) ? await handleEditWriteOtherTap(env, callbackQuery) : insufficientRoleAlert();
+		} else if (kind === 'so') {
+			alert = hasRole(role, ACTION_ROLE.editar) ? await handleCierreSinObservacionesTap(env, callbackQuery) : insufficientRoleAlert();
+		} else if (kind === 'tb' && (letter === 'bien' || letter === 'bajo')) {
+			alert = hasRole(role, ACTION_ROLE.crear) ? await handleTonerBnStatusTap(env, callbackQuery, letter) : insufficientRoleAlert();
 		} else if (kind === 'tc') {
 			if (!hasRole(role, ACTION_ROLE.crear)) {
 				alert = insufficientRoleAlert();
@@ -3104,6 +3345,23 @@ export default {
 				console.error(err);
 			}
 			return new Response('ok');
+		}
+
+		// Plain text (no "Responder") while a flow waits for typed input is taken
+		// as the answer to its open prompt; slash commands always run as commands.
+		// Borrar and any flow already holding a value wait for a button instead,
+		// so plain text there keeps its usual meaning (an equipo lookup).
+		if (!message.text.trim().startsWith('/')) {
+			const openFlow = await getFlow(env.FLOW_KV, userId);
+			if (openFlow?.promptMessageId && openFlow.kind !== 'delete' && openFlow.value === undefined) {
+				try {
+					await handleFlowReply(env, userId, chatId, { ...message, reply_to_message: { message_id: openFlow.promptMessageId } }, role);
+				} catch (err) {
+					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, GENERIC_ERROR, { reply_markup: keyboard([menuButtonRow()]) });
+					console.error(err);
+				}
+				return new Response('ok');
+			}
 		}
 
 		const parts = message.text.trim().split(' ');

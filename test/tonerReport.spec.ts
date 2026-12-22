@@ -30,7 +30,44 @@ describe('tonerReport.ts', () => {
 			expect(map.get('10.0.0.2')).toEqual({ fecha: '2026-08-02', negro: '92', azul: '32', rosa: '27', amarillo: '93' });
 		});
 
+		it('picks the reading with the latest FECHA even when an older one sits further down the sheet', () => {
+			const rows = [
+				['2026-08-05', '10.0.0.1', '40', '', '', '', 'Juan'],
+				['2026-07-01', '10.0.0.1', '90', '', '', '', 'seed'],
+			];
+
+			expect(latestReadingByIp(rows).get('10.0.0.1')).toEqual({
+				fecha: '2026-08-05',
+				negro: '40',
+				azul: undefined,
+				rosa: undefined,
+				amarillo: undefined,
+			});
+		});
+
+		it('on the same FECHA, the row further down the sheet wins', () => {
+			const rows = [
+				['2026-08-05', '10.0.0.1', '40', '', '', '', 'Juan'],
+				['2026-08-05', '10.0.0.1', '35', '', '', '', 'Juan'],
+			];
+
+			expect(latestReadingByIp(rows).get('10.0.0.1')?.negro).toBe('35');
+		});
+
+		it('ignores surrounding whitespace in the IP cell', () => {
+			const rows = [
+				['2026-08-01', '10.0.0.1', '80', '', '', '', 'Juan'],
+				['2026-08-05', ' 10.0.0.1 ', '40', '', '', '', 'Juan'],
+			];
+
+			const map = latestReadingByIp(rows);
+
+			expect(map.size).toBe(1);
+			expect(map.get('10.0.0.1')?.negro).toBe('40');
+		});
+
 		it('skips rows with no IP', () => {
+			expect(latestReadingByIp([['2026-08-01', '   ', '80']]).size).toBe(0);
 			expect(latestReadingByIp([['2026-08-01', '', '80']]).size).toBe(0);
 		});
 	});
@@ -67,6 +104,16 @@ describe('tonerReport.ts', () => {
 	});
 
 	describe('buildTonerReportCsv', () => {
+		it('matches a printer whose IP cell has surrounding whitespace to its reading', () => {
+			const printers = [printerRow({ ip: '10.0.0.1 ', noControl: 'PADDED' })];
+			const readings = latestReadingByIp([['2026-09-01', '10.0.0.1', '55', '', '', '']]);
+
+			const csv = buildTonerReportCsv(printers, readings, new Map());
+
+			expect(csv).toContain('10.0.0.1,Piso 1,HP-2055,PADDED,55%,0,2026-09-01');
+			expect(csv.split('SIN LECTURAS REGISTRADAS')[1]).not.toContain('PADDED');
+		});
+
 		it('sections B/N and Color separately, both sorted ascending by urgency (lowest first)', () => {
 			const printers = [
 				printerRow({ ip: '10.0.0.1', tipo: 'B/N', noControl: 'BN-HIGH' }),

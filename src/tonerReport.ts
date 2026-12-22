@@ -20,17 +20,24 @@ export interface LatestReading {
 }
 
 /**
- * Reduces an append-only, chronological "Lecturas de Tóner" row set down to
- * the single most recent reading per IP -- later rows for the same IP
- * overwrite earlier ones in the map, so one forward pass naturally lands on
- * the last (most recent) reading for every printer.
+ * Reduces the "Lecturas de Tóner" row set down to the single most recent
+ * reading per IP, chosen by FECHA (YYYY-MM-DD, so a plain string compare
+ * orders it) rather than by row position: the sheet is NOT reliably
+ * chronological (backdated seed rows appended after live ones, Sheets'
+ * append landing before a blank-row gap, manual sorting). On the same FECHA
+ * the row further down wins. IPs are trimmed so a stray space in the cell
+ * doesn't split one printer's readings in two.
  */
 export function latestReadingByIp(allReadings: string[][]): Map<string, LatestReading> {
 	const byIp = new Map<string, LatestReading>();
 	for (const row of allReadings) {
-		const [fecha, ip, negro, azul, rosa, amarillo] = row;
+		const [rawFecha, rawIp, negro, azul, rosa, amarillo] = row;
+		const ip = (rawIp ?? '').trim();
 		if (!ip) continue;
-		byIp.set(ip, { fecha: fecha ?? '', negro, azul: azul || undefined, rosa: rosa || undefined, amarillo: amarillo || undefined });
+		const fecha = (rawFecha ?? '').trim();
+		const current = byIp.get(ip);
+		if (current && fecha < current.fecha) continue;
+		byIp.set(ip, { fecha, negro, azul: azul || undefined, rosa: rosa || undefined, amarillo: amarillo || undefined });
 	}
 	return byIp;
 }
@@ -116,7 +123,7 @@ export function buildTonerReportCsv(
 	stock: Map<string, PrinterStock>,
 ): string {
 	const printers: PrinterInfo[] = impresoraRows.map((row) => ({
-		ip: row[0],
+		ip: (row[0] ?? '').trim(),
 		ubicacion: row[UBICACION_INDEX] ?? '',
 		modelo: row[MODELO_INDEX] ?? '',
 		noControl: row[NO_CONTROL_INDEX] ?? '',

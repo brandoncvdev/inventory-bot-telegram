@@ -2499,12 +2499,20 @@ function reporteLineLabel(row: string[]): string {
 
 // Listar reportes' estado filter, picked before anything is listed and
 // carried in the 'rp' callback's 3rd slot so paging keeps it. Matches the
-// ESTADO text itself (trimmed, case-insensitive, since the sheet is also
-// edited by hand): 'p' = starts with "pendiente" (limpieza/correctivo's
-// "pendiente" and tinta's "pendiente de pedido"), 'e' = "entregado",
-// 't' = everything. In-between estados (esperando entrega, en proceso) and
-// "cerrado" only show under Todos.
-type ReportesFiltro = 'p' | 'e' | 't';
+// exact ESTADO text (trimmed, case-insensitive, since the sheet is also
+// edited by hand) against both lifecycles' vocabularies:
+// 'p' Pendientes = "pendiente" / "pendiente de pedido" (not started),
+// 'i' En proceso = "en proceso" / "esperando entrega" (in progress),
+// 'c' Cerrados = "cerrado" / "entregado" (terminal for either lifecycle),
+// 't' = everything (including any hand-typed estado outside these sets).
+// The retired 'e' (Entregados) filter id maps to Cerrados so buttons on old
+// messages keep working.
+type ReportesFiltro = 'p' | 'i' | 'c' | 't';
+
+const estadoIn =
+	(...estados: string[]) =>
+	(row: string[]): boolean =>
+		estados.includes(normalizedEstado(row));
 
 function normalizedEstado(row: string[]): string {
 	return (row[5] ?? '').trim().toLowerCase();
@@ -2516,14 +2524,21 @@ const REPORTES_FILTROS: { id: ReportesFiltro; label: string; empty: string; head
 		label: 'Pendientes',
 		empty: 'No hay reportes pendientes.',
 		header: `${REPORTES_LABEL} pendientes`,
-		matches: (row) => normalizedEstado(row).startsWith('pendiente'),
+		matches: estadoIn('pendiente', 'pendiente de pedido'),
 	},
 	{
-		id: 'e',
-		label: 'Entregados',
-		empty: 'No hay reportes entregados.',
-		header: `${REPORTES_LABEL} entregados`,
-		matches: (row) => normalizedEstado(row) === 'entregado',
+		id: 'i',
+		label: 'En proceso',
+		empty: 'No hay reportes en proceso.',
+		header: `${REPORTES_LABEL} en proceso`,
+		matches: estadoIn('en proceso', 'esperando entrega'),
+	},
+	{
+		id: 'c',
+		label: 'Cerrados',
+		empty: 'No hay reportes cerrados.',
+		header: `${REPORTES_LABEL} cerrados`,
+		matches: estadoIn('cerrado', 'entregado'),
 	},
 	{ id: 't', label: 'Todos', empty: 'No hay reportes registrados.', header: REPORTES_LABEL, matches: () => true },
 ];
@@ -2531,6 +2546,7 @@ const REPORTES_FILTROS: { id: ReportesFiltro; label: string; empty: string; head
 const REPORTES_FILTRO_PROMPT = '¿Qué reportes quieres ver?';
 
 function parseReportesFiltro(raw: string | undefined): ReportesFiltro {
+	if (raw === 'e') return 'c';
 	return REPORTES_FILTROS.find((f) => f.id === raw)?.id ?? 't';
 }
 

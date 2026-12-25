@@ -383,6 +383,9 @@ describe('reportes.ts', () => {
 			['correctivo', 'Cerrado', true],
 			['correctivo', 'en proceso', false],
 			['limpieza', 'pendiente', false],
+			// S5: "si esta cerrado o entregado ya no se puede editar" -- either word concludes any TIPO.
+			['tinta', 'cerrado', true],
+			['limpieza', 'Entregado', true],
 		])('%s / %s -> %s', (tipo, estado, closed) => {
 			expect(isReporteClosed(tipo, estado)).toBe(closed);
 		});

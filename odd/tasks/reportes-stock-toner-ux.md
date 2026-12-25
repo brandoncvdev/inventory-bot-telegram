@@ -19,7 +19,7 @@ shorter low-toner message with compatible-stock hint, and an "Ajustar stock" act
 - T2 — S3 Low-toner message + compatible stock — inline — commit: 10097eb (S3 covered; 632 tests pass)
 - T3 — S4 Ajustar stock button/flow + audit — gentle-ai-worker (context backstop) — commit: 328f1b5 + hardening follow-up; S4 covered; verify PASS; native review approved (review-d5e50a195557ca01)
 - T4 — S1 Optional report number at creation + add later — gentle-ai-worker (context backstop) — commit: 407486d; S1 covered; 700 tests pass; verify PASS; native review approved (review-de6952aeb6b6f2db)
-- T5 — S5 Listar reportes: report buttons + card with Agregar # / Editar per rules — gentle-ai-worker — commit: see "feat(reportes): report card"; 759 tests pass
+- T5 — S5 Listar reportes: report buttons + card with Agregar # / Editar per rules — gentle-ai-worker — commit: 64209d2 + follow-up fix; verify PASS; 763 tests pass
 - T6 — S6 Editar reporte fields — gentle-ai-worker (same unit as T5) — commit: same as T5
 - T7 — Merge feature branch into main once T5/T6 are done (L2: "esta pendiente el merge a concluir lo pedido") — parent — pending
 

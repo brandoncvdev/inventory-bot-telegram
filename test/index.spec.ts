@@ -4181,6 +4181,15 @@ describe('telegram inventory bot webhook', () => {
 					expect(buttonsOf(0).flat().map((b: { text: string }) => b.text)).toEqual(['◀ Volver a la lista', '◀ Menú']);
 				});
 
+				it('a tinta report hand-set to "cerrado" also counts as concluded (no edit buttons)', async () => {
+					vi.mocked(getReporteRow).mockResolvedValue({ rowNumber: 3, row: [...TINTA_CLOSED.slice(0, 5), 'cerrado', ...TINTA_CLOSED.slice(6)] });
+
+					await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rv', '3', '1', 't'])));
+
+					expect(bodyOf(0).text).toContain('Reporte concluido: no se puede editar.');
+					expect(buttonsOf(0).flat().map((b: { text: string }) => b.text)).toEqual(['◀ Volver a la lista', '◀ Menú']);
+				});
+
 				it('a hand-typed "Entregado " estado still counts as concluded', async () => {
 					vi.mocked(getReporteRow).mockResolvedValue({ rowNumber: 3, row: [...TINTA_CLOSED.slice(0, 5), ' Entregado ', ...TINTA_CLOSED.slice(6)] });
 
@@ -4368,6 +4377,21 @@ describe('telegram inventory bot webhook', () => {
 						[{ text: 'Negro', callback_data: encodeCb(['rvc', '2', 'negro']) }],
 						[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 					]);
+				});
+
+				it('a forged rvc with a non-negro color on a B/N printer is refused with no write', async () => {
+					vi.mocked(getReporteRow).mockResolvedValue({ rowNumber: 2, row: TINTA_OPEN });
+					const tipoIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
+					const printer = Array(DOMAINS.impresora.fields.length).fill('');
+					printer[0] = '172.16.1.028';
+					printer[tipoIndex] = 'B/N';
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 3, row: printer });
+
+					await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['rvc', '2', 'amarillo'])));
+
+					expect(bodyOf(0)).toMatchObject({ text: 'Ese color no aplica a una impresora B/N.', show_alert: true });
+					expect(updateReporteCampo).not.toHaveBeenCalled();
+					expect(logAction).not.toHaveBeenCalled();
 				});
 
 				it('Color on a COLOR (or unknown) printer offers all four colors', async () => {

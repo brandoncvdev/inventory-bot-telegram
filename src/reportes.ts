@@ -273,10 +273,12 @@ export async function findOpenTintaReportsByIp(accessToken: string, sheetId: str
  * vocabularies (TintaEstado vs VisitaEstado) sharing one ESTADO column.
  * Trimmed and case-insensitive, since the sheet is also edited by hand (a
  * typed "Entregado " is just as concluded -- same tolerance as Listar's filters). */
-export function isReporteClosed(tipo: string | undefined, estado: string | undefined): boolean {
-	const t = (tipo ?? '').trim().toLowerCase();
+export function isReporteClosed(_tipo: string | undefined, estado: string | undefined): boolean {
+	// Either terminal word concludes a report of any TIPO (S5: "si esta cerrado o
+	// entregado ya no se puede editar") -- the sheet is also edited by hand, so a
+	// tinta row typed as "cerrado" must not become editable again.
 	const e = (estado ?? '').trim().toLowerCase();
-	return t === 'tinta' ? e === 'entregado' : e === 'cerrado';
+	return e === 'entregado' || e === 'cerrado';
 }
 
 /**

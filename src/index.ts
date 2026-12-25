@@ -3106,6 +3106,15 @@ async function handleReporteCardColorTap(env: Env, callbackQuery: any, rowNumber
 	const report = await readOpenReporteForEdit(env, chatId, rowNumber);
 	if (!report) return undefined;
 	if (!isTintaRow(report.row)) return { text: 'Ese campo no aplica a este reporte.', show_alert: true };
+	if (colorId !== 'negro') {
+		// The picker only offers Negro for a B/N printer; enforce it server-side too.
+		const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+		const printer = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, report.row[1] ?? '');
+		const tipoIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
+		if ((printer?.row[tipoIndex] ?? '').trim().toUpperCase() === 'B/N') {
+			return { text: 'Ese color no aplica a una impresora B/N.', show_alert: true };
+		}
+	}
 	if ((report.row[3] ?? '').trim() === colorId) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `El color ya es ${colorId}. No cambié nada.`, { reply_markup: keyboard([menuButtonRow()]) });
 		return undefined;

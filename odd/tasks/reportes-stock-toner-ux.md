@@ -12,8 +12,8 @@ shorter low-toner message with compatible-stock hint, and an "Ajustar stock" act
 
 ## Tasks
 
-- T1 — S2 Reportes filters — inline — commit: pending
-- T2 — S3 Low-toner message + compatible stock — inline — commit: pending
+- T1 — S2 Reportes filters — inline — commit: d06065e (S2 covered; 629 tests pass)
+- T2 — S3 Low-toner message + compatible stock — inline — commit: (this commit) S3 covered; 632 tests pass
 - T3 — S4 Ajustar stock button/flow + audit — inline — commit: pending
 - T4 — S1 Optional report number at creation + add later — inline — commit: pending
 

@@ -17,7 +17,7 @@ import { EQUIPO_AREAS, findEquipoArea, nextNoControl, pickDireccion, type Equipo
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
 import { findAllTonerReadings, findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
-import { addStock, consumeStock, countAvailable, findAllStockUnits, seedStockPorImpresora } from './stock';
+import { addStock, consumeStock, findAllStockUnits, seedStockPorImpresora, stockForColor } from './stock';
 import { buildTonerReportCsv, latestReadingByIp, stockByIp } from './tonerReport';
 import {
 	createCorrectivoReport,
@@ -1505,13 +1505,12 @@ function stockFollowUpKeyboard(colorId: string, ip: string): InlineKeyboardMarku
 }
 
 /**
- * For each flagged (low) color, looks up Stock availability for the
- * printer's MODELO+color and -- only when a Stock row exists for that
- * combination at all (`hasAnyRecord`), regardless of its current CANTIDAD --
- * sends a follow-up message with "Pedir al proveedor"/"Ya tengo stock"
- * buttons. Stays silent when no Stock row exists for that MODELO+color at
- * all: deliberate, so the feature doesn't create noise before real Stock
- * data has been populated for a given model.
+ * For each flagged (low) color, sends one short follow-up with a
+ * "Pedir al proveedor" button: first line is this printer's own stock
+ * ("Negro — stock disponible para este equipo: 2" / "… sin stock para este
+ * equipo"), second line -- only when other printers of the same MODELO have
+ * that color -- the compatible-stock suggestion. Stock de Consumibles is
+ * fetched once for every flagged color.
  *
  * Wrapped per-color in try/catch: this runs after the toner reading has
  * already been successfully recorded and confirmed, so a failure here (e.g.
@@ -1529,14 +1528,21 @@ async function sendLowStockFollowUps(
 ): Promise<void> {
 	if (!modelo) return;
 
+	let stockRows: string[][];
+	try {
+		stockRows = await findAllStockUnits(accessToken, env.SHEET_ID);
+	} catch (err) {
+		console.error('Failed to read stock for low-toner follow-up:', ip, err);
+		return;
+	}
+
 	for (const colorId of flaggedColorIds) {
 		try {
-			const availability = await countAvailable(accessToken, env.SHEET_ID, ip, colorId);
-			if (!availability.hasAnyRecord) continue;
-
-			const text =
-				`Hay ${availability.total} unidad(es) de ${colorId} en stock para esta impresora (${modelo}).\n` +
-				'Cuando instales el tóner, descuéntalo en Stock de Consumibles → Instalar tóner.';
+			const label = TONER_COLOR_LABELS.find((c) => c.id === colorId)?.label ?? colorId;
+			const { own, compatible } = stockForColor(stockRows, ip, modelo, colorId);
+			const lines = [own > 0 ? `${label} — stock disponible para este equipo: ${own}` : `${label} — sin stock para este equipo`];
+			if (compatible > 0) lines.push(`Sugerencia: stock compatible disponible (${modelo.trim()}): ${compatible}`);
+			const text = lines.join('\n');
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: stockFollowUpKeyboard(colorId, ip) });
 		} catch (err) {
 			console.error('Failed to build low-stock follow-up:', ip, colorId, err);

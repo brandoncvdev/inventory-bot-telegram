@@ -3,6 +3,7 @@ import {
 	addStock,
 	consumeStock,
 	countAvailable,
+	stockForColor,
 	ensureStockSheet,
 	findAllStockUnits,
 	seedStockPorImpresora,
@@ -152,6 +153,31 @@ describe('stock.ts', () => {
 			const result = await countAvailable(TOKEN, SHEET_ID, '10.0.0.99', 'negro');
 
 			expect(result).toEqual({ total: 0, hasAnyRecord: false });
+		});
+	});
+
+	describe('stockForColor', () => {
+		const rows = [
+			['172.16.1.72', 'E73130', '2', '', '', '', '2026-12-01'],
+			['172.16.1.61', 'E73130', '1', '', '', '', '2026-12-01'],
+			['172.16.1.201 ', ' e73130 ', '3', '', '', '', '2026-12-01'],
+			['172.16.1.28', 'X4300LX', '9', '1', '', '', '2026-12-01'],
+		];
+
+		it("returns this printer's own count and the sum of other printers with the same MODELO (trim/case-insensitive)", () => {
+			expect(stockForColor(rows, '172.16.1.72', 'E73130', 'negro')).toEqual({ own: 2, compatible: 4 });
+		});
+
+		it('never counts other models as compatible', () => {
+			expect(stockForColor(rows, '172.16.1.28', 'X4300LX', 'negro')).toEqual({ own: 9, compatible: 0 });
+		});
+
+		it('a printer with no stock row still sees compatible stock', () => {
+			expect(stockForColor(rows, '172.16.1.99', 'E73130', 'negro')).toEqual({ own: 0, compatible: 6 });
+		});
+
+		it('blank MODELO means no compatible stock at all', () => {
+			expect(stockForColor(rows, '172.16.1.99', '', 'negro')).toEqual({ own: 0, compatible: 0 });
 		});
 	});
 

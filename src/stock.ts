@@ -173,6 +173,33 @@ export async function countAvailable(accessToken: string, sheetId: string, ip: s
 	return { total: Number(cell) || 0, hasAnyRecord: true };
 }
 
+export interface ColorStock {
+	/** This printer's own count for the color. */
+	own: number;
+	/** Sum of the color across every OTHER printer whose MODELO matches (trimmed, case-insensitive). */
+	compatible: number;
+}
+
+/**
+ * Pure lookup over already-fetched Stock rows (see findAllStockUnits): the
+ * printer's own count for `color` plus the "compatible" stock -- the same
+ * color on other printers of the same MODELO, which can be moved over. A
+ * blank `modelo` never matches anything as compatible.
+ */
+export function stockForColor(rows: string[][], ip: string, modelo: string, color: string): ColorStock {
+	const index = COLOR_INDEX[color];
+	const targetIp = ip.trim();
+	const targetModelo = modelo.trim().toUpperCase();
+	let own = 0;
+	let compatible = 0;
+	for (const row of rows) {
+		const count = Number(row[index]) || 0;
+		if ((row[0] ?? '').trim() === targetIp) own += count;
+		else if (targetModelo && (row[1] ?? '').trim().toUpperCase() === targetModelo) compatible += count;
+	}
+	return { own, compatible };
+}
+
 /**
  * Decrements one color's cell by 1 for the printer's (IP) row and updates
  * ULTIMA ACTUALIZACION to today. Returns false (no write) when no row exists

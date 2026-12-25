@@ -58,7 +58,9 @@ vi.mock('../src/state', () => ({
 	clearFlow: vi.fn(),
 }));
 
-vi.mock('../src/stock', () => ({
+vi.mock('../src/stock', async (importOriginal) => ({
+	// Pure helper (no I/O): use the real implementation over the mocked rows.
+	stockForColor: (await importOriginal<typeof import('../src/stock')>()).stockForColor,
 	addStock: vi.fn(),
 	countAvailable: vi.fn(),
 	consumeStock: vi.fn(),
@@ -2800,72 +2802,65 @@ describe('telegram inventory bot webhook', () => {
 					return DOMAINS.impresora.fields.map((f) => (f.id === 'modelo' ? modelo : f.id === 'ip' ? '172.16.1.099' : 'x'));
 				}
 
-				it('sends only the informational warning (no follow-up) when no stock rows exist for the modelo+color at all', async () => {
+				it("each low color gets one short follow-up: this printer's stock, then compatible stock (same MODELO) as a suggestion, with Pedir al proveedor", async () => {
 					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
-					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
-					vi.mocked(countAvailable).mockResolvedValue({ total: 0, hasAnyRecord: false });
-
-					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
-
-					expect(calledMethods()).toEqual(['sendMessage', 'answerCallbackQuery']);
-					expect(sentTexts()[0]).toContain('⚠️');
-				});
-
-				it("looks up stock keyed by the printer's own IP and the flagged color", async () => {
-					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
-					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
-
-					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
-
-					expect(countAvailable).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, '172.16.1.099', 'negro');
-				});
-
-				it('sends a follow-up message with a Pedir button when at least one stock row exists, even if total=0', async () => {
-					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
-					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
-					vi.mocked(countAvailable).mockResolvedValue({ total: 0, hasAnyRecord: true });
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('E73130') });
+					vi.mocked(findAllStockUnits).mockResolvedValue([
+						['172.16.1.099', 'E73130', '2', '', '', '', '2026-12-01'],
+						['172.16.1.061', 'E73130', '3', '', '', '', '2026-12-01'],
+						['172.16.1.028', 'X4300LX', '7', '', '', '', '2026-12-01'],
+					]);
 
 					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
 
 					expect(calledMethods()).toEqual(['sendMessage', 'sendMessage', 'answerCallbackQuery']);
-					expect(sentTexts()[1]).toContain('0');
-					const buttons = bodyOf(1).reply_markup.inline_keyboard.flat();
-					expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Pedir al proveedor', '◀ Menú']);
-				});
-
-				it('the follow-up never offers to consume stock -- that only happens via Stock → Instalar tóner', async () => {
-					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
-					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
-					vi.mocked(countAvailable).mockResolvedValue({ total: 2, hasAnyRecord: true });
-
-					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
-
-					const callbacks = bodyOf(1).reply_markup.inline_keyboard.flat().map((b: { callback_data: string }) => b.callback_data);
-					expect(callbacks).not.toContain(encodeCb(['su', 'negro', '172.16.1.099']));
-					expect(sentTexts()[1]).toContain('Instalar tóner');
+					expect(sentTexts()[1]).toBe('Negro — stock disponible para este equipo: 2\nSugerencia: stock compatible disponible (E73130): 3');
+					expect(bodyOf(1).reply_markup.inline_keyboard.flat()).toEqual([
+						{ text: 'Pedir al proveedor', callback_data: encodeCb(['sp', 'negro', '172.16.1.099']) },
+						{ text: '◀ Menú', callback_data: encodeCb(['m']) },
+					]);
+					expect(findAllStockUnits).toHaveBeenCalledTimes(1);
 					expect(consumeStock).not.toHaveBeenCalled();
 				});
 
-				it('the follow-up mentions the available count', async () => {
+				it('omits the suggestion line when no other printer of the same MODELO has stock', async () => {
 					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
-					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
-					vi.mocked(countAvailable).mockResolvedValue({ total: 2, hasAnyRecord: true });
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('E73130') });
+					vi.mocked(findAllStockUnits).mockResolvedValue([['172.16.1.099', 'E73130', '2', '', '', '', '2026-12-01']]);
 
 					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
 
-					const followUp = sentTexts()[1];
-					expect(followUp).toContain('2');
+					expect(sentTexts()[1]).toBe('Negro — stock disponible para este equipo: 2');
 				});
 
-				it('never sends a follow-up when no value was actually low', async () => {
+				it('says there is no stock for this printer, and still suggests compatible stock when it exists', async () => {
+					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('E73130') });
+					vi.mocked(findAllStockUnits).mockResolvedValue([['172.16.1.061', 'E73130', '1', '', '', '', '2026-12-01']]);
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+					expect(sentTexts()[1]).toBe('Negro — sin stock para este equipo\nSugerencia: stock compatible disponible (E73130): 1');
+				});
+
+				it('with no stock anywhere, the follow-up is a single line with the Pedir al proveedor button', async () => {
+					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('E73130') });
+
+					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+					expect(sentTexts()[1]).toBe('Negro — sin stock para este equipo');
+					expect(bodyOf(1).reply_markup.inline_keyboard.flat().map((b: { text: string }) => b.text)).toEqual(['Pedir al proveedor', '◀ Menú']);
+				});
+
+				it('never sends a follow-up (nor reads stock) when no value was actually low', async () => {
 					vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '80' }));
-					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('HP-2055') });
-					vi.mocked(countAvailable).mockResolvedValue({ total: 5, hasAnyRecord: true });
+					vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRowWithModelo('E73130') });
 
 					await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
 
 					expect(calledMethods()).toEqual(['sendMessage', 'answerCallbackQuery']);
-					expect(countAvailable).not.toHaveBeenCalled();
+					expect(findAllStockUnits).not.toHaveBeenCalled();
 				});
 
 				it('tapping "Pedir al proveedor" creates a tinta report for this printer/model/color and confirms', async () => {

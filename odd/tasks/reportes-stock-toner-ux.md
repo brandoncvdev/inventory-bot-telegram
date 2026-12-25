@@ -21,7 +21,7 @@ shorter low-toner message with compatible-stock hint, and an "Ajustar stock" act
 - T4 — S1 Optional report number at creation + add later — gentle-ai-worker (context backstop) — commit: 407486d; S1 covered; 700 tests pass; verify PASS; native review approved (review-de6952aeb6b6f2db)
 - T5 — S5 Listar reportes: report buttons + card with Agregar # / Editar per rules — gentle-ai-worker — commit: 64209d2 + follow-up fix; verify PASS; 763 tests pass
 - T6 — S6 Editar reporte fields — gentle-ai-worker (same unit as T5) — commit: same as T5
-- T7 — Merge feature branch into main once T5/T6 are done (L2: "esta pendiente el merge a concluir lo pedido") — parent — pending
+- T7 — Merge feature branch into main once T5/T6 are done (L2: "esta pendiente el merge a concluir lo pedido") — parent — merged locally with --no-ff (not pushed, not deployed)
 
 ## Log
 
@@ -62,3 +62,4 @@ shorter low-toner message with compatible-stock hint, and an "Ajustar stock" act
   - Card (ficha): full detail of the report (FECHA, IP, TIPO, COLOR or DESCRIPCION, ESTADO, # de reporte or "(sin número)", FECHA LEVANTAMIENTO/ENTREGA when set, NOTAS when set). Buttons by rule: closed (isReporteClosed: tinta 'entregado', limpieza/correctivo 'cerrado') → no edit buttons, card says `Reporte concluido: no se puede editar.`; open with # → [Editar reporte]; open without # → [Agregar # de reporte] [Editar reporte]. Plus a back-to-list button and Menú. Edit buttons only shown to editar role (same role as Actualizar reporte); every edit callback re-checks role and re-reads the row server-side (open + blank H for Agregar #; open for Editar) before writing.
   - Agregar # de reporte from the card reuses the T4 mechanism (recordNumeroReporte, writes only column H, audit editar/reportes "# de reporte: <n>"), including for tinta at 'pendiente de pedido' (S5 applies to every open report). After that, levantamiento skips the number question (T4 behavior). Never offer a second number.
   - Editar reporte: field picker — tinta: [Color] [Descripción] [Notas]; limpieza/correctivo: [Descripción] [Notas] (descripción = the detalle for correctivo). Color uses color buttons (TONER_COLOR_LABELS respecting printer TIPO if available, else all four); Descripción and Notas use force_reply text then a confirm screen (Confirmar/Cancelar). Writes only that column (COLOR D, DESCRIPCION E, NOTAS J), never ESTADO, dates or H. Audit editar/reportes with detail `<Campo>: <anterior> → <nuevo>`. Refuse (no write) if the report became closed meanwhile: `Ese reporte ya está concluido. No cambié nada.`
+- E6: T5/T6 verify PASS; native review approved (review-e78bc518a670ed18); advisories: row identity by sheet row number only (sheet is append-only), rv callback length with large row numbers.

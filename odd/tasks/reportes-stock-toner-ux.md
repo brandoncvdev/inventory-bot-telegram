@@ -13,8 +13,8 @@ shorter low-toner message with compatible-stock hint, and an "Ajustar stock" act
 ## Tasks
 
 - T1 — S2 Reportes filters — inline — commit: d06065e (S2 covered; 629 tests pass)
-- T2 — S3 Low-toner message + compatible stock — inline — commit: (this commit) S3 covered; 632 tests pass
-- T3 — S4 Ajustar stock button/flow + audit — inline — commit: pending
+- T2 — S3 Low-toner message + compatible stock — inline — commit: 10097eb (S3 covered; 632 tests pass)
+- T3 — S4 Ajustar stock button/flow + audit — gentle-ai-worker (context backstop) — commit: pending
 - T4 — S1 Optional report number at creation + add later — inline — commit: pending
 
 ## Log
@@ -29,3 +29,12 @@ shorter low-toner message with compatible-stock hint, and an "Ajustar stock" act
 - D3 (user choice): Tóner bajo — "Corto + sugerencia compatible".
 - D4 (user choice): Ajustar stock — "Sumar o restar (+2 / -1)" ("Escribís cuánto sumar o restar en vez de la cantidad final, más el motivo").
 - E1: explorer map — filters at src/index.ts:2502-2531 (Pendientes startsWith('pendiente'), Entregados === 'entregado'); low-stock follow-up src/index.ts:1522-1546; stock menu src/index.ts:261-268; report creation src/index.ts:2210-2485.
+- E2 (parent design for T3/S4, technical decisions):
+  - Stock menu (`stockActionMenuKeyboard`, src/index.ts ~261) gets a new "Ajustar stock" button, callback kind `kj`, role `ACTION_ROLE.editar` (same gate as Instalar tóner). Existing buttons/order stay; Ajustar goes after Instalar tóner.
+  - `kj` reuses `handleStockAgregarPrompt` with `stockAccion: 'ajustar'` (widen the `stockAccion` type in src/state.ts to `'instalar' | 'ajustar'`); every role re-check that today reads `flow.stockAccion === 'instalar' ? editar : crear` must treat 'ajustar' as `editar` too (index.ts ~1129, ~1383, prompt).
+  - After the IP resolves, show the color keyboard (`stockAgregarColorKeyboard`, tap kind `kx`) with text `¿Qué tóner ajustas en ${ip}?`.
+  - Tapping `kx:<color>:<ip>` (role editar) stores a fresh flow (kind 'stock', stockAccion 'ajustar', key=ip, new field `stockAjusteColor`) and sends a force_reply prompt: `Ajuste de ${Label} para ${ip} (stock actual: ${n}). Escribe cuánto sumar o restar y el motivo, por ejemplo: -1 conteo físico`.
+  - Reply parsing: `^([+-]?\d+)\s+(.+)$` after trim; delta must be non-zero integer, motivo required (non-empty). Invalid → re-prompt with an error line, flow kept: `Formato inválido. Escribe un número distinto de 0 (con + o -) y el motivo, por ejemplo: -1 conteo físico`. If current + delta < 0 → `No puedes dejar el stock en negativo: hay ${n} de ${Label}.` and keep flow for retry.
+  - Valid → confirm screen (Confirmar `y` / ❌ Cancelar `x`): `Ajustar ${Label} de ${ip}: ${before} → ${after} (${signedDelta}). Motivo: ${motivo}. ¿Confirmas?`; store delta + motivo in the flow.
+  - Confirm `y` (flow.kind 'stock' && stockAccion 'ajustar'), role editar: new `adjustStock` in src/stock.ts re-reads the row and applies delta (upsert like addStock; refuses negatives, returning false), stamps ULTIMA ACTUALIZACION, updates MODELO like addStock. Then `logAction` with action 'editar', domain 'stock', key ip, detail `Ajuste de inventario ${modelo} ${color}: ${before} → ${after} (${signedDelta}). Motivo: ${motivo}` (distinct from Instalar's "Consumida 1 unidad…"). Do NOT widen audit.ts's action union. Reply: `Ajusté ${Label} de ${ip}: ${before} → ${after}.` with menu row. If adjustStock refuses (race) → tell the user nothing changed.
+  - Cancel text for the flow stays as cancelMessageFor('stock').

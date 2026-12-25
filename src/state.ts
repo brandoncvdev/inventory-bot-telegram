@@ -45,8 +45,13 @@ export type TonerStage = 'ip' | 'values';
  * 'numero' is the "Agregar # de reporte" side path (any TIPO): offered on the
  * entrega/inicio/cierre date screen when the report's # REPORTE PROVEEDOR is
  * blank; it captures only the number (force_reply, then Confirmar) and writes
- * only that column via recordNumeroReporte -- no ESTADO/fecha change. */
-export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | 'cierre-observaciones' | 'numero';
+ * only that column via recordNumeroReporte -- no ESTADO/fecha change. It is
+ * also started from the Listar card's "Agregar # de reporte" (kind 'rva').
+ *
+ * 'editar' is the Listar card's "Editar reporte" text path (descripción or
+ * notas, see reporteEditCampo): force_reply, then Confirmar, writing only that
+ * column via updateReporteCampo -- never ESTADO, fechas or the # de reporte. */
+export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | 'cierre-observaciones' | 'numero' | 'editar';
 
 /** Which step of the Reportes "Crear reporte" flow is in progress (kind
  * 'reporteCrear' only): 'ip' resolves the printer (mirrors tonerStage 'ip');
@@ -141,6 +146,10 @@ export interface FlowState {
 	 * 'cierre-observaciones' to the confirm step -- kept separate from
 	 * `value`, which holds the observaciones once that stage is reached. */
 	reporteFechaCierre?: string;
+	/** 'reporte' + stage 'editar' only: which text field is being edited
+	 * (`value` holds the new text once typed). Color is edited by a direct
+	 * button tap (kind 'rvc') instead, so it never needs a flow. */
+	reporteEditCampo?: 'descripcion' | 'notas';
 	/** 'reporteCrear' only: which step of "Crear reporte" is in progress. */
 	reporteCrearStage?: ReporteCrearStage;
 	/** 'reporteCrear' only: which motivo was tapped ('tinta', 'limpieza' or

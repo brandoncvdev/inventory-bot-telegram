@@ -13,6 +13,8 @@ import {
 	recordInicio,
 	recordLevantamiento,
 	recordNumeroReporte,
+	isReporteClosed,
+	updateReporteCampo,
 	type CreateTintaReportEntry,
 } from '../src/reportes';
 
@@ -295,6 +297,18 @@ describe('reportes.ts', () => {
 			expect(found.map((f) => f.row[2])).toEqual(['tinta', 'limpieza', 'correctivo']);
 		});
 
+		it('also excludes a hand-typed concluded ESTADO (" Entregado ", "Cerrado")', async () => {
+			fetchSpy.mockResolvedValue(
+				valuesResponse([
+					HEADER,
+					['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', ' Entregado ', '', 'P1', '', ''],
+					['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF', 'Cerrado', '', '', '', ''],
+				]),
+			);
+
+			expect(await findOpenReportsByIp(TOKEN, SHEET_ID, '172.16.1.028')).toEqual([]);
+		});
+
 		it('returns an empty array when there are no open reports for the IP', async () => {
 			fetchSpy.mockResolvedValue(valuesResponse([HEADER]));
 
@@ -356,6 +370,69 @@ describe('reportes.ts', () => {
 				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
 
 			await expect(recordNumeroReporte(TOKEN, SHEET_ID, 2, 'R-010')).rejects.toThrow();
+		});
+	});
+
+	describe('isReporteClosed', () => {
+		it.each([
+			['tinta', 'entregado', true],
+			['tinta', ' Entregado ', true],
+			['tinta', 'pendiente de pedido', false],
+			['tinta', 'esperando entrega', false],
+			['limpieza', 'cerrado', true],
+			['correctivo', 'Cerrado', true],
+			['correctivo', 'en proceso', false],
+			['limpieza', 'pendiente', false],
+		])('%s / %s -> %s', (tipo, estado, closed) => {
+			expect(isReporteClosed(tipo, estado)).toBe(closed);
+		});
+	});
+
+	describe('updateReporteCampo', () => {
+		const OPEN_TINTA = ['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'pendiente de pedido', '', '', '', ''];
+		const OPEN_CORRECTIVO = ['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF', 'en proceso', '2026-09-02', 'C1', '', 'nota vieja'];
+
+		it.each([
+			['color', OPEN_TINTA, 'azul', "'Reportes'!D2", 'negro'],
+			['descripcion', OPEN_TINTA, 'Tóner azul', "'Reportes'!E2", 'd1'],
+			['descripcion', OPEN_CORRECTIVO, 'Falla fusor', "'Reportes'!E2", 'ADF'],
+			['notas', OPEN_CORRECTIVO, 'nota nueva', "'Reportes'!J2", 'nota vieja'],
+			['notas', OPEN_TINTA, 'llamar a proveedor', "'Reportes'!J2", ''],
+		] as const)('writes only the %s column of an open report and returns the previous value', async (campo, row, value, range, anterior) => {
+			fetchSpy.mockResolvedValueOnce(valuesResponse([HEADER, [...row]])).mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			const result = await updateReporteCampo(TOKEN, SHEET_ID, 2, campo, value);
+
+			expect(result).toEqual({ anterior });
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			const [url, init] = fetchSpy.mock.calls[1];
+			expect(url).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values:batchUpdate`);
+			const body = JSON.parse((init as RequestInit).body as string);
+			expect(body.data).toEqual([{ range, values: [[value]] }]);
+		});
+
+		it.each([
+			['the tinta report is entregado', 'descripcion', ['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'entregado', '2026-09-02', 'P1', '2026-09-03', '']],
+			['the limpieza report is cerrado', 'notas', ['2026-09-01', '172.16.1.028', 'limpieza', '', 'L', 'cerrado', '2026-09-02', '', '2026-09-03', '']],
+			['color is asked for a non-tinta report', 'color', OPEN_CORRECTIVO],
+		] as const)('returns null and writes nothing when %s', async (_label, campo, row) => {
+			fetchSpy.mockResolvedValueOnce(valuesResponse([HEADER, [...row]]));
+
+			expect(await updateReporteCampo(TOKEN, SHEET_ID, 2, campo, 'x')).toBeNull();
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('returns null and writes nothing when the row does not exist', async () => {
+			fetchSpy.mockResolvedValueOnce(valuesResponse([HEADER]));
+
+			expect(await updateReporteCampo(TOKEN, SHEET_ID, 7, 'notas', 'x')).toBeNull();
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('throws when the write fails', async () => {
+			fetchSpy.mockResolvedValueOnce(valuesResponse([HEADER, OPEN_TINTA])).mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
+
+			await expect(updateReporteCampo(TOKEN, SHEET_ID, 2, 'notas', 'x')).rejects.toThrow();
 		});
 	});
 

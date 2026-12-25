@@ -25,12 +25,16 @@ import {
 	createTintaReport,
 	findAllReports,
 	findOpenReportsByIp,
+	getReporteRow,
+	isReporteClosed,
 	recordCierre,
 	recordEntrega,
 	recordInicio,
 	recordLevantamiento,
 	recordNumeroReporte,
+	updateReporteCampo,
 	type FoundReporteRow,
+	type ReporteCampoEditable,
 } from './reportes';
 import {
 	answerCallbackQuery,
@@ -1701,6 +1705,10 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 	const color = flow.reporteColor!;
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 
+	if (flow.reporteStage === 'editar') {
+		return confirmReporteEditar(env, userId, chatId, flow, userLabel);
+	}
+
 	if (flow.reporteStage === 'numero') {
 		// "Agregar # de reporte": only column H, no ESTADO/fecha change.
 		const numeroReporte = flow.value!;
@@ -2836,7 +2844,13 @@ async function buildReportesListarPage(
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	const chronological = await findAllReports(accessToken, env.SHEET_ID);
 	const filtroInfo = REPORTES_FILTROS.find((f) => f.id === filtro)!;
-	const mostRecentFirst = chronological.filter(filtroInfo.matches).reverse();
+	// Each row keeps its real sheet row number (header is row 1, so data starts
+	// at row 2 -- same numbering as reportes.ts's fetchReporteRows) so its card
+	// button can re-read exactly that row.
+	const mostRecentFirst = chronological
+		.map((row, index) => ({ rowNumber: index + 2, row }))
+		.filter(({ row }) => filtroInfo.matches(row))
+		.reverse();
 
 	const totalPages = Math.max(1, Math.ceil(mostRecentFirst.length / PAGE_SIZE));
 	const currentPage = Math.min(Math.max(page, 1), totalPages);
@@ -2844,7 +2858,12 @@ async function buildReportesListarPage(
 	const pageRows = mostRecentFirst.slice(start, start + PAGE_SIZE);
 
 	const header = pageRows.length > 0 ? `${filtroInfo.header} — página ${currentPage} de ${totalPages}` : filtroInfo.empty;
-	const text = [header, ...pageRows.map(reporteLineLabel)].join('\n');
+	const text = [header, ...pageRows.map(({ row }) => reporteLineLabel(row))].join('\n');
+	// One button per listed report (same line as the text), opening its card;
+	// the page+filter ride along so the card's "Volver" returns right here.
+	const reportButtons = pageRows.map(({ rowNumber, row }) => [
+		button(truncateButtonLabel(reporteLineLabel(row)), encodeCb(['rv', String(rowNumber), String(currentPage), filtro])),
+	]);
 
 	const pageCb = (n: number) => encodeCb(['rp', String(n), filtro]);
 	const navRow = [];
@@ -2853,7 +2872,253 @@ async function buildReportesListarPage(
 	if (currentPage < totalPages) navRow.push(button('▶', pageCb(currentPage + 1)));
 	if (currentPage < totalPages - 1) navRow.push(button('⏭', pageCb(totalPages)));
 
-	return { text, markup: keyboard([...(navRow.length > 0 ? [navRow] : []), ...reportesFiltroRows(filtro), menuButtonRow()]) };
+	return {
+		text,
+		markup: keyboard([...reportButtons, ...(navRow.length > 0 ? [navRow] : []), ...reportesFiltroRows(filtro), menuButtonRow()]),
+	};
+}
+
+const REPORTE_BUTTON_LABEL_MAX = 60;
+
+/** Keeps a listed report's button readable on a phone: long lines (a long
+ * correctivo detalle, say) are cut with an ellipsis -- the listing text above
+ * still shows the whole line. */
+function truncateButtonLabel(label: string): string {
+	return label.length <= REPORTE_BUTTON_LABEL_MAX ? label : `${label.slice(0, REPORTE_BUTTON_LABEL_MAX - 1)}…`;
+}
+
+const REPORTE_CONCLUIDO_CARD = 'Reporte concluido: no se puede editar.';
+const REPORTE_CONCLUIDO_REFUSAL = 'Ese reporte ya está concluido. No cambié nada.';
+const REPORTE_NOT_FOUND = 'No encontré ese reporte.';
+
+function isTintaRow(row: string[]): boolean {
+	return (row[2] ?? '').trim().toLowerCase() === 'tinta';
+}
+
+/** The card (ficha) for one report, opened from Listar (kind 'rv'). Edit
+ * buttons follow S5: concluded -> none (and the card says so); open with a #
+ * de reporte -> only Editar; open without one -> Agregar # + Editar. They are
+ * only shown to the editar role; every edit callback re-checks role and
+ * re-reads the row anyway. FECHA LEVANTAMIENTO / FECHA ENTREGA mean fecha de
+ * inicio / cierre for limpieza/correctivo (see reportes.ts's COL comment). */
+function buildReporteCard(
+	report: FoundReporteRow,
+	canEdit: boolean,
+	page: string,
+	filtro: ReportesFiltro,
+): { text: string; markup: InlineKeyboardMarkup } {
+	const [fecha, ip, tipo, color, descripcion, estado, fechaG, numeroReporte, fechaI, notas] = report.row;
+	const isTinta = isTintaRow(report.row);
+	const numero = (numeroReporte ?? '').trim();
+	const closed = isReporteClosed(tipo, estado);
+
+	const lines = ['Ficha del reporte', `Fecha: ${fecha ?? ''}`, `IP: ${ip ?? ''}`, `Tipo: ${tipo ?? ''}`];
+	if (isTinta) lines.push(`Color: ${color ?? ''}`);
+	lines.push(`Descripción: ${descripcion ?? ''}`, `Estado: ${estado ?? ''}`, `# de reporte: ${numero || REPORTE_SIN_NUMERO}`);
+	if ((fechaG ?? '').trim()) lines.push(`${isTinta ? 'Fecha levantamiento' : 'Fecha de inicio'}: ${fechaG}`);
+	if ((fechaI ?? '').trim()) lines.push(`${isTinta ? 'Fecha entrega' : 'Fecha de cierre'}: ${fechaI}`);
+	if ((notas ?? '').trim()) lines.push(`Notas: ${notas}`);
+	if (closed) lines.push(REPORTE_CONCLUIDO_CARD);
+
+	const rows: InlineKeyboardButton[][] = [];
+	if (canEdit && !closed) {
+		const row = String(report.rowNumber);
+		const editRow = [button('Editar reporte', encodeCb(['rve', row]))];
+		rows.push(numero ? editRow : [button('Agregar # de reporte', encodeCb(['rva', row])), ...editRow]);
+	}
+	rows.push([button('◀ Volver a la lista', encodeCb(['rp', page, filtro]))], menuButtonRow());
+	return { text: lines.join('\n'), markup: keyboard(rows) };
+}
+
+/** Kind 'rv': open a listed report's card in place (editMessageText). */
+async function handleReporteCardTap(env: Env, callbackQuery: any, role: Role, rowNumber: number, page: string, filtro: ReportesFiltro): Promise<Alert> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const report = await getReporteRow(accessToken, env.SHEET_ID, rowNumber);
+	if (!report) return { text: REPORTE_NOT_FOUND, show_alert: true };
+	const { text, markup } = buildReporteCard(report, hasRole(role, ACTION_ROLE.editar), page, filtro);
+	await editMessageText(env.TELEGRAM_BOT_TOKEN, callbackQuery.message.chat.id, callbackQuery.message.message_id, text, {
+		reply_markup: markup,
+	});
+	return undefined;
+}
+
+/** Re-reads the card's report fresh (never trusting the card's snapshot) and
+ * refuses -- telling the user, writing nothing -- if it's gone or concluded.
+ * Returns the open report, or undefined when the caller must stop. */
+async function readOpenReporteForEdit(env: Env, chatId: number, rowNumber: number): Promise<FoundReporteRow | undefined> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const report = await getReporteRow(accessToken, env.SHEET_ID, rowNumber);
+	if (!report) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_NOT_FOUND, { reply_markup: keyboard([menuButtonRow()]) });
+		return undefined;
+	}
+	if (isReporteClosed(report.row[2], report.row[5])) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CONCLUIDO_REFUSAL, { reply_markup: keyboard([menuButtonRow()]) });
+		return undefined;
+	}
+	return report;
+}
+
+/** A 'reporte'-kind flow bound to one report row, for the card's edit paths. */
+function cardReporteFlow(chatId: number, report: FoundReporteRow, overrides: Partial<FlowState>): FlowState {
+	const now = Date.now();
+	return {
+		v: 1,
+		kind: 'reporte',
+		domain: 'impresora',
+		key: report.row[1] ?? '',
+		reporteRowNumber: report.rowNumber,
+		reporteColor: report.row[3] ?? '',
+		chatId,
+		promptMessageId: 0,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+		...overrides,
+	};
+}
+
+/** Kind 'rva': the card's "Agregar # de reporte" -- any open report (tinta at
+ * 'pendiente de pedido' included) whose # is still blank. Reuses the T4
+ * 'numero' path (force_reply -> Confirmar -> recordNumeroReporte, which
+ * re-checks open + blank H at write time). Never offers a second number. */
+async function handleReporteCardAgregarNumeroTap(env: Env, callbackQuery: any, rowNumber: number): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const report = await readOpenReporteForEdit(env, chatId, rowNumber);
+	if (!report) return;
+	if ((report.row[7] ?? '').trim()) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Ese reporte ya tiene # de reporte.', { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+	await startReporteAgregarNumero(env, userId, chatId, cardReporteFlow(chatId, report, {}));
+}
+
+const REPORTE_CAMPOS: Record<ReporteCampoEditable, { cb: string; label: string; articulo: string }> = {
+	color: { cb: 'c', label: 'Color', articulo: 'el color' },
+	descripcion: { cb: 'd', label: 'Descripción', articulo: 'la descripción' },
+	notas: { cb: 'n', label: 'Notas', articulo: 'las notas' },
+};
+
+const REPORTE_TEXT_CAMPOS: Record<'descripcion' | 'notas', { actual: string; prompt: string; empty: string }> = {
+	descripcion: { actual: 'Descripción actual', prompt: 'Escribe la nueva descripción:', empty: 'Escribe la nueva descripción.' },
+	notas: { actual: 'Notas actuales', prompt: 'Escribe las nuevas notas:', empty: 'Escribe las nuevas notas.' },
+};
+
+function parseReporteCampo(raw: string | undefined): ReporteCampoEditable | undefined {
+	return (Object.keys(REPORTE_CAMPOS) as ReporteCampoEditable[]).find((campo) => REPORTE_CAMPOS[campo].cb === raw);
+}
+
+/** Kind 'rve': the card's "Editar reporte" field picker -- Color only for tinta. */
+async function handleReporteCardEditarTap(env: Env, callbackQuery: any, rowNumber: number): Promise<void> {
+	const chatId = callbackQuery.message.chat.id;
+	const report = await readOpenReporteForEdit(env, chatId, rowNumber);
+	if (!report) return;
+	const campos: ReporteCampoEditable[] = isTintaRow(report.row) ? ['color', 'descripcion', 'notas'] : ['descripcion', 'notas'];
+	const row = String(report.rowNumber);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué quieres editar del reporte de ${report.row[1]}?`, {
+		reply_markup: keyboard([campos.map((campo) => button(REPORTE_CAMPOS[campo].label, encodeCb(['rvf', row, REPORTE_CAMPOS[campo].cb]))), menuButtonRow()]),
+	});
+}
+
+/** Kind 'rvf': a field was picked. Color -> color buttons (kind 'rvc', filtered
+ * by the printer's TIPO when it's known to be B/N); Descripción/Notas ->
+ * force_reply, then a Confirmar/Cancelar summary (stage 'editar'). */
+async function handleReporteCardCampoTap(env: Env, callbackQuery: any, rowNumber: number, campo: ReporteCampoEditable): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const report = await readOpenReporteForEdit(env, chatId, rowNumber);
+	if (!report) return undefined;
+	const ip = report.row[1] ?? '';
+
+	if (campo === 'color') {
+		if (!isTintaRow(report.row)) return { text: 'Ese campo no aplica a este reporte.', show_alert: true };
+		const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+		const printer = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+		const tipoIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
+		const isBn = (printer?.row[tipoIndex] ?? '').trim().toUpperCase() === 'B/N';
+		const colors = isBn ? TONER_COLOR_LABELS.filter((c) => c.id === 'negro') : TONER_COLOR_LABELS;
+		const rows = colors.map(({ id, label }) => [button(label, encodeCb(['rvc', String(report.rowNumber), id]))]);
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			`Color actual: ${report.row[3] || '(vacío)'}. Elige el nuevo color del reporte de ${ip}:`,
+			{ reply_markup: keyboard([...rows, menuButtonRow()]) },
+		);
+		return undefined;
+	}
+
+	const textCampo = REPORTE_TEXT_CAMPOS[campo];
+	const actual = (campo === 'descripcion' ? report.row[4] : report.row[9]) ?? '';
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${textCampo.actual}: ${actual || '(vacío)'}\n${textCampo.prompt}`, {
+		reply_markup: { force_reply: true },
+	});
+	await putFlow(
+		env.FLOW_KV,
+		userId,
+		cardReporteFlow(chatId, report, {
+			reporteStage: 'editar',
+			reporteEditCampo: campo,
+			promptMessageId: await extractSentMessageId(promptResponse),
+		}),
+	);
+	return undefined;
+}
+
+/** Shared tail of every "Editar reporte" write: updateReporteCampo writes only
+ * that column after re-checking the row is still open; then audit + reply. */
+async function applyReporteCampoEdit(
+	env: Env,
+	userId: string,
+	userLabel: string,
+	chatId: number,
+	rowNumber: number,
+	ip: string,
+	campo: ReporteCampoEditable,
+	nuevo: string,
+): Promise<void> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const result = await updateReporteCampo(accessToken, env.SHEET_ID, rowNumber, campo, nuevo);
+	if (!result) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CONCLUIDO_REFUSAL, { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+	const anterior = result.anterior || '(vacío)';
+	const { label, articulo } = REPORTE_CAMPOS[campo];
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'editar',
+		domain: 'reportes',
+		key: ip,
+		detail: `${label}: ${anterior} → ${nuevo}`,
+	});
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Actualicé ${articulo} del reporte de ${ip}: ${anterior} → ${nuevo}.`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
+}
+
+/** Kind 'rvc': a color tap writes COLOR right away (no Confirmar -- the tap
+ * itself is the choice, same as Crear's color pick), after a fresh re-read. */
+async function handleReporteCardColorTap(env: Env, callbackQuery: any, rowNumber: number, colorId: string): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	if (!TONER_COLOR_LABELS.some((c) => c.id === colorId)) return { text: 'Acción no reconocida.', show_alert: true };
+	const report = await readOpenReporteForEdit(env, chatId, rowNumber);
+	if (!report) return undefined;
+	if (!isTintaRow(report.row)) return { text: 'Ese campo no aplica a este reporte.', show_alert: true };
+	if ((report.row[3] ?? '').trim() === colorId) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `El color ya es ${colorId}. No cambié nada.`, { reply_markup: keyboard([menuButtonRow()]) });
+		return undefined;
+	}
+	await applyReporteCampoEdit(env, userId, userLabelFor(callbackQuery.from), chatId, report.rowNumber, report.row[1] ?? '', 'color', colorId);
+	return undefined;
+}
+
+/** Confirmar on a Descripción/Notas edit (flow stage 'editar'). */
+async function confirmReporteEditar(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
+	await clearFlow(env.FLOW_KV, userId);
+	await applyReporteCampoEdit(env, userId, userLabel, chatId, flow.reporteRowNumber!, flow.key, flow.reporteEditCampo!, flow.value!);
+	return undefined;
 }
 
 async function handleReportesListar(env: Env, chatId: number, role: Role): Promise<void> {
@@ -3008,6 +3273,13 @@ async function handleReporteAgregarNumeroTap(env: Env, callbackQuery: any): Prom
 		return { text: EDIT_EXPIRED, show_alert: true };
 	}
 
+	await startReporteAgregarNumero(env, userId, chatId, flow);
+	return undefined;
+}
+
+/** Asks the # de reporte (force_reply) and stores `flow` at stage 'numero' --
+ * shared by Actualizar's 'ra' and the Listar card's 'rva'. */
+async function startReporteAgregarNumero(env: Env, userId: string, chatId: number, flow: FlowState): Promise<void> {
 	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_AGREGAR_NUMERO_PROMPT, {
 		reply_markup: { force_reply: true },
 	});
@@ -3017,7 +3289,6 @@ async function handleReporteAgregarNumeroTap(env: Env, callbackQuery: any): Prom
 		value: undefined,
 		promptMessageId: await extractSentMessageId(promptResponse),
 	});
-	return undefined;
 }
 
 /** Tapping "Usar hoy" on reporteFechaKeyboard -- feeds today's date through
@@ -3112,6 +3383,19 @@ async function handleReportesActualizarReply(env: Env, userId: string, chatId: n
 
 async function handleReporteValueReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
 	const value = text.trim();
+
+	if (flow.reporteStage === 'editar') {
+		const campo = flow.reporteEditCampo!;
+		if (!value) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_TEXT_CAMPOS[campo].empty);
+			return;
+		}
+		await putFlow(env.FLOW_KV, userId, { ...flow, value });
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Cambiar ${REPORTE_CAMPOS[campo].articulo} del reporte de ${flow.key} a "${value}"?`, {
+			reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+		});
+		return;
+	}
 
 	if (flow.reporteStage === 'levantamiento') {
 		if (!value) {
@@ -3465,6 +3749,34 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 		} else if (kind === 'ra') {
 			// "Agregar # de reporte": same role as the rest of Actualizar reporte.
 			alert = hasRole(role, ACTION_ROLE.editar) ? await handleReporteAgregarNumeroTap(env, callbackQuery) : insufficientRoleAlert();
+		} else if (kind === 'rv' && letter) {
+			// Listar → tap a report: its card. 'letter' carries the sheet row,
+			// rest[0]/rest[1] the listing's page/filter for "Volver a la lista".
+			alert = hasRole(role, ACTION_ROLE.listar)
+				? await handleReporteCardTap(env, callbackQuery, role, Number(letter), rest[0] || '1', parseReportesFiltro(rest[1]))
+				: insufficientRoleAlert();
+		} else if (kind === 'rva' && letter) {
+			// Card edit callbacks: same role as Actualizar reporte, re-checked here
+			// (a viewer never sees them, but could forge one).
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReporteCardAgregarNumeroTap(env, callbackQuery, Number(letter));
+			}
+		} else if (kind === 'rve' && letter) {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReporteCardEditarTap(env, callbackQuery, Number(letter));
+			}
+		} else if (kind === 'rvf' && letter && parseReporteCampo(rest[0])) {
+			alert = hasRole(role, ACTION_ROLE.editar)
+				? await handleReporteCardCampoTap(env, callbackQuery, Number(letter), parseReporteCampo(rest[0])!)
+				: insufficientRoleAlert();
+		} else if (kind === 'rvc' && letter && rest[0]) {
+			alert = hasRole(role, ACTION_ROLE.editar)
+				? await handleReporteCardColorTap(env, callbackQuery, Number(letter), rest[0])
+				: insufficientRoleAlert();
 		} else if (kind === 'rco') {
 			// "Omitir" on Crear reporte's optional # de reporte: same role as the Crear flow.
 			alert = hasRole(role, ACTION_ROLE.crear) ? await handleReportesCrearOmitirTap(env, callbackQuery) : insufficientRoleAlert();

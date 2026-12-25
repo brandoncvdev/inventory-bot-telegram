@@ -32,6 +32,8 @@ const REPORTES_RANGE = `${quoteSheetName(REPORTES_SHEET_TITLE)}!A:J`;
  * at the end of creation (see createLimpiezaReport/createCorrectivoReport) -- an
  * odd header name for that case, but it's the only unused column left. */
 const COL = {
+	COLOR: 'D',
+	DESCRIPCION: 'E',
 	ESTADO: 'F',
 	FECHA_LEVANTAMIENTO: 'G',
 	NUMERO_REPORTE: 'H',
@@ -268,9 +270,13 @@ export async function findOpenTintaReportsByIp(accessToken: string, sheetId: str
 
 /** TIPO-aware "is this report closed?" check: tinta's terminal ESTADO is
  * 'entregado', limpieza/correctivo's is 'cerrado' -- two different ESTADO
- * vocabularies (TintaEstado vs VisitaEstado) sharing one ESTADO column. */
-function isReporteClosed(tipo: string, estado: string): boolean {
-	return tipo === 'tinta' ? estado === 'entregado' : estado === 'cerrado';
+ * vocabularies (TintaEstado vs VisitaEstado) sharing one ESTADO column.
+ * Trimmed and case-insensitive, since the sheet is also edited by hand (a
+ * typed "Entregado " is just as concluded -- same tolerance as Listar's filters). */
+export function isReporteClosed(tipo: string | undefined, estado: string | undefined): boolean {
+	const t = (tipo ?? '').trim().toLowerCase();
+	const e = (estado ?? '').trim().toLowerCase();
+	return t === 'tinta' ? e === 'entregado' : e === 'cerrado';
 }
 
 /**
@@ -334,6 +340,42 @@ export async function recordNumeroReporte(accessToken: string, sheetId: string, 
 
 	await writeReporteCells(accessToken, sheetId, rowNumber, [{ column: COL.NUMERO_REPORTE, value: numeroReporte }]);
 	return true;
+}
+
+/** Fields "Editar reporte" may change -- never ESTADO, any fecha or the # de reporte. */
+export type ReporteCampoEditable = 'color' | 'descripcion' | 'notas';
+
+const CAMPO_COLUMN: Record<ReporteCampoEditable, { column: string; index: number }> = {
+	color: { column: COL.COLOR, index: 3 },
+	descripcion: { column: COL.DESCRIPCION, index: 4 },
+	notas: { column: COL.NOTAS, index: 9 },
+};
+
+/**
+ * "Editar reporte": writes ONLY the given field's column (COLOR D, DESCRIPCION E
+ * or NOTAS J). Re-reads the row first and refuses (returns null, writes nothing)
+ * unless it exists and is still open (isReporteClosed false); COLOR is also
+ * refused for non-tinta reports (a tinta-only concept). Returns the value it
+ * replaced, for the caller's audit line.
+ */
+export async function updateReporteCampo(
+	accessToken: string,
+	sheetId: string,
+	rowNumber: number,
+	campo: ReporteCampoEditable,
+	value: string,
+): Promise<{ anterior: string } | null> {
+	const rows = await fetchReporteRows(accessToken, sheetId);
+	const found = rows.find((r) => r.rowNumber === rowNumber);
+	if (!found) return null;
+	const tipo = found.row[2];
+	if (isReporteClosed(tipo, found.row[5])) return null;
+	if (campo === 'color' && (tipo ?? '').trim().toLowerCase() !== 'tinta') return null;
+
+	const { column, index } = CAMPO_COLUMN[campo];
+	const anterior = found.row[index] ?? '';
+	await writeReporteCells(accessToken, sheetId, rowNumber, [{ column, value }]);
+	return { anterior };
 }
 
 /**

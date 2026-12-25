@@ -73,6 +73,10 @@ export interface CreateTintaReportEntry {
 	modelo: string;
 	color: string;
 	descripcion: string;
+	/** Optional # de reporte captured at creation (Reportes → Crear → Tinta); written
+	 * into # REPORTE PROVEEDOR. Never changes ESTADO -- the report still starts at
+	 * 'pendiente de pedido'. Absent/blank leaves the column empty, as before. */
+	numeroReporte?: string;
 }
 
 export interface FoundReporteRow {
@@ -170,7 +174,18 @@ async function appendReporteRow(accessToken: string, sheetId: string, row: strin
  */
 export async function createTintaReport(accessToken: string, sheetId: string, entry: CreateTintaReportEntry): Promise<FoundReporteRow> {
 	const descripcion = `${entry.descripcion} (Modelo: ${entry.modelo})`;
-	const row = [todayInMexicoCity(), entry.ip, 'tinta', entry.color, descripcion, 'pendiente de pedido', '', '', '', ''];
+	const row = [
+		todayInMexicoCity(),
+		entry.ip,
+		'tinta',
+		entry.color,
+		descripcion,
+		'pendiente de pedido',
+		'',
+		entry.numeroReporte ?? '',
+		'',
+		'',
+	];
 	return appendReporteRow(accessToken, sheetId, row);
 }
 
@@ -179,7 +194,8 @@ export interface CreateLimpiezaReportEntry {
 	/** The # de reporte, typed by hand at the end of creation (there's no external
 	 * system generating it) -- written into # REPORTE PROVEEDOR (see COL's doc
 	 * comment on why that reused, oddly-named-for-this-case column is the only
-	 * unused one left). */
+	 * unused one left). Optional at creation: '' (the user tapped Omitir) leaves
+	 * the column blank so it can be added later (recordNumeroReporte). */
 	numeroReporte: string;
 }
 
@@ -299,6 +315,25 @@ async function writeReporteCells(
 		body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data }),
 	});
 	if (!res.ok) throw new Error(`Failed to update Reportes row ${rowNumber}: ${await res.text()}`);
+}
+
+/**
+ * Adds the # de reporte later, to a report created without one: writes ONLY
+ * # REPORTE PROVEEDOR (column H) -- never ESTADO or any fecha. Re-reads the row
+ * first and refuses (returns false, writes nothing) unless it exists, is still
+ * open (isReporteClosed false) and its column H is still blank, so a number
+ * added meanwhile is never overwritten. Same "refuse rather than throw" shape as
+ * stock.ts's adjustStock, so the caller can tell the user nothing changed.
+ */
+export async function recordNumeroReporte(accessToken: string, sheetId: string, rowNumber: number, numeroReporte: string): Promise<boolean> {
+	const rows = await fetchReporteRows(accessToken, sheetId);
+	const found = rows.find((r) => r.rowNumber === rowNumber);
+	if (!found) return false;
+	const [, , tipo, , , estado, , currentNumero] = found.row;
+	if (isReporteClosed(tipo, estado) || (currentNumero ?? '').trim() !== '') return false;
+
+	await writeReporteCells(accessToken, sheetId, rowNumber, [{ column: COL.NUMERO_REPORTE, value: numeroReporte }]);
+	return true;
 }
 
 /**

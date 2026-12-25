@@ -12,6 +12,7 @@ import {
 	recordEntrega,
 	recordInicio,
 	recordLevantamiento,
+	recordNumeroReporte,
 	type CreateTintaReportEntry,
 } from '../src/reportes';
 
@@ -140,6 +141,20 @@ describe('reportes.ts', () => {
 			// of being silently dropped.
 			expect(descripcion).toContain('Tóner negro bajo (15%)');
 			expect(descripcion).toContain('HP-2055');
+		});
+
+		it('writes an optional numeroReporte into # REPORTE PROVEEDOR while ESTADO stays "pendiente de pedido"', async () => {
+			fetchSpy.mockResolvedValueOnce(metadataWith(['Reportes'])).mockResolvedValueOnce(appendResponse("'Reportes'!A2:J2"));
+
+			await createTintaReport(TOKEN, SHEET_ID, { ...BASE_ENTRY, numeroReporte: 'PROV-7' });
+
+			const body = JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string);
+			const [, , tipo, , , estado, fechaLevantamiento, numeroReporte, fechaEntrega] = body.values[0];
+			expect(tipo).toBe('tinta');
+			expect(estado).toBe('pendiente de pedido');
+			expect(fechaLevantamiento).toBe('');
+			expect(numeroReporte).toBe('PROV-7');
+			expect(fechaEntrega).toBe('');
 		});
 
 		it('returns the created row identity, parsed from the append response updatedRange', async () => {
@@ -284,6 +299,63 @@ describe('reportes.ts', () => {
 			fetchSpy.mockResolvedValue(valuesResponse([HEADER]));
 
 			expect(await findOpenReportsByIp(TOKEN, SHEET_ID, '172.16.1.028')).toEqual([]);
+		});
+	});
+
+	describe('recordNumeroReporte', () => {
+		it('writes only # REPORTE PROVEEDOR (column H) on an open report whose H is blank, and returns true', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(
+					valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'limpieza', '', 'Limpieza G. y Mantenimiento', 'pendiente', '', '', '', '']]),
+				)
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			const written = await recordNumeroReporte(TOKEN, SHEET_ID, 2, 'R-010');
+
+			expect(written).toBe(true);
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			const [url, init] = fetchSpy.mock.calls[1];
+			expect(url).toBe(`https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values:batchUpdate`);
+			const body = JSON.parse((init as RequestInit).body as string);
+			expect(body.data).toEqual([{ range: "'Reportes'!H2", values: [['R-010']] }]);
+		});
+
+		it('also works for an open tinta report (ESTADO untouched)', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(
+					valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'esperando entrega', '2026-09-02', '', '', '']]),
+				)
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			expect(await recordNumeroReporte(TOKEN, SHEET_ID, 2, 'PROV-3')).toBe(true);
+			const body = JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string);
+			expect(body.data).toEqual([{ range: "'Reportes'!H2", values: [['PROV-3']] }]);
+		});
+
+		it.each([
+			['H already has a number', ['2026-09-01', '172.16.1.028', 'limpieza', '', 'L', 'pendiente', '', 'R-001', '', '']],
+			['the limpieza report is cerrado', ['2026-09-01', '172.16.1.028', 'limpieza', '', 'L', 'cerrado', '2026-09-02', '', '2026-09-03', '']],
+			['the tinta report is entregado', ['2026-09-01', '172.16.1.028', 'tinta', 'negro', 'd1', 'entregado', '2026-09-02', '', '2026-09-03', '']],
+		])('returns false and writes nothing when %s', async (_label, row) => {
+			fetchSpy.mockResolvedValueOnce(valuesResponse([HEADER, row]));
+
+			expect(await recordNumeroReporte(TOKEN, SHEET_ID, 2, 'R-010')).toBe(false);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('returns false and writes nothing when the row does not exist', async () => {
+			fetchSpy.mockResolvedValueOnce(valuesResponse([HEADER]));
+
+			expect(await recordNumeroReporte(TOKEN, SHEET_ID, 5, 'R-010')).toBe(false);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		});
+
+		it('throws when the write fails', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(valuesResponse([HEADER, ['2026-09-01', '172.16.1.028', 'correctivo', '', 'ADF', 'en proceso', '', '', '', '']]))
+				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
+
+			await expect(recordNumeroReporte(TOKEN, SHEET_ID, 2, 'R-010')).rejects.toThrow();
 		});
 	});
 

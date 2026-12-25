@@ -40,8 +40,13 @@ export type TonerStage = 'ip' | 'values';
  * now the exception, not the default, per live-testing feedback. Tapping
  * "Usar hoy" feeds today's date through the exact same validation+summary
  * code as a manually-typed one; only "Escribir otra fecha" sends a
- * force_reply. */
-export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | 'cierre-observaciones';
+ * force_reply.
+ *
+ * 'numero' is the "Agregar # de reporte" side path (any TIPO): offered on the
+ * entrega/inicio/cierre date screen when the report's # REPORTE PROVEEDOR is
+ * blank; it captures only the number (force_reply, then Confirmar) and writes
+ * only that column via recordNumeroReporte -- no ESTADO/fecha change. */
+export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | 'cierre-observaciones' | 'numero';
 
 /** Which step of the Reportes "Crear reporte" flow is in progress (kind
  * 'reporteCrear' only): 'ip' resolves the printer (mirrors tonerStage 'ip');
@@ -50,7 +55,10 @@ export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | '
  * or starts 'detalle' first (correctivo's free-text detail, e.g. "ADF
  * presenta fallas") before falling through to 'numero' too. Both motivos
  * converge on 'numero' -- the # de reporte (typed by hand) is always the
- * last thing asked, right before the Confirmar/Cancelar summary. */
+ * last thing asked, right before the Confirmar/Cancelar summary. It is
+ * optional: an "Omitir" button (kind 'rco') continues with a blank number.
+ * Tinta also reaches 'numero' (after its color tap), but a typed number or
+ * Omitir creates the tinta report right away -- no Confirmar step. */
 export type ReporteCrearStage = 'ip' | 'detalle' | 'numero';
 
 /** Which step of the Equipos "Crear" flow is in progress (kind 'equipoCrear'
@@ -91,7 +99,9 @@ export interface FlowState {
 	 * 'reporte' (stage 'cierre-observaciones' only): the observaciones text,
 	 * or '' if the user opted out (typed "-") -- the fecha de cierre itself
 	 * lives in reporteFechaCierre, decided one stage earlier.
-	 * 'reporteCrear' (stage 'numero' only): the # de reporte, typed by hand.
+	 * 'reporteCrear' (stage 'numero' only): the # de reporte, typed by hand,
+	 * or '' when the user tapped Omitir (limpieza/correctivo; tinta never sets it).
+	 * 'reporte' (stage 'numero' only): the # de reporte being added later.
 	 * (correctivo's detalle, captured one stage earlier, lives in
 	 * reporteCrearDetalle instead -- see its own doc comment for why.)
 	 * 'equipoCrear' (stage 'ip' only): the IP tapped in the picker, unset until
@@ -133,11 +143,14 @@ export interface FlowState {
 	reporteFechaCierre?: string;
 	/** 'reporteCrear' only: which step of "Crear reporte" is in progress. */
 	reporteCrearStage?: ReporteCrearStage;
-	/** 'reporteCrear' only: which motivo was tapped ('limpieza' or
+	/** 'reporteCrear' only: which motivo was tapped ('tinta', 'limpieza' or
 	 * 'correctivo'), carried forward from the motivo-pick step so the later
 	 * 'numero' stage and the confirm step know which create* function to call
 	 * and how to word the summary. */
-	reporteCrearMotivo?: 'limpieza' | 'correctivo';
+	reporteCrearMotivo?: 'tinta' | 'limpieza' | 'correctivo';
+	/** 'reporteCrear' + motivo 'tinta' only: the cartridge color tapped (rck),
+	 * carried to the optional 'numero' step that then creates the report. */
+	reporteCrearColor?: string;
 	/** 'reporteCrear' only, correctivo motivo: the free-text detalle, captured
 	 * at stage 'detalle' and carried forward through stage 'numero' -- kept in
 	 * its own field (rather than in `value`) since 'numero' needs to overwrite

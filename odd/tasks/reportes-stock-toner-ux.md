@@ -15,7 +15,7 @@ shorter low-toner message with compatible-stock hint, and an "Ajustar stock" act
 - T1 — S2 Reportes filters — inline — commit: d06065e (S2 covered; 629 tests pass)
 - T2 — S3 Low-toner message + compatible stock — inline — commit: 10097eb (S3 covered; 632 tests pass)
 - T3 — S4 Ajustar stock button/flow + audit — gentle-ai-worker (context backstop) — commit: 328f1b5 + hardening follow-up; S4 covered; verify PASS; native review approved (review-d5e50a195557ca01)
-- T4 — S1 Optional report number at creation + add later — gentle-ai-worker (context backstop) — commit: pending
+- T4 — S1 Optional report number at creation + add later — gentle-ai-worker (context backstop) — commit: see "feat(reportes): optional report number"; S1 covered; 700 tests pass
 
 ## Log
 

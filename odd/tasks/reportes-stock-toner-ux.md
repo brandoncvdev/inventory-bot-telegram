@@ -15,7 +15,7 @@ shorter low-toner message with compatible-stock hint, and an "Ajustar stock" act
 - T1 — S2 Reportes filters — inline — commit: d06065e (S2 covered; 629 tests pass)
 - T2 — S3 Low-toner message + compatible stock — inline — commit: 10097eb (S3 covered; 632 tests pass)
 - T3 — S4 Ajustar stock button/flow + audit — gentle-ai-worker (context backstop) — commit: 328f1b5 + hardening follow-up; S4 covered; verify PASS; native review approved (review-d5e50a195557ca01)
-- T4 — S1 Optional report number at creation + add later — inline — commit: pending
+- T4 — S1 Optional report number at creation + add later — gentle-ai-worker (context backstop) — commit: pending
 
 ## Log
 
@@ -38,3 +38,9 @@ shorter low-toner message with compatible-stock hint, and an "Ajustar stock" act
   - Valid → confirm screen (Confirmar `y` / ❌ Cancelar `x`): `Ajustar ${Label} de ${ip}: ${before} → ${after} (${signedDelta}). Motivo: ${motivo}. ¿Confirmas?`; store delta + motivo in the flow.
   - Confirm `y` (flow.kind 'stock' && stockAccion 'ajustar'), role editar: new `adjustStock` in src/stock.ts re-reads the row and applies delta (upsert like addStock; refuses negatives, returning false), stamps ULTIMA ACTUALIZACION, updates MODELO like addStock. Then `logAction` with action 'editar', domain 'stock', key ip, detail `Ajuste de inventario ${modelo} ${color}: ${before} → ${after} (${signedDelta}). Motivo: ${motivo}` (distinct from Instalar's "Consumida 1 unidad…"). Do NOT widen audit.ts's action union. Reply: `Ajusté ${Label} de ${ip}: ${before} → ${after}.` with menu row. If adjustStock refuses (race) → tell the user nothing changed.
   - Cancel text for the flow stays as cancelMessageFor('stock').
+- E3 (parent design for T4/S1, technical decisions):
+  - Limpieza/correctivo creation: the existing numero step (`beginReportesCrearNumero`, prompt "Escribe el # de reporte:") becomes optional: prompt text `Escribe el # de reporte (opcional):` plus an inline "Omitir" button (new callback kind, e.g. `rco`, role crear, only valid while the reporteCrear flow is at stage 'numero'). Typing a number keeps today's behavior; Omitir continues to the same confirm screen with a blank number, shown as `# de reporte: (sin número)` (or omitted, matching the existing confirm layout), and creates the row with column H blank. Empty text is still rejected as today (the user taps Omitir instead).
+  - Tinta creation (Reportes → Crear → Tinta → color tap `rck`): instead of creating immediately, the color tap stores the reporteCrear flow (motivo tinta + color) and sends the same optional numero prompt with Omitir. A typed number or Omitir then creates the tinta report exactly as today (no extra confirm screen, keeping tinta's one-tap shape), writing the number to column H when given. ESTADO stays `pendiente de pedido` either way (D1). `createTintaReport` gains an optional `numeroReporte`.
+  - "Pedir al proveedor" (`sp`, from a low-toner follow-up) is unchanged: no number asked.
+  - Adding the number later: "Actualizar reporte" offers an extra action `Agregar # de reporte` for any report that is not closed (`isReporteClosed` false) and whose column H is blank. It asks for the number (force_reply), confirms, writes only column H (no ESTADO/fecha change) and logs audit action 'editar', domain 'reporte' (match the existing reporte audit domain), detail `# de reporte: <n>`.
+  - Tinta levantamiento when column H already has a number: skip the "# de reporte del proveedor" question and go straight to the levantamiento confirm using the existing number; when blank, behave exactly as today.

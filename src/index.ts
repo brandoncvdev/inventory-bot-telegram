@@ -17,7 +17,7 @@ import { EQUIPO_AREAS, findEquipoArea, nextNoControl, pickDireccion, type Equipo
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
 import { findAllTonerReadings, findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
-import { addStock, consumeStock, findAllStockUnits, seedStockPorImpresora, stockForColor } from './stock';
+import { addStock, adjustStock, consumeStock, countAvailable, findAllStockUnits, seedStockPorImpresora, stockForColor } from './stock';
 import { buildTonerReportCsv, latestReadingByIp, stockByIp } from './tonerReport';
 import {
 	createCorrectivoReport,
@@ -264,7 +264,15 @@ function stockActionMenuKeyboard(role: Role): InlineKeyboardMarkup {
 	if (hasRole(role, ACTION_ROLE.crear)) buttons.push(button('Agregar stock', encodeCb(['kg'])));
 	// Consuming stock is edit-shaped (same gate as the su/sc confirm it leads to).
 	if (hasRole(role, ACTION_ROLE.editar)) buttons.push(button('Instalar tóner', encodeCb(['ki'])));
+	// Inventory-error correction (signed delta + motivo) -- edit-shaped, same gate.
+	if (hasRole(role, ACTION_ROLE.editar)) buttons.push(button('Ajustar stock', encodeCb(['kj'])));
 	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
+}
+
+/** Role a 'stock' flow needs: Instalar tóner and Ajustar stock are edit-shaped
+ * (editar); the original Agregar stock flow (no stockAccion) is create-shaped. */
+function stockAccionRole(stockAccion: FlowState['stockAccion']): Role {
+	return stockAccion === 'instalar' || stockAccion === 'ajustar' ? ACTION_ROLE.editar : ACTION_ROLE.crear;
 }
 
 // Appended to end states (a card, a list, a not-found reply) so the user can
@@ -1124,8 +1132,9 @@ async function handleAmbiguousPrinterTap(env: Env, callbackQuery: any, ctx: stri
 		await handleTonerIpReply(env, userId, chatId, flow, ip, role);
 		return undefined;
 	}
-	if (ctx === 'k' && flow?.kind === 'stock') {
-		if (!hasRole(role, flow.stockAccion === 'instalar' ? ACTION_ROLE.editar : ACTION_ROLE.crear)) return insufficientRoleAlert();
+	// stockAjusteColor set means the Ajustar flow is already past its printer step.
+	if (ctx === 'k' && flow?.kind === 'stock' && !flow.stockAjusteColor) {
+		if (!hasRole(role, stockAccionRole(flow.stockAccion))) return insufficientRoleAlert();
 		await handleStockAgregarReply(env, userId, chatId, flow, ip);
 		return undefined;
 	}
@@ -1379,8 +1388,12 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 
 	if (flow.kind === 'stock') {
 		// Defense in depth, same reasoning as the create-kind re-check above.
-		if (!hasRole(role, flow.stockAccion === 'instalar' ? ACTION_ROLE.editar : ACTION_ROLE.crear)) {
+		if (!hasRole(role, stockAccionRole(flow.stockAccion))) {
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+			return;
+		}
+		if (flow.stockAccion === 'ajustar' && flow.stockAjusteColor) {
+			await handleStockAjusteReply(env, userId, chatId, flow, message.text as string);
 			return;
 		}
 		await handleStockAgregarReply(env, userId, chatId, flow, message.text as string);
@@ -1791,8 +1804,9 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	// in (kind f/v for edit, the Crear prompt for create/toner, kind b for
 	// delete, the Actualizar reporte flow for reporte, either motivo tap for
 	// reporteCrear, the 'ei' IP pick for equipoCrear).
-	// 'stock' has no confirm step -- its color-pick button
-	// writes directly (handleStockAgregarColorTap), so it never reaches here.
+	// 'stock' only reaches here for Ajustar stock (stockAccion 'ajustar', 'y'
+	// from its delta+motivo summary) -- Agregar/Instalar write from their own
+	// buttons (handleStockAgregarColorTap / handleStockUsarConfirmTap).
 	// Never trust that the entry point checked correctly -- re-derive the
 	// required role from flow.kind here too, right before the real Sheets
 	// write happens.
@@ -1800,9 +1814,16 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	if (flow.kind === 'delete') requiredRole = 'admin';
 	else if (flow.kind === 'create' || flow.kind === 'toner' || flow.kind === 'reporteCrear' || flow.kind === 'equipoCrear')
 		requiredRole = ACTION_ROLE.crear;
-	else requiredRole = ACTION_ROLE.editar; // 'edit' and 'reporte'
+	else requiredRole = ACTION_ROLE.editar; // 'edit', 'reporte' and 'stock' (Ajustar)
 	if (!hasRole(role, requiredRole)) {
 		return insufficientRoleAlert();
+	}
+
+	if (flow.kind === 'stock') {
+		if (flow.stockAccion !== 'ajustar' || !flow.stockAjusteColor || flow.stockAjusteDelta === undefined) {
+			return { text: EDIT_EXPIRED, show_alert: true };
+		}
+		return handleConfirmStockAjuste(env, userId, chatId, flow, userLabel);
 	}
 
 	if (flow.kind === 'create') {
@@ -2134,7 +2155,7 @@ async function handleStockListar(env: Env, chatId: number, role: Role): Promise<
  * for a B/N printer -- there's only one cartridge to pick from, but it still
  * goes through a tap (rather than skipping straight to the write) so the
  * flow stays cancelable and consistent for both printer types. */
-function stockAgregarColorKeyboard(ip: string, tonerTipo: 'B/N' | 'COLOR', tapKind: 'ks' | 'su' = 'ks'): InlineKeyboardMarkup {
+function stockAgregarColorKeyboard(ip: string, tonerTipo: 'B/N' | 'COLOR', tapKind: 'ks' | 'su' | 'kx' = 'ks'): InlineKeyboardMarkup {
 	const colors = tonerTipo === 'COLOR' ? TONER_COLOR_LABELS : TONER_COLOR_LABELS.filter((c) => c.id === 'negro');
 	const rows = colors.map(({ id, label }) => [button(label, encodeCb([tapKind, id, ip]))]);
 	// An explicit ❌ Cancelar (not just ◀ Menú) -- this project's standing
@@ -2144,8 +2165,14 @@ function stockAgregarColorKeyboard(ip: string, tonerTipo: 'B/N' | 'COLOR', tapKi
 	return keyboard([...rows, [button('❌ Cancelar', encodeCb(['x']))], menuButtonRow()]);
 }
 
-async function handleStockAgregarPrompt(env: Env, userId: string, chatId: number, role: Role, stockAccion?: 'instalar'): Promise<void> {
-	if (!hasRole(role, stockAccion === 'instalar' ? ACTION_ROLE.editar : ACTION_ROLE.crear)) {
+async function handleStockAgregarPrompt(
+	env: Env,
+	userId: string,
+	chatId: number,
+	role: Role,
+	stockAccion?: 'instalar' | 'ajustar',
+): Promise<void> {
+	if (!hasRole(role, stockAccionRole(stockAccion))) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
 		return;
 	}
@@ -2198,6 +2225,13 @@ async function handleStockAgregarReply(env: Env, userId: string, chatId: number,
 	const tonerTipo: 'B/N' | 'COLOR' = (found.row[tipoIndex] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
 
 	await clearFlow(env.FLOW_KV, userId);
+	if (flow.stockAccion === 'ajustar') {
+		// The kx tap starts a fresh flow of its own (handleStockAjusteColorTap).
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué tóner ajustas en ${ip}?`, {
+			reply_markup: stockAgregarColorKeyboard(ip, tonerTipo, 'kx'),
+		});
+		return;
+	}
 	if (flow.stockAccion === 'instalar') {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué tóner instalaste en ${ip}?`, {
 			reply_markup: stockAgregarColorKeyboard(ip, tonerTipo, 'su'),
@@ -2207,6 +2241,138 @@ async function handleStockAgregarReply(env: Env, userId: string, chatId: number,
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué cartucho agregas para ${ip}?`, {
 		reply_markup: stockAgregarColorKeyboard(ip, tonerTipo),
 	});
+}
+
+// --- Ajustar stock (S4): inventory-error correction, a signed delta plus a
+// required motivo, confirmed via 'y' and logged as "Ajuste de inventario" --
+// deliberately distinct from Instalar tóner's "Consumida 1 unidad" audit.
+
+const STOCK_AJUSTE_FORMATO_INVALIDO =
+	'Formato inválido. Escribe un número distinto de 0 (con + o -) y el motivo, por ejemplo: -1 conteo físico';
+const STOCK_AJUSTE_PATTERN = /^([+-]?\d+)\s+(.+)$/;
+
+function tonerColorLabel(colorId: string): string {
+	return TONER_COLOR_LABELS.find((c) => c.id === colorId)?.label ?? colorId;
+}
+
+function signedDelta(delta: number): string {
+	return delta > 0 ? `+${delta}` : String(delta);
+}
+
+/** "delta motivo" -> parsed pair, or null for any shape violation (no motivo,
+ * a zero/non-integer delta). */
+function parseStockAjuste(text: string): { delta: number; motivo: string } | null {
+	const match = text.trim().match(STOCK_AJUSTE_PATTERN);
+	if (!match) return null;
+	const delta = Number(match[1]);
+	const motivo = match[2].trim();
+	if (!Number.isSafeInteger(delta) || delta === 0 || !motivo) return null;
+	return { delta, motivo };
+}
+
+/** Sends the "delta motivo" force_reply prompt and (re)stores the ajuste flow
+ * pointing at it -- shared by the kx tap and every re-prompt after a rejected reply. */
+async function sendStockAjustePrompt(env: Env, userId: string, chatId: number, ip: string, colorId: string, current: number): Promise<void> {
+	const text = `Ajuste de ${tonerColorLabel(colorId)} para ${ip} (stock actual: ${current}). Escribe cuánto sumar o restar y el motivo, por ejemplo: -1 conteo físico`;
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	await putFlow(env.FLOW_KV, userId, {
+		v: 1,
+		kind: 'stock',
+		domain: 'impresora',
+		key: ip,
+		chatId,
+		promptMessageId,
+		stockAccion: 'ajustar',
+		stockAjusteColor: colorId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	});
+}
+
+/** 'kx' tap: the printer and color are known (both in callback_data); ask for the delta + motivo. */
+async function handleStockAjusteColorTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { total } = await countAvailable(accessToken, env.SHEET_ID, ip, colorId);
+	await sendStockAjustePrompt(env, userId, chatId, ip, colorId, total);
+}
+
+/** The "delta motivo" reply: validates shape and the non-negative result
+ * (re-prompting, flow kept, on either failure), then shows the confirm screen. */
+async function handleStockAjusteReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const ip = flow.key;
+	const colorId = flow.stockAjusteColor!;
+	const label = tonerColorLabel(colorId);
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { total: before } = await countAvailable(accessToken, env.SHEET_ID, ip, colorId);
+
+	const parsed = parseStockAjuste(text);
+	if (!parsed) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, STOCK_AJUSTE_FORMATO_INVALIDO);
+		await sendStockAjustePrompt(env, userId, chatId, ip, colorId, before);
+		return;
+	}
+
+	const after = before + parsed.delta;
+	if (after < 0) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No puedes dejar el stock en negativo: hay ${before} de ${label}.`);
+		await sendStockAjustePrompt(env, userId, chatId, ip, colorId, before);
+		return;
+	}
+
+	await putFlow(env.FLOW_KV, userId, {
+		...flow,
+		value: text.trim(),
+		stockAjusteDelta: parsed.delta,
+		stockAjusteMotivo: parsed.motivo,
+	});
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`Ajustar ${label} de ${ip}: ${before} → ${after} (${signedDelta(parsed.delta)}). Motivo: ${parsed.motivo}. ¿Confirmas?`,
+		{ reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('❌ Cancelar', encodeCb(['x']))]]) },
+	);
+}
+
+/** 'y' on the ajuste summary: adjustStock re-reads the row and applies the
+ * delta (refusing a negative result if stock changed meanwhile), and only a
+ * real write is audited. MODELO is re-resolved fresh (D5). */
+async function handleConfirmStockAjuste(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
+	const ip = flow.key;
+	const colorId = flow.stockAjusteColor!;
+	const delta = flow.stockAjusteDelta!;
+	const motivo = flow.stockAjusteMotivo ?? '';
+	const label = tonerColorLabel(colorId);
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+
+	const result = await adjustStock(accessToken, env.SHEET_ID, { ip, modelo, color: colorId, delta, fecha: todayInMexicoCity() });
+	await clearFlow(env.FLOW_KV, userId);
+	if (!result) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No pude ajustar ${label} de ${ip}: el stock quedaría en negativo. No cambié nada.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return undefined;
+	}
+
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'editar',
+		domain: 'stock',
+		key: ip,
+		detail: `Ajuste de inventario ${modelo} ${colorId}: ${result.before} → ${result.after} (${signedDelta(delta)}). Motivo: ${motivo}`,
+	});
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Ajusté ${label} de ${ip}: ${result.before} → ${result.after}.`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
+	return undefined;
 }
 
 // Reportes' Crear flow (kind 'reporteCrear'): same "resolve printer via
@@ -3200,6 +3366,18 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 				alert = insufficientRoleAlert();
 			} else {
 				await handleStockAgregarPrompt(env, userId, chatId, role, 'instalar');
+			}
+		} else if (kind === 'kj') {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleStockAgregarPrompt(env, userId, chatId, role, 'ajustar');
+			}
+		} else if (kind === 'kx' && letter && rest[0]) {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleStockAjusteColorTap(env, callbackQuery, letter, rest[0]);
 			}
 		} else if (kind === 'ks' && letter && rest[0]) {
 			if (!hasRole(role, ACTION_ROLE.crear)) {

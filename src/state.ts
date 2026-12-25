@@ -156,8 +156,19 @@ export interface FlowState {
 	equipoCrearArea?: string;
 	/** 'stock' only: 'instalar' when the flow was started from Stock → Instalar
 	 * tóner (the color tap then consumes 1 unit via the su/sc confirm step);
-	 * unset means the original Agregar stock flow (the color tap adds 1 unit). */
-	stockAccion?: 'instalar';
+	 * unset means the original Agregar stock flow (the color tap adds 1 unit);
+	 * 'ajustar' is Stock → Ajustar stock (an inventory-error correction: a
+	 * signed delta plus a motivo, confirmed via 'y' and applied by adjustStock). */
+	stockAccion?: 'instalar' | 'ajustar';
+	/** 'stock' + stockAccion 'ajustar' only: the color tapped (kx), set once the
+	 * printer is resolved -- its presence marks the flow as past the IP step and
+	 * waiting for the "delta motivo" reply (key holds the printer's IP). */
+	stockAjusteColor?: string;
+	/** 'stock' + 'ajustar' only: the validated non-zero signed delta, set with
+	 * the confirm screen (`value` then holds the raw reply text). */
+	stockAjusteDelta?: number;
+	/** 'stock' + 'ajustar' only: the required motivo, set with the confirm screen. */
+	stockAjusteMotivo?: string;
 	createdAt: number;
 	expiresAt: number;
 }

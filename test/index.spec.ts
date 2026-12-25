@@ -8,7 +8,7 @@ import { encodeCb } from '../src/telegram';
 import { clearFlow, getFlow, putFlow, type FlowState } from '../src/state';
 import { logAction } from '../src/audit';
 import { findAllTonerReadings, findTonerReadingsByIp, logTonerReading } from '../src/toner';
-import { addStock, consumeStock, countAvailable, findAllStockUnits, seedStockPorImpresora } from '../src/stock';
+import { addStock, adjustStock, consumeStock, countAvailable, findAllStockUnits, seedStockPorImpresora } from '../src/stock';
 import {
 	createCorrectivoReport,
 	createLimpiezaReport,
@@ -62,6 +62,7 @@ vi.mock('../src/stock', async (importOriginal) => ({
 	// Pure helper (no I/O): use the real implementation over the mocked rows.
 	stockForColor: (await importOriginal<typeof import('../src/stock')>()).stockForColor,
 	addStock: vi.fn(),
+	adjustStock: vi.fn(),
 	countAvailable: vi.fn(),
 	consumeStock: vi.fn(),
 	findAllStockUnits: vi.fn(),
@@ -307,6 +308,7 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(findTonerReadingsByIp).mockReset().mockResolvedValue([]);
 		vi.mocked(findAllTonerReadings).mockReset().mockResolvedValue([]);
 		vi.mocked(addStock).mockReset().mockResolvedValue(undefined);
+		vi.mocked(adjustStock).mockReset().mockResolvedValue(false);
 		vi.mocked(countAvailable).mockReset().mockResolvedValue({ total: 0, hasAnyRecord: false });
 		vi.mocked(consumeStock).mockReset().mockResolvedValue(true);
 		vi.mocked(findAllStockUnits).mockReset().mockResolvedValue([]);
@@ -3148,7 +3150,7 @@ describe('telegram inventory bot webhook', () => {
 			expect(rows.flat()).toContainEqual({ text: '📦 Stock de Consumibles', callback_data: encodeCb(['d', 'k']), style: 'primary' });
 		});
 
-		it('tapping it opens a 3-action selector (Listar/Agregar stock/Instalar tóner), fetching no token', async () => {
+		it('tapping it opens a 4-action selector (Listar/Agregar stock/Instalar tóner/Ajustar stock), fetching no token', async () => {
 			await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['d', 'k'])));
 
 			expect(calledMethods()).toEqual(['editMessageText', 'answerCallbackQuery']);
@@ -3157,17 +3159,27 @@ describe('telegram inventory bot webhook', () => {
 					{ text: 'Listar', callback_data: encodeCb(['kl']) },
 					{ text: 'Agregar stock', callback_data: encodeCb(['kg']) },
 				],
-				[{ text: 'Instalar tóner', callback_data: encodeCb(['ki']) }],
+				[
+					{ text: 'Instalar tóner', callback_data: encodeCb(['ki']) },
+					{ text: 'Ajustar stock', callback_data: encodeCb(['kj']) },
+				],
 				[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
 			]);
 			expect(getGoogleAccessToken).not.toHaveBeenCalled();
 		});
 
-		it('a viewer only sees Listar, not Agregar stock or Instalar tóner', async () => {
+		it('a viewer only sees Listar, not Agregar stock, Instalar tóner or Ajustar stock', async () => {
 			await runWebhook(telegramCallback(333333333, 1, 77, encodeCb(['d', 'k'])), undefined, envWithRoles('333333333:viewer'));
 
-			const buttons = bodyOf(0).reply_markup.inline_keyboard[0];
-			expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Listar']);
+			const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+			expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Listar', '◀ Menú']);
+		});
+
+		it('an editor sees Ajustar stock (editor+ gate, same as Instalar tóner)', async () => {
+			await runWebhook(telegramCallback(333333333, 1, 77, encodeCb(['d', 'k'])), undefined, envWithRoles('333333333:editor'));
+
+			const buttons = bodyOf(0).reply_markup.inline_keyboard.flat();
+			expect(buttons.map((b: { text: string }) => b.text)).toEqual(['Listar', 'Agregar stock', 'Instalar tóner', 'Ajustar stock', '◀ Menú']);
 		});
 
 		describe('Listar', () => {
@@ -3431,6 +3443,296 @@ describe('telegram inventory bot webhook', () => {
 
 				expect(sentTexts()[0]).toContain('instalaste');
 				expect(consumeStock).not.toHaveBeenCalled();
+			});
+		});
+
+		describe('Ajustar stock', () => {
+			const IP = '172.16.1.099';
+			const STOCK_AJUSTAR_IP_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora:';
+			const AJUSTE_PROMPT = (n: number) =>
+				`Ajuste de Azul para ${IP} (stock actual: ${n}). Escribe cuánto sumar o restar y el motivo, por ejemplo: -1 conteo físico`;
+			const FORMATO_INVALIDO =
+				'Formato inválido. Escribe un número distinto de 0 (con + o -) y el motivo, por ejemplo: -1 conteo físico';
+
+			function printerRow(overrides: { ip?: string; tipo?: string } = {}) {
+				return DOMAINS.impresora.fields.map((f) => {
+					if (f.id === 'ip') return overrides.ip ?? IP;
+					if (f.id === 'tipo') return overrides.tipo ?? '';
+					if (f.id === 'modelo') return 'HP-2055';
+					return '';
+				});
+			}
+
+			function ajusteFlow(overrides: Partial<FlowState> = {}): FlowState {
+				return pendingStockFlow({ stockAccion: 'ajustar', key: IP, stockAjusteColor: 'azul', promptMessageId: 610, ...overrides });
+			}
+
+			it('the Ajustar stock button sends the IP force_reply prompt and stores a stock flow marked ajustar', async () => {
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 603 } }));
+
+				await runWebhook(telegramCallback(111111111, 1, 77, encodeCb(['kj'])));
+
+				expect(bodyOf(0).text).toBe(STOCK_AJUSTAR_IP_PROMPT);
+				expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+				expect(putFlow).toHaveBeenCalledWith(
+					testEnv.FLOW_KV,
+					'111111111',
+					expect.objectContaining({ kind: 'stock', stockAccion: 'ajustar', promptMessageId: 603 }),
+				);
+			});
+
+			it('a viewer tapping Ajustar stock gets an insufficient-role alert and no flow is stored', async () => {
+				await runWebhook(telegramCallback(333333333, 1, 77, encodeCb(['kj'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(putFlow).not.toHaveBeenCalled();
+				expect(bodyOf(0)).toMatchObject({ text: 'No tienes permiso para esa acción.', show_alert: true });
+			});
+
+			it('resolving the printer offers color buttons with kx callbacks and the ajuste question, never writing', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingStockFlow({ stockAccion: 'ajustar' }));
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [printerRow({ tipo: 'COLOR' })] });
+
+				await runWebhook(telegramReply(111111111, 1, IP, 601));
+
+				expect(bodyOf(0).text).toBe(`¿Qué tóner ajustas en ${IP}?`);
+				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
+					[{ text: 'Negro', callback_data: encodeCb(['kx', 'negro', IP]) }],
+					[{ text: 'Azul', callback_data: encodeCb(['kx', 'azul', IP]) }],
+					[{ text: 'Rosa', callback_data: encodeCb(['kx', 'rosa', IP]) }],
+					[{ text: 'Amarillo', callback_data: encodeCb(['kx', 'amarillo', IP]) }],
+					[{ text: '❌ Cancelar', callback_data: encodeCb(['x']) }],
+					[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+				]);
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(adjustStock).not.toHaveBeenCalled();
+				expect(addStock).not.toHaveBeenCalled();
+				expect(consumeStock).not.toHaveBeenCalled();
+			});
+
+			it('tapping an ambiguous printer continues to the kx color buttons for it', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingStockFlow({ stockAccion: 'ajustar' }));
+				vi.mocked(fetchRows).mockResolvedValue({
+					header: [],
+					rows: [printerRow({ ip: '172.16.1.099' }), printerRow({ ip: '172.16.2.099' })],
+				});
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['ap', 'k', '172.16.2.099'])));
+
+				expect(bodyOf(0).text).toBe('¿Qué tóner ajustas en 172.16.2.099?');
+				expect(bodyOf(0).reply_markup.inline_keyboard[0][0].callback_data).toBe(encodeCb(['kx', 'negro', '172.16.2.099']));
+			});
+
+			it('a viewer continuing an ambiguous ajuste pick gets an insufficient-role alert', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingStockFlow({ stockAccion: 'ajustar' }));
+
+				await runWebhook(
+					telegramCallback(333333333, 1, 60, encodeCb(['ap', 'k', '172.16.2.099'])),
+					undefined,
+					envWithRoles('333333333:viewer'),
+				);
+
+				expect(bodyOf(0)).toMatchObject({ text: 'No tienes permiso para esa acción.', show_alert: true });
+			});
+
+			it('tapping a color (kx) shows the current stock in a force_reply prompt and stores the ajuste flow', async () => {
+				vi.mocked(countAvailable).mockResolvedValue({ total: 3, hasAnyRecord: true });
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 610 } }));
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['kx', 'azul', IP])));
+
+				expect(countAvailable).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, IP, 'azul');
+				expect(bodyOf(0).text).toBe(AJUSTE_PROMPT(3));
+				expect(bodyOf(0).reply_markup).toEqual({ force_reply: true });
+				expect(putFlow).toHaveBeenCalledWith(
+					testEnv.FLOW_KV,
+					'111111111',
+					expect.objectContaining({ kind: 'stock', stockAccion: 'ajustar', key: IP, stockAjusteColor: 'azul', promptMessageId: 610 }),
+				);
+				expect(adjustStock).not.toHaveBeenCalled();
+			});
+
+			it('a viewer tapping a kx color gets an insufficient-role alert, no flow, no read', async () => {
+				await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['kx', 'azul', IP])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(bodyOf(0)).toMatchObject({ text: 'No tienes permiso para esa acción.', show_alert: true });
+				expect(putFlow).not.toHaveBeenCalled();
+				expect(countAvailable).not.toHaveBeenCalled();
+			});
+
+			for (const invalid of ['-1', 'conteo físico', '0 conteo físico', '+0 error', 'abc conteo', '1.5 conteo', '+ conteo', '--1 conteo']) {
+				it(`an invalid reply ("${invalid}") re-prompts with the format error, keeps the flow, writes nothing`, async () => {
+					vi.mocked(getFlow).mockResolvedValue(ajusteFlow());
+					vi.mocked(countAvailable).mockResolvedValue({ total: 3, hasAnyRecord: true });
+					fetchSpy
+						.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 900 } }))
+						.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 611 } }));
+
+					await runWebhook(telegramReply(111111111, 1, invalid, 610));
+
+					expect(sentTexts()).toEqual([FORMATO_INVALIDO, AJUSTE_PROMPT(3)]);
+					expect(bodyOf(1).reply_markup).toEqual({ force_reply: true });
+					expect(putFlow).toHaveBeenCalledWith(
+						testEnv.FLOW_KV,
+						'111111111',
+						expect.objectContaining({ kind: 'stock', stockAccion: 'ajustar', key: IP, stockAjusteColor: 'azul', promptMessageId: 611 }),
+					);
+					expect(clearFlow).not.toHaveBeenCalled();
+					expect(adjustStock).not.toHaveBeenCalled();
+					expect(logAction).not.toHaveBeenCalled();
+				});
+			}
+
+			it('a delta that would leave the stock negative is rejected and re-prompted, keeping the flow, writing nothing', async () => {
+				vi.mocked(getFlow).mockResolvedValue(ajusteFlow());
+				vi.mocked(countAvailable).mockResolvedValue({ total: 1, hasAnyRecord: true });
+				fetchSpy
+					.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 900 } }))
+					.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 612 } }));
+
+				await runWebhook(telegramReply(111111111, 1, '-2 conteo físico', 610));
+
+				expect(sentTexts()).toEqual(['No puedes dejar el stock en negativo: hay 1 de Azul.', AJUSTE_PROMPT(1)]);
+				expect(putFlow).toHaveBeenCalledWith(
+					testEnv.FLOW_KV,
+					'111111111',
+					expect.objectContaining({ stockAccion: 'ajustar', stockAjusteColor: 'azul', promptMessageId: 612 }),
+				);
+				expect(clearFlow).not.toHaveBeenCalled();
+				expect(adjustStock).not.toHaveBeenCalled();
+				expect(logAction).not.toHaveBeenCalled();
+			});
+
+			for (const [reply, after, signed, motivo] of [
+				['-1 conteo físico', 2, '-1', 'conteo físico'],
+				['  +2   llegó una caja  ', 5, '+2', 'llegó una caja'],
+				['2 error de captura', 5, '+2', 'error de captura'],
+				['-3 todo mal', 0, '-3', 'todo mal'],
+			] as const) {
+				it(`a valid reply ("${reply}") shows the exact confirm screen and stores delta + motivo, writing nothing yet`, async () => {
+					vi.mocked(getFlow).mockResolvedValue(ajusteFlow());
+					vi.mocked(countAvailable).mockResolvedValue({ total: 3, hasAnyRecord: true });
+
+					await runWebhook(telegramReply(111111111, 1, reply, 610));
+
+					expect(sentTexts()).toEqual([`Ajustar Azul de ${IP}: 3 → ${after} (${signed}). Motivo: ${motivo}. ¿Confirmas?`]);
+					expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
+						[
+							{ text: 'Confirmar', callback_data: encodeCb(['y']) },
+							{ text: '❌ Cancelar', callback_data: encodeCb(['x']) },
+						],
+					]);
+					expect(putFlow).toHaveBeenCalledWith(
+						testEnv.FLOW_KV,
+						'111111111',
+						expect.objectContaining({
+							kind: 'stock',
+							stockAccion: 'ajustar',
+							key: IP,
+							stockAjusteColor: 'azul',
+							stockAjusteDelta: Number(signed),
+							stockAjusteMotivo: motivo,
+						}),
+					);
+					expect(clearFlow).not.toHaveBeenCalled();
+					expect(adjustStock).not.toHaveBeenCalled();
+					expect(logAction).not.toHaveBeenCalled();
+				});
+			}
+
+			function confirmedAjusteFlow(): FlowState {
+				return ajusteFlow({ value: '-1 conteo físico', stockAjusteDelta: -1, stockAjusteMotivo: 'conteo físico' });
+			}
+
+			it('Confirmar applies the delta via adjustStock, logs the inventory adjustment, replies with before → after', async () => {
+				vi.mocked(getFlow).mockResolvedValue(confirmedAjusteFlow());
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRow() });
+				vi.mocked(adjustStock).mockResolvedValue({ before: 3, after: 2 });
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y']), { first_name: 'Ana' }));
+
+				expect(adjustStock).toHaveBeenCalledTimes(1);
+				expect(adjustStock).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
+					ip: IP,
+					modelo: 'HP-2055',
+					color: 'azul',
+					delta: -1,
+					fecha: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+				});
+				expect(logAction).toHaveBeenCalledTimes(1);
+				expect(logAction).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
+					userId: '111111111',
+					userLabel: 'Ana (id:111111111)',
+					action: 'editar',
+					domain: 'stock',
+					key: IP,
+					detail: 'Ajuste de inventario HP-2055 azul: 3 → 2 (-1). Motivo: conteo físico',
+				});
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(bodyOf(0).text).toBe(`Ajusté Azul de ${IP}: 3 → 2.`);
+				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
+				expect(addStock).not.toHaveBeenCalled();
+				expect(consumeStock).not.toHaveBeenCalled();
+			});
+
+			it('a positive delta is logged with an explicit + sign', async () => {
+				vi.mocked(getFlow).mockResolvedValue(ajusteFlow({ value: '+2 caja', stockAjusteDelta: 2, stockAjusteMotivo: 'caja' }));
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRow() });
+				vi.mocked(adjustStock).mockResolvedValue({ before: 0, after: 2 });
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+				expect(logAction).toHaveBeenCalledWith(
+					'fake-access-token',
+					testEnv.SHEET_ID,
+					expect.objectContaining({ detail: 'Ajuste de inventario HP-2055 azul: 0 → 2 (+2). Motivo: caja' }),
+				);
+				expect(bodyOf(0).text).toBe(`Ajusté Azul de ${IP}: 0 → 2.`);
+			});
+
+			it('when adjustStock refuses at confirm time (stock changed meanwhile), tells the user nothing changed and logs nothing', async () => {
+				vi.mocked(getFlow).mockResolvedValue(confirmedAjusteFlow());
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRow() });
+				vi.mocked(adjustStock).mockResolvedValue(false);
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+				expect(adjustStock).toHaveBeenCalledTimes(1);
+				expect(logAction).not.toHaveBeenCalled();
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(bodyOf(0).text).toBe(`No pude ajustar Azul de ${IP}: el stock quedaría en negativo. No cambié nada.`);
+				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([[{ text: '◀ Menú', callback_data: encodeCb(['m']) }]]);
+			});
+
+			it('a viewer pressing Confirmar gets an insufficient-role alert and nothing is written', async () => {
+				vi.mocked(getFlow).mockResolvedValue(confirmedAjusteFlow());
+
+				await runWebhook(telegramCallback(333333333, 1, 60, encodeCb(['y'])), undefined, envWithRoles('333333333:viewer'));
+
+				expect(bodyOf(0)).toMatchObject({ text: 'No tienes permiso para esa acción.', show_alert: true });
+				expect(adjustStock).not.toHaveBeenCalled();
+				expect(logAction).not.toHaveBeenCalled();
+			});
+
+			it('❌ Cancelar on the confirm screen clears the flow without writing', async () => {
+				vi.mocked(getFlow).mockResolvedValue(confirmedAjusteFlow());
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['x'])));
+
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(sentTexts()[0]).toBe('Creación cancelada.');
+				expect(adjustStock).not.toHaveBeenCalled();
+				expect(logAction).not.toHaveBeenCalled();
+			});
+
+			it('replying "cancelar" at the delta step clears the flow without writing', async () => {
+				vi.mocked(getFlow).mockResolvedValue(ajusteFlow());
+
+				await runWebhook(telegramReply(111111111, 1, 'cancelar', 610));
+
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(sentTexts()).toEqual(['Creación cancelada.']);
+				expect(adjustStock).not.toHaveBeenCalled();
+				expect(countAvailable).not.toHaveBeenCalled();
 			});
 		});
 	});

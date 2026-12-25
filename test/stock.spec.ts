@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	addStock,
+	adjustStock,
 	consumeStock,
 	countAvailable,
 	stockForColor,
@@ -219,6 +220,85 @@ describe('stock.ts', () => {
 				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
 
 			await expect(consumeStock(TOKEN, SHEET_ID, '172.16.1.72', 'negro')).rejects.toThrow();
+		});
+	});
+
+	describe('adjustStock', () => {
+		it('applies a positive delta to that color on an existing row, updating MODELO and ULTIMA ACTUALIZACION, returns before/after', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(metadataWith([STOCK_SHEET_TITLE]))
+				.mockResolvedValueOnce(valuesResponse([HEADER, ['172.16.1.28', 'X4300LX', '', '1', '2', '', '2026-09-14']]))
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			const result = await adjustStock(TOKEN, SHEET_ID, { ip: '172.16.1.28', modelo: 'X4300LX', color: 'rosa', delta: 2, fecha: '2026-09-18' });
+
+			expect(result).toEqual({ before: 2, after: 4 });
+			expect(fetchSpy).toHaveBeenCalledTimes(3);
+			const body = JSON.parse((fetchSpy.mock.calls[2][1] as RequestInit).body as string);
+			expect(body.data).toEqual([
+				{ range: "'Stock de Consumibles'!B2", values: [['X4300LX']] },
+				{ range: "'Stock de Consumibles'!E2", values: [['4']] },
+				{ range: "'Stock de Consumibles'!G2", values: [['2026-09-18']] },
+			]);
+		});
+
+		it('applies a negative delta down to exactly 0', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(metadataWith([STOCK_SHEET_TITLE]))
+				.mockResolvedValueOnce(valuesResponse([HEADER, ['172.16.1.72', 'E73130', '3', '', '', '', '2026-09-14']]))
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			const result = await adjustStock(TOKEN, SHEET_ID, { ip: '172.16.1.72', modelo: 'E73130', color: 'negro', delta: -3, fecha: '2026-09-18' });
+
+			expect(result).toEqual({ before: 3, after: 0 });
+			const body = JSON.parse((fetchSpy.mock.calls[2][1] as RequestInit).body as string);
+			expect(body.data).toEqual(expect.arrayContaining([{ range: "'Stock de Consumibles'!C2", values: [['0']] }]));
+		});
+
+		it('refuses (returns false, no write) when the delta would leave the color negative', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(metadataWith([STOCK_SHEET_TITLE]))
+				.mockResolvedValueOnce(valuesResponse([HEADER, ['172.16.1.72', 'E73130', '1', '', '', '', '2026-09-14']]));
+
+			const result = await adjustStock(TOKEN, SHEET_ID, { ip: '172.16.1.72', modelo: 'E73130', color: 'negro', delta: -2, fecha: '2026-09-18' });
+
+			expect(result).toBe(false);
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			expect(fetchSpy.mock.calls.every(([, init]) => (init as RequestInit | undefined)?.method === undefined)).toBe(true);
+		});
+
+		it('appends a new row with that color = delta when a positive delta hits a printer with no row', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(metadataWith([STOCK_SHEET_TITLE]))
+				.mockResolvedValueOnce(valuesResponse([HEADER]))
+				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
+
+			const result = await adjustStock(TOKEN, SHEET_ID, { ip: '10.0.0.1', modelo: 'HP-2055', color: 'amarillo', delta: 2, fecha: '2026-09-18' });
+
+			expect(result).toEqual({ before: 0, after: 2 });
+			const [url, init] = fetchSpy.mock.calls[2];
+			expect(url).toContain(':append');
+			expect(JSON.parse((init as RequestInit).body as string).values[0]).toEqual(['10.0.0.1', 'HP-2055', '', '', '', '2', '2026-09-18']);
+		});
+
+		it('refuses (returns false, no write) a negative delta when the printer has no row', async () => {
+			fetchSpy.mockResolvedValueOnce(metadataWith([STOCK_SHEET_TITLE])).mockResolvedValueOnce(valuesResponse([HEADER]));
+
+			const result = await adjustStock(TOKEN, SHEET_ID, { ip: '10.0.0.1', modelo: 'HP-2055', color: 'negro', delta: -1, fecha: '2026-09-18' });
+
+			expect(result).toBe(false);
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+		});
+
+		it('throws (does not swallow) when the write fails', async () => {
+			fetchSpy
+				.mockResolvedValueOnce(metadataWith([STOCK_SHEET_TITLE]))
+				.mockResolvedValueOnce(valuesResponse([HEADER, ['172.16.1.72', 'E73130', '3', '', '', '', '2026-09-14']]))
+				.mockResolvedValueOnce(jsonResponse({ error: 'nope' }, false));
+
+			await expect(
+				adjustStock(TOKEN, SHEET_ID, { ip: '172.16.1.72', modelo: 'E73130', color: 'negro', delta: 1, fecha: '2026-09-18' }),
+			).rejects.toThrow();
 		});
 	});
 

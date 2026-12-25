@@ -156,6 +156,77 @@ export async function addStock(accessToken: string, sheetId: string, entry: Stoc
 	if (!res.ok) throw new Error(`Failed to append stock row: ${await res.text()}`);
 }
 
+export interface StockAdjustment {
+	ip: string;
+	modelo: string;
+	color: string;
+	/** Non-zero signed integer: +N adds, -N subtracts (an inventory-error correction). */
+	delta: number;
+	fecha: string;
+}
+
+export interface StockAdjustmentResult {
+	before: number;
+	after: number;
+}
+
+/**
+ * Applies a signed `delta` to one color of the printer's (IP) row -- the
+ * "Ajustar stock" inventory correction, distinct from addStock (+1 receipt)
+ * and consumeStock (-1 install). Re-reads the row right before writing and
+ * upserts like addStock (overwrites MODELO and ULTIMA ACTUALIZACION on an
+ * existing row, appends a new row when none exists). Returns false with no
+ * write when the result would be negative (a negative delta against a
+ * missing row included) -- stock never goes negative.
+ */
+export async function adjustStock(
+	accessToken: string,
+	sheetId: string,
+	entry: StockAdjustment,
+): Promise<StockAdjustmentResult | false> {
+	await ensureStockSheet(accessToken, sheetId);
+
+	const rows = await fetchStockRows(accessToken, sheetId);
+	const existing = findStockRowByIp(rows, entry.ip);
+	const before = existing ? Number(existing.row[COLOR_INDEX[entry.color]]) || 0 : 0;
+	const after = before + entry.delta;
+	if (after < 0) return false;
+
+	if (existing) {
+		const data = [
+			{ range: `${quoteSheetName(STOCK_SHEET_TITLE)}!B${existing.rowNumber}`, values: [[entry.modelo]] },
+			{ range: `${quoteSheetName(STOCK_SHEET_TITLE)}!${COLOR_COLUMN[entry.color]}${existing.rowNumber}`, values: [[String(after)]] },
+			{ range: `${quoteSheetName(STOCK_SHEET_TITLE)}!${COL.ULTIMA_ACTUALIZACION}${existing.rowNumber}`, values: [[entry.fecha]] },
+		];
+		const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchUpdate`, {
+			method: 'POST',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				'Content-Type': 'application/json',
+			},
+			body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data }),
+		});
+		if (!res.ok) throw new Error(`Failed to adjust stock row: ${await res.text()}`);
+		return { before, after };
+	}
+
+	const newRow = [entry.ip, entry.modelo, '', '', '', '', entry.fecha];
+	newRow[COLOR_INDEX[entry.color]] = String(after);
+	const res = await fetch(
+		`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(STOCK_RANGE)}:append?valueInputOption=USER_ENTERED`,
+		{
+			method: 'POST',
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				'Content-Type': 'application/json',
+			},
+			body: JSON.stringify({ values: [newRow] }),
+		},
+	);
+	if (!res.ok) throw new Error(`Failed to append adjusted stock row: ${await res.text()}`);
+	return { before, after };
+}
+
 /**
  * Reports the current count for one color on one printer's row, and whether
  * that IP+color combination has ever been recorded at all -- see
@@ -171,6 +242,33 @@ export async function countAvailable(accessToken: string, sheetId: string, ip: s
 	if (cell === undefined || cell === '') return { total: 0, hasAnyRecord: false };
 
 	return { total: Number(cell) || 0, hasAnyRecord: true };
+}
+
+export interface ColorStock {
+	/** This printer's own count for the color. */
+	own: number;
+	/** Sum of the color across every OTHER printer whose MODELO matches (trimmed, case-insensitive). */
+	compatible: number;
+}
+
+/**
+ * Pure lookup over already-fetched Stock rows (see findAllStockUnits): the
+ * printer's own count for `color` plus the "compatible" stock -- the same
+ * color on other printers of the same MODELO, which can be moved over. A
+ * blank `modelo` never matches anything as compatible.
+ */
+export function stockForColor(rows: string[][], ip: string, modelo: string, color: string): ColorStock {
+	const index = COLOR_INDEX[color];
+	const targetIp = ip.trim();
+	const targetModelo = modelo.trim().toUpperCase();
+	let own = 0;
+	let compatible = 0;
+	for (const row of rows) {
+		const count = Number(row[index]) || 0;
+		if ((row[0] ?? '').trim() === targetIp) own += count;
+		else if (targetModelo && (row[1] ?? '').trim().toUpperCase() === targetModelo) compatible += count;
+	}
+	return { own, compatible };
 }
 
 /**

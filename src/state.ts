@@ -40,8 +40,18 @@ export type TonerStage = 'ip' | 'values';
  * now the exception, not the default, per live-testing feedback. Tapping
  * "Usar hoy" feeds today's date through the exact same validation+summary
  * code as a manually-typed one; only "Escribir otra fecha" sends a
- * force_reply. */
-export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | 'cierre-observaciones';
+ * force_reply.
+ *
+ * 'numero' is the "Agregar # de reporte" side path (any TIPO): offered on the
+ * entrega/inicio/cierre date screen when the report's # REPORTE PROVEEDOR is
+ * blank; it captures only the number (force_reply, then Confirmar) and writes
+ * only that column via recordNumeroReporte -- no ESTADO/fecha change. It is
+ * also started from the Listar card's "Agregar # de reporte" (kind 'rva').
+ *
+ * 'editar' is the Listar card's "Editar reporte" text path (descripción or
+ * notas, see reporteEditCampo): force_reply, then Confirmar, writing only that
+ * column via updateReporteCampo -- never ESTADO, fechas or the # de reporte. */
+export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | 'cierre-observaciones' | 'numero' | 'editar';
 
 /** Which step of the Reportes "Crear reporte" flow is in progress (kind
  * 'reporteCrear' only): 'ip' resolves the printer (mirrors tonerStage 'ip');
@@ -50,7 +60,10 @@ export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | '
  * or starts 'detalle' first (correctivo's free-text detail, e.g. "ADF
  * presenta fallas") before falling through to 'numero' too. Both motivos
  * converge on 'numero' -- the # de reporte (typed by hand) is always the
- * last thing asked, right before the Confirmar/Cancelar summary. */
+ * last thing asked, right before the Confirmar/Cancelar summary. It is
+ * optional: an "Omitir" button (kind 'rco') continues with a blank number.
+ * Tinta also reaches 'numero' (after its color tap), but a typed number or
+ * Omitir creates the tinta report right away -- no Confirmar step. */
 export type ReporteCrearStage = 'ip' | 'detalle' | 'numero';
 
 /** Which step of the Equipos "Crear" flow is in progress (kind 'equipoCrear'
@@ -91,7 +104,9 @@ export interface FlowState {
 	 * 'reporte' (stage 'cierre-observaciones' only): the observaciones text,
 	 * or '' if the user opted out (typed "-") -- the fecha de cierre itself
 	 * lives in reporteFechaCierre, decided one stage earlier.
-	 * 'reporteCrear' (stage 'numero' only): the # de reporte, typed by hand.
+	 * 'reporteCrear' (stage 'numero' only): the # de reporte, typed by hand,
+	 * or '' when the user tapped Omitir (limpieza/correctivo; tinta never sets it).
+	 * 'reporte' (stage 'numero' only): the # de reporte being added later.
 	 * (correctivo's detalle, captured one stage earlier, lives in
 	 * reporteCrearDetalle instead -- see its own doc comment for why.)
 	 * 'equipoCrear' (stage 'ip' only): the IP tapped in the picker, unset until
@@ -131,13 +146,20 @@ export interface FlowState {
 	 * 'cierre-observaciones' to the confirm step -- kept separate from
 	 * `value`, which holds the observaciones once that stage is reached. */
 	reporteFechaCierre?: string;
+	/** 'reporte' + stage 'editar' only: which text field is being edited
+	 * (`value` holds the new text once typed). Color is edited by a direct
+	 * button tap (kind 'rvc') instead, so it never needs a flow. */
+	reporteEditCampo?: 'descripcion' | 'notas';
 	/** 'reporteCrear' only: which step of "Crear reporte" is in progress. */
 	reporteCrearStage?: ReporteCrearStage;
-	/** 'reporteCrear' only: which motivo was tapped ('limpieza' or
+	/** 'reporteCrear' only: which motivo was tapped ('tinta', 'limpieza' or
 	 * 'correctivo'), carried forward from the motivo-pick step so the later
 	 * 'numero' stage and the confirm step know which create* function to call
 	 * and how to word the summary. */
-	reporteCrearMotivo?: 'limpieza' | 'correctivo';
+	reporteCrearMotivo?: 'tinta' | 'limpieza' | 'correctivo';
+	/** 'reporteCrear' + motivo 'tinta' only: the cartridge color tapped (rck),
+	 * carried to the optional 'numero' step that then creates the report. */
+	reporteCrearColor?: string;
 	/** 'reporteCrear' only, correctivo motivo: the free-text detalle, captured
 	 * at stage 'detalle' and carried forward through stage 'numero' -- kept in
 	 * its own field (rather than in `value`) since 'numero' needs to overwrite
@@ -156,8 +178,19 @@ export interface FlowState {
 	equipoCrearArea?: string;
 	/** 'stock' only: 'instalar' when the flow was started from Stock → Instalar
 	 * tóner (the color tap then consumes 1 unit via the su/sc confirm step);
-	 * unset means the original Agregar stock flow (the color tap adds 1 unit). */
-	stockAccion?: 'instalar';
+	 * unset means the original Agregar stock flow (the color tap adds 1 unit);
+	 * 'ajustar' is Stock → Ajustar stock (an inventory-error correction: a
+	 * signed delta plus a motivo, confirmed via 'y' and applied by adjustStock). */
+	stockAccion?: 'instalar' | 'ajustar';
+	/** 'stock' + stockAccion 'ajustar' only: the color tapped (kx), set once the
+	 * printer is resolved -- its presence marks the flow as past the IP step and
+	 * waiting for the "delta motivo" reply (key holds the printer's IP). */
+	stockAjusteColor?: string;
+	/** 'stock' + 'ajustar' only: the validated non-zero signed delta, set with
+	 * the confirm screen (`value` then holds the raw reply text). */
+	stockAjusteDelta?: number;
+	/** 'stock' + 'ajustar' only: the required motivo, set with the confirm screen. */
+	stockAjusteMotivo?: string;
 	createdAt: number;
 	expiresAt: number;
 }

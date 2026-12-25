@@ -17,7 +17,7 @@ import { EQUIPO_AREAS, findEquipoArea, nextNoControl, pickDireccion, type Equipo
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
 import { findAllTonerReadings, findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
-import { addStock, consumeStock, countAvailable, findAllStockUnits, seedStockPorImpresora } from './stock';
+import { addStock, adjustStock, consumeStock, countAvailable, findAllStockUnits, seedStockPorImpresora, stockForColor } from './stock';
 import { buildTonerReportCsv, latestReadingByIp, stockByIp } from './tonerReport';
 import {
 	createCorrectivoReport,
@@ -25,11 +25,16 @@ import {
 	createTintaReport,
 	findAllReports,
 	findOpenReportsByIp,
+	getReporteRow,
+	isReporteClosed,
 	recordCierre,
 	recordEntrega,
 	recordInicio,
 	recordLevantamiento,
+	recordNumeroReporte,
+	updateReporteCampo,
 	type FoundReporteRow,
+	type ReporteCampoEditable,
 } from './reportes';
 import {
 	answerCallbackQuery,
@@ -153,8 +158,15 @@ const REPORTE_CIERRE_SIN_OBS_TEXT = '¿No hay nada que agregar? Usa el botón:';
 // nothing else in the file asks this.
 const REPORTE_CORRECTIVO_DETALLE_PROMPT = 'Escribe brevemente qué se va a revisar/reparar:';
 // # de reporte is typed by hand (there's no external system generating it) --
-// asked last for both limpieza/correctivo motivos, right before Confirmar/Cancelar.
-const REPORTE_NUMERO_PROMPT = 'Escribe el # de reporte:';
+// asked last for every motivo (tinta right after its color tap), and optional:
+// an "Omitir" button message (kind 'rco') is sent first so the force_reply box
+// stays open on the prompt that follows it (same shape as "Sin observaciones").
+const REPORTE_NUMERO_PROMPT = 'Escribe el # de reporte (opcional):';
+const REPORTE_NUMERO_OMITIR_TEXT = '¿Aún no tienes el # de reporte? Puedes omitirlo y agregarlo después:';
+const REPORTE_SIN_NUMERO = '(sin número)';
+// "Actualizar reporte" → "Agregar # de reporte" (kind 'ra'): the number is
+// required there -- adding it is the whole point of that step.
+const REPORTE_AGREGAR_NUMERO_PROMPT = 'Escribe el # de reporte:';
 
 // Agregar stock asks only for the printer identifier -- MODELO is resolved
 // from its Impresora row (same as everywhere else it's needed), never typed.
@@ -264,7 +276,15 @@ function stockActionMenuKeyboard(role: Role): InlineKeyboardMarkup {
 	if (hasRole(role, ACTION_ROLE.crear)) buttons.push(button('Agregar stock', encodeCb(['kg'])));
 	// Consuming stock is edit-shaped (same gate as the su/sc confirm it leads to).
 	if (hasRole(role, ACTION_ROLE.editar)) buttons.push(button('Instalar tóner', encodeCb(['ki'])));
+	// Inventory-error correction (signed delta + motivo) -- edit-shaped, same gate.
+	if (hasRole(role, ACTION_ROLE.editar)) buttons.push(button('Ajustar stock', encodeCb(['kj'])));
 	return keyboard([...chunk(buttons, 2), [button('◀ Menú', encodeCb(['m']))]]);
+}
+
+/** Role a 'stock' flow needs: Instalar tóner and Ajustar stock are edit-shaped
+ * (editar); the original Agregar stock flow (no stockAccion) is create-shaped. */
+function stockAccionRole(stockAccion: FlowState['stockAccion']): Role {
+	return stockAccion === 'instalar' || stockAccion === 'ajustar' ? ACTION_ROLE.editar : ACTION_ROLE.crear;
 }
 
 // Appended to end states (a card, a list, a not-found reply) so the user can
@@ -1124,8 +1144,9 @@ async function handleAmbiguousPrinterTap(env: Env, callbackQuery: any, ctx: stri
 		await handleTonerIpReply(env, userId, chatId, flow, ip, role);
 		return undefined;
 	}
-	if (ctx === 'k' && flow?.kind === 'stock') {
-		if (!hasRole(role, flow.stockAccion === 'instalar' ? ACTION_ROLE.editar : ACTION_ROLE.crear)) return insufficientRoleAlert();
+	// stockAjusteColor set means the Ajustar flow is already past its printer step.
+	if (ctx === 'k' && flow?.kind === 'stock' && !flow.stockAjusteColor) {
+		if (!hasRole(role, stockAccionRole(flow.stockAccion))) return insufficientRoleAlert();
 		await handleStockAgregarReply(env, userId, chatId, flow, ip);
 		return undefined;
 	}
@@ -1379,8 +1400,12 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 
 	if (flow.kind === 'stock') {
 		// Defense in depth, same reasoning as the create-kind re-check above.
-		if (!hasRole(role, flow.stockAccion === 'instalar' ? ACTION_ROLE.editar : ACTION_ROLE.crear)) {
+		if (!hasRole(role, stockAccionRole(flow.stockAccion))) {
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
+			return;
+		}
+		if (flow.stockAccion === 'ajustar' && flow.stockAjusteColor) {
+			await handleStockAjusteReply(env, userId, chatId, flow, message.text as string);
 			return;
 		}
 		await handleStockAgregarReply(env, userId, chatId, flow, message.text as string);
@@ -1427,7 +1452,7 @@ async function handleFlowReply(env: Env, userId: string, chatId: number, message
 			if (flow.reporteCrearStage === 'detalle') {
 				await handleReportesCrearDetalleReply(env, userId, chatId, flow, message.text as string);
 			} else {
-				await handleReportesCrearNumeroReply(env, userId, chatId, flow, message.text as string);
+				await handleReportesCrearNumeroReply(env, userId, chatId, flow, message.text as string, userLabelFor(message.from));
 			}
 		}
 		return;
@@ -1505,13 +1530,12 @@ function stockFollowUpKeyboard(colorId: string, ip: string): InlineKeyboardMarku
 }
 
 /**
- * For each flagged (low) color, looks up Stock availability for the
- * printer's MODELO+color and -- only when a Stock row exists for that
- * combination at all (`hasAnyRecord`), regardless of its current CANTIDAD --
- * sends a follow-up message with "Pedir al proveedor"/"Ya tengo stock"
- * buttons. Stays silent when no Stock row exists for that MODELO+color at
- * all: deliberate, so the feature doesn't create noise before real Stock
- * data has been populated for a given model.
+ * For each flagged (low) color, sends one short follow-up with a
+ * "Pedir al proveedor" button: first line is this printer's own stock
+ * ("Negro — stock disponible para este equipo: 2" / "… sin stock para este
+ * equipo"), second line -- only when other printers of the same MODELO have
+ * that color -- the compatible-stock suggestion. Stock de Consumibles is
+ * fetched once for every flagged color.
  *
  * Wrapped per-color in try/catch: this runs after the toner reading has
  * already been successfully recorded and confirmed, so a failure here (e.g.
@@ -1529,14 +1553,21 @@ async function sendLowStockFollowUps(
 ): Promise<void> {
 	if (!modelo) return;
 
+	let stockRows: string[][];
+	try {
+		stockRows = await findAllStockUnits(accessToken, env.SHEET_ID);
+	} catch (err) {
+		console.error('Failed to read stock for low-toner follow-up:', ip, err);
+		return;
+	}
+
 	for (const colorId of flaggedColorIds) {
 		try {
-			const availability = await countAvailable(accessToken, env.SHEET_ID, ip, colorId);
-			if (!availability.hasAnyRecord) continue;
-
-			const text =
-				`Hay ${availability.total} unidad(es) de ${colorId} en stock para esta impresora (${modelo}).\n` +
-				'Cuando instales el tóner, descuéntalo en Stock de Consumibles → Instalar tóner.';
+			const label = TONER_COLOR_LABELS.find((c) => c.id === colorId)?.label ?? colorId;
+			const { own, compatible } = stockForColor(stockRows, ip, modelo, colorId);
+			const lines = [own > 0 ? `${label} — stock disponible para este equipo: ${own}` : `${label} — sin stock para este equipo`];
+			if (compatible > 0) lines.push(`Sugerencia: stock compatible disponible (${modelo.trim()}): ${compatible}`);
+			const text = lines.join('\n');
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: stockFollowUpKeyboard(colorId, ip) });
 		} catch (err) {
 			console.error('Failed to build low-stock follow-up:', ip, colorId, err);
@@ -1674,6 +1705,35 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 	const color = flow.reporteColor!;
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 
+	if (flow.reporteStage === 'editar') {
+		return confirmReporteEditar(env, userId, chatId, flow, userLabel);
+	}
+
+	if (flow.reporteStage === 'numero') {
+		// "Agregar # de reporte": only column H, no ESTADO/fecha change.
+		const numeroReporte = flow.value!;
+		const written = await recordNumeroReporte(accessToken, env.SHEET_ID, rowNumber, numeroReporte);
+		await clearFlow(env.FLOW_KV, userId);
+		if (!written) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Ese reporte ya tiene # de reporte o ya no está abierto. No cambié nada.', {
+				reply_markup: keyboard([menuButtonRow()]),
+			});
+			return undefined;
+		}
+		await logAction(accessToken, env.SHEET_ID, {
+			userId,
+			userLabel,
+			action: 'editar',
+			domain: 'reportes',
+			key: ip,
+			detail: `# de reporte: ${numeroReporte}`,
+		});
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué el # de reporte ${numeroReporte} al reporte de ${ip}.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return undefined;
+	}
+
 	if (flow.reporteStage === 'levantamiento') {
 		const numeroReporteProveedor = flow.value!;
 		const fecha = todayInMexicoCity();
@@ -1785,8 +1845,9 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	// in (kind f/v for edit, the Crear prompt for create/toner, kind b for
 	// delete, the Actualizar reporte flow for reporte, either motivo tap for
 	// reporteCrear, the 'ei' IP pick for equipoCrear).
-	// 'stock' has no confirm step -- its color-pick button
-	// writes directly (handleStockAgregarColorTap), so it never reaches here.
+	// 'stock' only reaches here for Ajustar stock (stockAccion 'ajustar', 'y'
+	// from its delta+motivo summary) -- Agregar/Instalar write from their own
+	// buttons (handleStockAgregarColorTap / handleStockUsarConfirmTap).
 	// Never trust that the entry point checked correctly -- re-derive the
 	// required role from flow.kind here too, right before the real Sheets
 	// write happens.
@@ -1794,9 +1855,16 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	if (flow.kind === 'delete') requiredRole = 'admin';
 	else if (flow.kind === 'create' || flow.kind === 'toner' || flow.kind === 'reporteCrear' || flow.kind === 'equipoCrear')
 		requiredRole = ACTION_ROLE.crear;
-	else requiredRole = ACTION_ROLE.editar; // 'edit' and 'reporte'
+	else requiredRole = ACTION_ROLE.editar; // 'edit', 'reporte' and 'stock' (Ajustar)
 	if (!hasRole(role, requiredRole)) {
 		return insufficientRoleAlert();
+	}
+
+	if (flow.kind === 'stock') {
+		if (flow.stockAccion !== 'ajustar' || !flow.stockAjusteColor || flow.stockAjusteDelta === undefined) {
+			return { text: EDIT_EXPIRED, show_alert: true };
+		}
+		return handleConfirmStockAjuste(env, userId, chatId, flow, userLabel);
 	}
 
 	if (flow.kind === 'create') {
@@ -2128,7 +2196,7 @@ async function handleStockListar(env: Env, chatId: number, role: Role): Promise<
  * for a B/N printer -- there's only one cartridge to pick from, but it still
  * goes through a tap (rather than skipping straight to the write) so the
  * flow stays cancelable and consistent for both printer types. */
-function stockAgregarColorKeyboard(ip: string, tonerTipo: 'B/N' | 'COLOR', tapKind: 'ks' | 'su' = 'ks'): InlineKeyboardMarkup {
+function stockAgregarColorKeyboard(ip: string, tonerTipo: 'B/N' | 'COLOR', tapKind: 'ks' | 'su' | 'kx' = 'ks'): InlineKeyboardMarkup {
 	const colors = tonerTipo === 'COLOR' ? TONER_COLOR_LABELS : TONER_COLOR_LABELS.filter((c) => c.id === 'negro');
 	const rows = colors.map(({ id, label }) => [button(label, encodeCb([tapKind, id, ip]))]);
 	// An explicit ❌ Cancelar (not just ◀ Menú) -- this project's standing
@@ -2138,8 +2206,14 @@ function stockAgregarColorKeyboard(ip: string, tonerTipo: 'B/N' | 'COLOR', tapKi
 	return keyboard([...rows, [button('❌ Cancelar', encodeCb(['x']))], menuButtonRow()]);
 }
 
-async function handleStockAgregarPrompt(env: Env, userId: string, chatId: number, role: Role, stockAccion?: 'instalar'): Promise<void> {
-	if (!hasRole(role, stockAccion === 'instalar' ? ACTION_ROLE.editar : ACTION_ROLE.crear)) {
+async function handleStockAgregarPrompt(
+	env: Env,
+	userId: string,
+	chatId: number,
+	role: Role,
+	stockAccion?: 'instalar' | 'ajustar',
+): Promise<void> {
+	if (!hasRole(role, stockAccionRole(stockAccion))) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
 		return;
 	}
@@ -2192,6 +2266,13 @@ async function handleStockAgregarReply(env: Env, userId: string, chatId: number,
 	const tonerTipo: 'B/N' | 'COLOR' = (found.row[tipoIndex] ?? '').trim().toUpperCase() === 'COLOR' ? 'COLOR' : 'B/N';
 
 	await clearFlow(env.FLOW_KV, userId);
+	if (flow.stockAccion === 'ajustar') {
+		// The kx tap starts a fresh flow of its own (handleStockAjusteColorTap).
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué tóner ajustas en ${ip}?`, {
+			reply_markup: stockAgregarColorKeyboard(ip, tonerTipo, 'kx'),
+		});
+		return;
+	}
 	if (flow.stockAccion === 'instalar') {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué tóner instalaste en ${ip}?`, {
 			reply_markup: stockAgregarColorKeyboard(ip, tonerTipo, 'su'),
@@ -2201,6 +2282,140 @@ async function handleStockAgregarReply(env: Env, userId: string, chatId: number,
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué cartucho agregas para ${ip}?`, {
 		reply_markup: stockAgregarColorKeyboard(ip, tonerTipo),
 	});
+}
+
+// --- Ajustar stock (S4): inventory-error correction, a signed delta plus a
+// required motivo, confirmed via 'y' and logged as "Ajuste de inventario" --
+// deliberately distinct from Instalar tóner's "Consumida 1 unidad" audit.
+
+const STOCK_AJUSTE_FORMATO_INVALIDO =
+	'Formato inválido. Escribe un número distinto de 0 (con + o -) y el motivo, por ejemplo: -1 conteo físico';
+const STOCK_AJUSTE_PATTERN = /^([+-]?\d+)\s+(.+)$/;
+
+function tonerColorLabel(colorId: string): string {
+	return TONER_COLOR_LABELS.find((c) => c.id === colorId)?.label ?? colorId;
+}
+
+function signedDelta(delta: number): string {
+	return delta > 0 ? `+${delta}` : String(delta);
+}
+
+/** "delta motivo" -> parsed pair, or null for any shape violation (no motivo,
+ * a zero/non-integer delta). */
+function parseStockAjuste(text: string): { delta: number; motivo: string } | null {
+	const match = text.trim().match(STOCK_AJUSTE_PATTERN);
+	if (!match) return null;
+	const delta = Number(match[1]);
+	const motivo = match[2].trim();
+	if (!Number.isSafeInteger(delta) || delta === 0 || !motivo) return null;
+	return { delta, motivo };
+}
+
+/** Sends the "delta motivo" force_reply prompt and (re)stores the ajuste flow
+ * pointing at it -- shared by the kx tap and every re-prompt after a rejected reply. */
+async function sendStockAjustePrompt(env: Env, userId: string, chatId: number, ip: string, colorId: string, current: number): Promise<void> {
+	const text = `Ajuste de ${tonerColorLabel(colorId)} para ${ip} (stock actual: ${current}). Escribe cuánto sumar o restar y el motivo, por ejemplo: -1 conteo físico`;
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: { force_reply: true } });
+	const promptMessageId = await extractSentMessageId(promptResponse);
+
+	const now = Date.now();
+	await putFlow(env.FLOW_KV, userId, {
+		v: 1,
+		kind: 'stock',
+		domain: 'impresora',
+		key: ip,
+		chatId,
+		promptMessageId,
+		stockAccion: 'ajustar',
+		stockAjusteColor: colorId,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+	});
+}
+
+/** 'kx' tap: the printer and color are known (both in callback_data); ask for the delta + motivo. */
+async function handleStockAjusteColorTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { total } = await countAvailable(accessToken, env.SHEET_ID, ip, colorId);
+	await sendStockAjustePrompt(env, userId, chatId, ip, colorId, total);
+}
+
+/** The "delta motivo" reply: validates shape and the non-negative result
+ * (re-prompting, flow kept, on either failure), then shows the confirm screen. */
+async function handleStockAjusteReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
+	const ip = flow.key;
+	const colorId = flow.stockAjusteColor!;
+	const label = tonerColorLabel(colorId);
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const { total: before } = await countAvailable(accessToken, env.SHEET_ID, ip, colorId);
+
+	const parsed = parseStockAjuste(text);
+	if (!parsed) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, STOCK_AJUSTE_FORMATO_INVALIDO);
+		await sendStockAjustePrompt(env, userId, chatId, ip, colorId, before);
+		return;
+	}
+
+	const after = before + parsed.delta;
+	if (after < 0) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No puedes dejar el stock en negativo: hay ${before} de ${label}.`);
+		await sendStockAjustePrompt(env, userId, chatId, ip, colorId, before);
+		return;
+	}
+
+	await putFlow(env.FLOW_KV, userId, {
+		...flow,
+		value: text.trim(),
+		stockAjusteDelta: parsed.delta,
+		stockAjusteMotivo: parsed.motivo,
+	});
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`Ajustar ${label} de ${ip}: ${before} → ${after} (${signedDelta(parsed.delta)}). Motivo: ${parsed.motivo}. ¿Confirmas?`,
+		{ reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('❌ Cancelar', encodeCb(['x']))]]) },
+	);
+}
+
+/** 'y' on the ajuste summary: adjustStock re-reads the row and applies the
+ * delta (refusing a negative result if stock changed meanwhile), and only a
+ * real write is audited. MODELO is re-resolved fresh (D5). */
+async function handleConfirmStockAjuste(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
+	const ip = flow.key;
+	const colorId = flow.stockAjusteColor!;
+	const delta = flow.stockAjusteDelta!;
+	const motivo = flow.stockAjusteMotivo ?? '';
+	const label = tonerColorLabel(colorId);
+
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
+
+	// Clear the flow BEFORE the write: the delta is relative, so a double tap
+	// on Confirmar must not find the flow still pending and apply it twice.
+	await clearFlow(env.FLOW_KV, userId);
+	const result = await adjustStock(accessToken, env.SHEET_ID, { ip, modelo, color: colorId, delta, fecha: todayInMexicoCity() });
+	if (!result) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No pude ajustar ${label} de ${ip}: el stock quedaría en negativo. No cambié nada.`, {
+			reply_markup: keyboard([menuButtonRow()]),
+		});
+		return undefined;
+	}
+
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'editar',
+		domain: 'stock',
+		key: ip,
+		detail: `Ajuste de inventario ${modelo} ${colorId}: ${result.before} → ${result.after} (${signedDelta(delta)}). Motivo: ${motivo}`,
+	});
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Ajusté ${label} de ${ip}: ${result.before} → ${result.after}.`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
+	return undefined;
 }
 
 // Reportes' Crear flow (kind 'reporteCrear'): same "resolve printer via
@@ -2293,9 +2508,9 @@ async function handleReportesCrearIpReply(
 
 // Tapping "Tinta / Tóner" shows cartridge-color buttons (B/N printers only get
 // Negro), each carrying color+ip in its own callback_data (kind 'rck'). No
-// FlowState: the report then follows the usual tinta lifecycle through
-// "Actualizar reporte" (levantamiento captures the proveedor folio, entrega
-// adds the unit to Stock).
+// FlowState yet: the color tap starts the optional # de reporte step, and the
+// report then follows the usual tinta lifecycle through "Actualizar reporte"
+// (levantamiento captures the proveedor folio, entrega adds the unit to Stock).
 async function handleReportesCrearTintaTap(env: Env, callbackQuery: any, ip: string, tipoFlag: string): Promise<void> {
 	const chatId = callbackQuery.message.chat.id;
 	const colors = tipoFlag === 'c' ? TONER_COLOR_LABELS : TONER_COLOR_LABELS.filter((c) => c.id === 'negro');
@@ -2305,13 +2520,29 @@ async function handleReportesCrearTintaTap(env: Env, callbackQuery: any, ip: str
 	});
 }
 
-// The color tap is itself the confirmation, same reasoning as handleStockPedirTap:
+// The color tap no longer creates the report on the spot: it asks the optional
+// # de reporte first (typed, or Omitir). Either answer then creates the report
+// immediately -- still no Confirmar step, same reasoning as handleStockPedirTap:
 // opening a tinta report is non-destructive and correctable later.
 async function handleReportesCrearTintaColorTap(env: Env, callbackQuery: any, colorId: string, ip: string): Promise<void> {
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
-	const userLabel = userLabelFor(callbackQuery.from);
+	await beginReportesCrearNumero(env, userId, chatId, ip, 'tinta', undefined, colorId);
+}
 
+/** Creates the tinta report captured by a reporteCrear flow (motivo 'tinta') --
+ * from a typed # de reporte or the Omitir tap. ESTADO is always
+ * 'pendiente de pedido' (createTintaReport), with or without a number. */
+async function createReportesCrearTinta(
+	env: Env,
+	userId: string,
+	chatId: number,
+	flow: FlowState,
+	userLabel: string,
+	numeroReporte?: string,
+): Promise<void> {
+	const ip = flow.key;
+	const colorId = flow.reporteCrearColor!;
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
 	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
@@ -2321,6 +2552,7 @@ async function handleReportesCrearTintaColorTap(env: Env, callbackQuery: any, co
 		modelo,
 		color: colorId,
 		descripcion: `Tóner ${colorId}, reporte creado manualmente`,
+		...(numeroReporte ? { numeroReporte } : {}),
 	});
 	await logAction(accessToken, env.SHEET_ID, {
 		userId,
@@ -2328,29 +2560,33 @@ async function handleReportesCrearTintaColorTap(env: Env, callbackQuery: any, co
 		action: 'crear',
 		domain: 'reportes',
 		key: ip,
-		detail: `Reporte de tinta creado (${colorId})`,
+		detail: numeroReporte ? `Reporte de tinta creado (${colorId}, # ${numeroReporte})` : `Reporte de tinta creado (${colorId})`,
 	});
+	await clearFlow(env.FLOW_KV, userId);
 
-	await sendMessage(
-		env.TELEGRAM_BOT_TOKEN,
-		chatId,
-		`Creé un reporte de tinta para ${ip} (${colorId}). Quedó pendiente de pedido.\nUsa "Actualizar reporte" para registrar el # de reporte del proveedor y la entrega.`,
-		{ reply_markup: keyboard([menuButtonRow()]) },
-	);
+	const text = numeroReporte
+		? `Creé un reporte de tinta para ${ip} (${colorId}). Quedó pendiente de pedido.\n# de reporte: ${numeroReporte}\nUsa "Actualizar reporte" para registrar el levantamiento y la entrega.`
+		: `Creé un reporte de tinta para ${ip} (${colorId}). Quedó pendiente de pedido.\nUsa "Actualizar reporte" para registrar el # de reporte del proveedor y la entrega.`;
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, text, { reply_markup: keyboard([menuButtonRow()]) });
 }
 
-/** Starts the 'numero' step directly for the tapped motivo -- shared by both
- * "Limpieza G. y Mantenimiento" (rcl) and "Correctivo" (rcc, after its own
- * 'detalle' step below), since the # de reporte is always the last thing
- * asked for either motivo, right before the Confirmar/Cancelar summary. */
+/** Starts the optional 'numero' step for the tapped motivo -- shared by
+ * "Limpieza G. y Mantenimiento" (rcl), "Correctivo" (rcc, after its own
+ * 'detalle' step below) and Tinta's color tap (rck), since the # de reporte is
+ * always the last thing asked. The Omitir button goes first so the force_reply
+ * box stays open on the prompt that follows it. */
 async function beginReportesCrearNumero(
 	env: Env,
 	userId: string,
 	chatId: number,
 	ip: string,
-	motivo: 'limpieza' | 'correctivo',
+	motivo: 'tinta' | 'limpieza' | 'correctivo',
 	detalle?: string,
+	color?: string,
 ): Promise<void> {
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_NUMERO_OMITIR_TEXT, {
+		reply_markup: keyboard([[button('Omitir', encodeCb(['rco']))]]),
+	});
 	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_NUMERO_PROMPT, { reply_markup: { force_reply: true } });
 	const promptMessageId = await extractSentMessageId(promptResponse);
 
@@ -2363,6 +2599,7 @@ async function beginReportesCrearNumero(
 		reporteCrearStage: 'numero',
 		reporteCrearMotivo: motivo,
 		reporteCrearDetalle: detalle,
+		reporteCrearColor: color,
 		chatId,
 		promptMessageId,
 		createdAt: now,
@@ -2416,31 +2653,72 @@ async function handleReportesCrearDetalleReply(env: Env, userId: string, chatId:
 	await beginReportesCrearNumero(env, userId, chatId, flow.key, 'correctivo', detalle);
 }
 
-/** The last reply step for both motivos -- the # de reporte, typed by hand
- * (there's no external system generating it). Any non-empty text is
- * accepted, same tolerance as tinta's levantamiento # de reporte proveedor. */
-async function handleReportesCrearNumeroReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
-	const numeroReporte = text.trim();
-	if (!numeroReporte) {
-		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe el # de reporte.');
-		return;
-	}
-
+/** Shared by the typed-number reply and the Omitir tap (limpieza/correctivo):
+ * stores the decided number ('' = omitted) and shows the Confirmar/Cancelar
+ * summary. Storing '' (not undefined) marks the step as answered, so the
+ * shared confirm handler accepts it and plain text no longer feeds this step. */
+async function showReportesCrearSummary(env: Env, userId: string, chatId: number, flow: FlowState, numeroReporte: string): Promise<void> {
 	await putFlow(env.FLOW_KV, userId, { ...flow, value: numeroReporte });
 
+	const numeroLine = `# de reporte: ${numeroReporte || REPORTE_SIN_NUMERO}`;
 	const lines =
 		flow.reporteCrearMotivo === 'correctivo'
-			? [`¿Crear reporte correctivo para ${flow.key}?`, `Detalle: ${flow.reporteCrearDetalle}`, `# de reporte: ${numeroReporte}`]
-			: [`¿Crear reporte de limpieza para ${flow.key}?`, `# de reporte: ${numeroReporte}`];
+			? [`¿Crear reporte correctivo para ${flow.key}?`, `Detalle: ${flow.reporteCrearDetalle}`, numeroLine]
+			: [`¿Crear reporte de limpieza para ${flow.key}?`, numeroLine];
 
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'), {
 		reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
 	});
 }
 
+/** The last reply step for every motivo -- the # de reporte, typed by hand
+ * (there's no external system generating it). Any non-empty text is
+ * accepted, same tolerance as tinta's levantamiento # de reporte proveedor;
+ * empty text is still rejected -- skipping is the Omitir button's job. */
+async function handleReportesCrearNumeroReply(
+	env: Env,
+	userId: string,
+	chatId: number,
+	flow: FlowState,
+	text: string,
+	userLabel: string,
+): Promise<void> {
+	const numeroReporte = text.trim();
+	if (!numeroReporte) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe el # de reporte.');
+		return;
+	}
+
+	if (flow.reporteCrearMotivo === 'tinta') {
+		await createReportesCrearTinta(env, userId, chatId, flow, userLabel, numeroReporte);
+		return;
+	}
+	await showReportesCrearSummary(env, userId, chatId, flow, numeroReporte);
+}
+
+/** "Omitir" (kind 'rco'): only valid while a reporteCrear flow waits at stage
+ * 'numero' with no number decided yet. Tinta creates right away without a
+ * number; limpieza/correctivo continue to the same summary with a blank one. */
+async function handleReportesCrearOmitirTap(env: Env, callbackQuery: any): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'reporteCrear' || flow.reporteCrearStage !== 'numero' || flow.value !== undefined) {
+		return { text: EDIT_EXPIRED, show_alert: true };
+	}
+	if (flow.reporteCrearMotivo === 'tinta') {
+		await createReportesCrearTinta(env, userId, chatId, flow, userLabelFor(callbackQuery.from));
+		return undefined;
+	}
+	await showReportesCrearSummary(env, userId, chatId, flow, '');
+	return undefined;
+}
+
 async function handleConfirmReportesCrear(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
 	const ip = flow.key;
 	const numeroReporte = flow.value!;
+	const numeroDisplay = numeroReporte || REPORTE_SIN_NUMERO;
+	const numeroAudit = numeroReporte ? `# ${numeroReporte}` : 'sin # de reporte';
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 
 	if (flow.reporteCrearMotivo === 'correctivo') {
@@ -2452,16 +2730,20 @@ async function handleConfirmReportesCrear(env: Env, userId: string, chatId: numb
 			action: 'crear',
 			domain: 'reportes',
 			key: ip,
-			detail: `Reporte correctivo creado: ${detalle} (# ${numeroReporte})`,
+			detail: `Reporte correctivo creado: ${detalle} (${numeroAudit})`,
 		});
 		await clearFlow(env.FLOW_KV, userId);
 		await sendMessage(
 			env.TELEGRAM_BOT_TOKEN,
 			chatId,
-			`Creé un reporte correctivo para ${ip}. Quedó pendiente.\nDetalle: ${detalle}\n# de reporte: ${numeroReporte}`,
+			`Creé un reporte correctivo para ${ip}. Quedó pendiente.\nDetalle: ${detalle}\n# de reporte: ${numeroDisplay}`,
 			{ reply_markup: keyboard([menuButtonRow()]) },
 		);
 		return undefined;
+	}
+	if (flow.reporteCrearMotivo !== 'limpieza') {
+		// Tinta creates from its numero step directly and never reaches Confirmar.
+		return { text: EDIT_EXPIRED, show_alert: true };
 	}
 
 	await createLimpiezaReport(accessToken, env.SHEET_ID, { ip, numeroReporte });
@@ -2471,15 +2753,12 @@ async function handleConfirmReportesCrear(env: Env, userId: string, chatId: numb
 		action: 'crear',
 		domain: 'reportes',
 		key: ip,
-		detail: `Reporte de limpieza creado (# ${numeroReporte})`,
+		detail: `Reporte de limpieza creado (${numeroAudit})`,
 	});
 	await clearFlow(env.FLOW_KV, userId);
-	await sendMessage(
-		env.TELEGRAM_BOT_TOKEN,
-		chatId,
-		`Creé un reporte de limpieza para ${ip}. Quedó pendiente.\n# de reporte: ${numeroReporte}`,
-		{ reply_markup: keyboard([menuButtonRow()]) },
-	);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Creé un reporte de limpieza para ${ip}. Quedó pendiente.\n# de reporte: ${numeroDisplay}`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
 	return undefined;
 }
 
@@ -2499,12 +2778,20 @@ function reporteLineLabel(row: string[]): string {
 
 // Listar reportes' estado filter, picked before anything is listed and
 // carried in the 'rp' callback's 3rd slot so paging keeps it. Matches the
-// ESTADO text itself (trimmed, case-insensitive, since the sheet is also
-// edited by hand): 'p' = starts with "pendiente" (limpieza/correctivo's
-// "pendiente" and tinta's "pendiente de pedido"), 'e' = "entregado",
-// 't' = everything. In-between estados (esperando entrega, en proceso) and
-// "cerrado" only show under Todos.
-type ReportesFiltro = 'p' | 'e' | 't';
+// exact ESTADO text (trimmed, case-insensitive, since the sheet is also
+// edited by hand) against both lifecycles' vocabularies:
+// 'p' Pendientes = "pendiente" / "pendiente de pedido" (not started),
+// 'i' En proceso = "en proceso" / "esperando entrega" (in progress),
+// 'c' Cerrados = "cerrado" / "entregado" (terminal for either lifecycle),
+// 't' = everything (including any hand-typed estado outside these sets).
+// The retired 'e' (Entregados) filter id maps to Cerrados so buttons on old
+// messages keep working.
+type ReportesFiltro = 'p' | 'i' | 'c' | 't';
+
+const estadoIn =
+	(...estados: string[]) =>
+	(row: string[]): boolean =>
+		estados.includes(normalizedEstado(row));
 
 function normalizedEstado(row: string[]): string {
 	return (row[5] ?? '').trim().toLowerCase();
@@ -2516,14 +2803,21 @@ const REPORTES_FILTROS: { id: ReportesFiltro; label: string; empty: string; head
 		label: 'Pendientes',
 		empty: 'No hay reportes pendientes.',
 		header: `${REPORTES_LABEL} pendientes`,
-		matches: (row) => normalizedEstado(row).startsWith('pendiente'),
+		matches: estadoIn('pendiente', 'pendiente de pedido'),
 	},
 	{
-		id: 'e',
-		label: 'Entregados',
-		empty: 'No hay reportes entregados.',
-		header: `${REPORTES_LABEL} entregados`,
-		matches: (row) => normalizedEstado(row) === 'entregado',
+		id: 'i',
+		label: 'En proceso',
+		empty: 'No hay reportes en proceso.',
+		header: `${REPORTES_LABEL} en proceso`,
+		matches: estadoIn('en proceso', 'esperando entrega'),
+	},
+	{
+		id: 'c',
+		label: 'Cerrados',
+		empty: 'No hay reportes cerrados.',
+		header: `${REPORTES_LABEL} cerrados`,
+		matches: estadoIn('cerrado', 'entregado'),
 	},
 	{ id: 't', label: 'Todos', empty: 'No hay reportes registrados.', header: REPORTES_LABEL, matches: () => true },
 ];
@@ -2531,6 +2825,7 @@ const REPORTES_FILTROS: { id: ReportesFiltro; label: string; empty: string; head
 const REPORTES_FILTRO_PROMPT = '¿Qué reportes quieres ver?';
 
 function parseReportesFiltro(raw: string | undefined): ReportesFiltro {
+	if (raw === 'e') return 'c';
 	return REPORTES_FILTROS.find((f) => f.id === raw)?.id ?? 't';
 }
 
@@ -2549,7 +2844,13 @@ async function buildReportesListarPage(
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	const chronological = await findAllReports(accessToken, env.SHEET_ID);
 	const filtroInfo = REPORTES_FILTROS.find((f) => f.id === filtro)!;
-	const mostRecentFirst = chronological.filter(filtroInfo.matches).reverse();
+	// Each row keeps its real sheet row number (header is row 1, so data starts
+	// at row 2 -- same numbering as reportes.ts's fetchReporteRows) so its card
+	// button can re-read exactly that row.
+	const mostRecentFirst = chronological
+		.map((row, index) => ({ rowNumber: index + 2, row }))
+		.filter(({ row }) => filtroInfo.matches(row))
+		.reverse();
 
 	const totalPages = Math.max(1, Math.ceil(mostRecentFirst.length / PAGE_SIZE));
 	const currentPage = Math.min(Math.max(page, 1), totalPages);
@@ -2557,7 +2858,12 @@ async function buildReportesListarPage(
 	const pageRows = mostRecentFirst.slice(start, start + PAGE_SIZE);
 
 	const header = pageRows.length > 0 ? `${filtroInfo.header} — página ${currentPage} de ${totalPages}` : filtroInfo.empty;
-	const text = [header, ...pageRows.map(reporteLineLabel)].join('\n');
+	const text = [header, ...pageRows.map(({ row }) => reporteLineLabel(row))].join('\n');
+	// One button per listed report (same line as the text), opening its card;
+	// the page+filter ride along so the card's "Volver" returns right here.
+	const reportButtons = pageRows.map(({ rowNumber, row }) => [
+		button(truncateButtonLabel(reporteLineLabel(row)), encodeCb(['rv', String(rowNumber), String(currentPage), filtro])),
+	]);
 
 	const pageCb = (n: number) => encodeCb(['rp', String(n), filtro]);
 	const navRow = [];
@@ -2566,7 +2872,262 @@ async function buildReportesListarPage(
 	if (currentPage < totalPages) navRow.push(button('▶', pageCb(currentPage + 1)));
 	if (currentPage < totalPages - 1) navRow.push(button('⏭', pageCb(totalPages)));
 
-	return { text, markup: keyboard([...(navRow.length > 0 ? [navRow] : []), ...reportesFiltroRows(filtro), menuButtonRow()]) };
+	return {
+		text,
+		markup: keyboard([...reportButtons, ...(navRow.length > 0 ? [navRow] : []), ...reportesFiltroRows(filtro), menuButtonRow()]),
+	};
+}
+
+const REPORTE_BUTTON_LABEL_MAX = 60;
+
+/** Keeps a listed report's button readable on a phone: long lines (a long
+ * correctivo detalle, say) are cut with an ellipsis -- the listing text above
+ * still shows the whole line. */
+function truncateButtonLabel(label: string): string {
+	return label.length <= REPORTE_BUTTON_LABEL_MAX ? label : `${label.slice(0, REPORTE_BUTTON_LABEL_MAX - 1)}…`;
+}
+
+const REPORTE_CONCLUIDO_CARD = 'Reporte concluido: no se puede editar.';
+const REPORTE_CONCLUIDO_REFUSAL = 'Ese reporte ya está concluido. No cambié nada.';
+const REPORTE_NOT_FOUND = 'No encontré ese reporte.';
+
+function isTintaRow(row: string[]): boolean {
+	return (row[2] ?? '').trim().toLowerCase() === 'tinta';
+}
+
+/** The card (ficha) for one report, opened from Listar (kind 'rv'). Edit
+ * buttons follow S5: concluded -> none (and the card says so); open with a #
+ * de reporte -> only Editar; open without one -> Agregar # + Editar. They are
+ * only shown to the editar role; every edit callback re-checks role and
+ * re-reads the row anyway. FECHA LEVANTAMIENTO / FECHA ENTREGA mean fecha de
+ * inicio / cierre for limpieza/correctivo (see reportes.ts's COL comment). */
+function buildReporteCard(
+	report: FoundReporteRow,
+	canEdit: boolean,
+	page: string,
+	filtro: ReportesFiltro,
+): { text: string; markup: InlineKeyboardMarkup } {
+	const [fecha, ip, tipo, color, descripcion, estado, fechaG, numeroReporte, fechaI, notas] = report.row;
+	const isTinta = isTintaRow(report.row);
+	const numero = (numeroReporte ?? '').trim();
+	const closed = isReporteClosed(tipo, estado);
+
+	const lines = ['Ficha del reporte', `Fecha: ${fecha ?? ''}`, `IP: ${ip ?? ''}`, `Tipo: ${tipo ?? ''}`];
+	if (isTinta) lines.push(`Color: ${color ?? ''}`);
+	lines.push(`Descripción: ${descripcion ?? ''}`, `Estado: ${estado ?? ''}`, `# de reporte: ${numero || REPORTE_SIN_NUMERO}`);
+	if ((fechaG ?? '').trim()) lines.push(`${isTinta ? 'Fecha levantamiento' : 'Fecha de inicio'}: ${fechaG}`);
+	if ((fechaI ?? '').trim()) lines.push(`${isTinta ? 'Fecha entrega' : 'Fecha de cierre'}: ${fechaI}`);
+	if ((notas ?? '').trim()) lines.push(`Notas: ${notas}`);
+	if (closed) lines.push(REPORTE_CONCLUIDO_CARD);
+
+	const rows: InlineKeyboardButton[][] = [];
+	if (canEdit && !closed) {
+		const row = String(report.rowNumber);
+		const editRow = [button('Editar reporte', encodeCb(['rve', row]))];
+		rows.push(numero ? editRow : [button('Agregar # de reporte', encodeCb(['rva', row])), ...editRow]);
+	}
+	rows.push([button('◀ Volver a la lista', encodeCb(['rp', page, filtro]))], menuButtonRow());
+	return { text: lines.join('\n'), markup: keyboard(rows) };
+}
+
+/** Kind 'rv': open a listed report's card in place (editMessageText). */
+async function handleReporteCardTap(env: Env, callbackQuery: any, role: Role, rowNumber: number, page: string, filtro: ReportesFiltro): Promise<Alert> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const report = await getReporteRow(accessToken, env.SHEET_ID, rowNumber);
+	if (!report) return { text: REPORTE_NOT_FOUND, show_alert: true };
+	const { text, markup } = buildReporteCard(report, hasRole(role, ACTION_ROLE.editar), page, filtro);
+	await editMessageText(env.TELEGRAM_BOT_TOKEN, callbackQuery.message.chat.id, callbackQuery.message.message_id, text, {
+		reply_markup: markup,
+	});
+	return undefined;
+}
+
+/** Re-reads the card's report fresh (never trusting the card's snapshot) and
+ * refuses -- telling the user, writing nothing -- if it's gone or concluded.
+ * Returns the open report, or undefined when the caller must stop. */
+async function readOpenReporteForEdit(env: Env, chatId: number, rowNumber: number): Promise<FoundReporteRow | undefined> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const report = await getReporteRow(accessToken, env.SHEET_ID, rowNumber);
+	if (!report) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_NOT_FOUND, { reply_markup: keyboard([menuButtonRow()]) });
+		return undefined;
+	}
+	if (isReporteClosed(report.row[2], report.row[5])) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CONCLUIDO_REFUSAL, { reply_markup: keyboard([menuButtonRow()]) });
+		return undefined;
+	}
+	return report;
+}
+
+/** A 'reporte'-kind flow bound to one report row, for the card's edit paths. */
+function cardReporteFlow(chatId: number, report: FoundReporteRow, overrides: Partial<FlowState>): FlowState {
+	const now = Date.now();
+	return {
+		v: 1,
+		kind: 'reporte',
+		domain: 'impresora',
+		key: report.row[1] ?? '',
+		reporteRowNumber: report.rowNumber,
+		reporteColor: report.row[3] ?? '',
+		chatId,
+		promptMessageId: 0,
+		createdAt: now,
+		expiresAt: now + FLOW_TTL_MS,
+		...overrides,
+	};
+}
+
+/** Kind 'rva': the card's "Agregar # de reporte" -- any open report (tinta at
+ * 'pendiente de pedido' included) whose # is still blank. Reuses the T4
+ * 'numero' path (force_reply -> Confirmar -> recordNumeroReporte, which
+ * re-checks open + blank H at write time). Never offers a second number. */
+async function handleReporteCardAgregarNumeroTap(env: Env, callbackQuery: any, rowNumber: number): Promise<void> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const report = await readOpenReporteForEdit(env, chatId, rowNumber);
+	if (!report) return;
+	if ((report.row[7] ?? '').trim()) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Ese reporte ya tiene # de reporte.', { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+	await startReporteAgregarNumero(env, userId, chatId, cardReporteFlow(chatId, report, {}));
+}
+
+const REPORTE_CAMPOS: Record<ReporteCampoEditable, { cb: string; label: string; articulo: string }> = {
+	color: { cb: 'c', label: 'Color', articulo: 'el color' },
+	descripcion: { cb: 'd', label: 'Descripción', articulo: 'la descripción' },
+	notas: { cb: 'n', label: 'Notas', articulo: 'las notas' },
+};
+
+const REPORTE_TEXT_CAMPOS: Record<'descripcion' | 'notas', { actual: string; prompt: string; empty: string }> = {
+	descripcion: { actual: 'Descripción actual', prompt: 'Escribe la nueva descripción:', empty: 'Escribe la nueva descripción.' },
+	notas: { actual: 'Notas actuales', prompt: 'Escribe las nuevas notas:', empty: 'Escribe las nuevas notas.' },
+};
+
+function parseReporteCampo(raw: string | undefined): ReporteCampoEditable | undefined {
+	return (Object.keys(REPORTE_CAMPOS) as ReporteCampoEditable[]).find((campo) => REPORTE_CAMPOS[campo].cb === raw);
+}
+
+/** Kind 'rve': the card's "Editar reporte" field picker -- Color only for tinta. */
+async function handleReporteCardEditarTap(env: Env, callbackQuery: any, rowNumber: number): Promise<void> {
+	const chatId = callbackQuery.message.chat.id;
+	const report = await readOpenReporteForEdit(env, chatId, rowNumber);
+	if (!report) return;
+	const campos: ReporteCampoEditable[] = isTintaRow(report.row) ? ['color', 'descripcion', 'notas'] : ['descripcion', 'notas'];
+	const row = String(report.rowNumber);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Qué quieres editar del reporte de ${report.row[1]}?`, {
+		reply_markup: keyboard([campos.map((campo) => button(REPORTE_CAMPOS[campo].label, encodeCb(['rvf', row, REPORTE_CAMPOS[campo].cb]))), menuButtonRow()]),
+	});
+}
+
+/** Kind 'rvf': a field was picked. Color -> color buttons (kind 'rvc', filtered
+ * by the printer's TIPO when it's known to be B/N); Descripción/Notas ->
+ * force_reply, then a Confirmar/Cancelar summary (stage 'editar'). */
+async function handleReporteCardCampoTap(env: Env, callbackQuery: any, rowNumber: number, campo: ReporteCampoEditable): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	const report = await readOpenReporteForEdit(env, chatId, rowNumber);
+	if (!report) return undefined;
+	const ip = report.row[1] ?? '';
+
+	if (campo === 'color') {
+		if (!isTintaRow(report.row)) return { text: 'Ese campo no aplica a este reporte.', show_alert: true };
+		const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+		const printer = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
+		const tipoIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
+		const isBn = (printer?.row[tipoIndex] ?? '').trim().toUpperCase() === 'B/N';
+		const colors = isBn ? TONER_COLOR_LABELS.filter((c) => c.id === 'negro') : TONER_COLOR_LABELS;
+		const rows = colors.map(({ id, label }) => [button(label, encodeCb(['rvc', String(report.rowNumber), id]))]);
+		await sendMessage(
+			env.TELEGRAM_BOT_TOKEN,
+			chatId,
+			`Color actual: ${report.row[3] || '(vacío)'}. Elige el nuevo color del reporte de ${ip}:`,
+			{ reply_markup: keyboard([...rows, menuButtonRow()]) },
+		);
+		return undefined;
+	}
+
+	const textCampo = REPORTE_TEXT_CAMPOS[campo];
+	const actual = (campo === 'descripcion' ? report.row[4] : report.row[9]) ?? '';
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `${textCampo.actual}: ${actual || '(vacío)'}\n${textCampo.prompt}`, {
+		reply_markup: { force_reply: true },
+	});
+	await putFlow(
+		env.FLOW_KV,
+		userId,
+		cardReporteFlow(chatId, report, {
+			reporteStage: 'editar',
+			reporteEditCampo: campo,
+			promptMessageId: await extractSentMessageId(promptResponse),
+		}),
+	);
+	return undefined;
+}
+
+/** Shared tail of every "Editar reporte" write: updateReporteCampo writes only
+ * that column after re-checking the row is still open; then audit + reply. */
+async function applyReporteCampoEdit(
+	env: Env,
+	userId: string,
+	userLabel: string,
+	chatId: number,
+	rowNumber: number,
+	ip: string,
+	campo: ReporteCampoEditable,
+	nuevo: string,
+): Promise<void> {
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const result = await updateReporteCampo(accessToken, env.SHEET_ID, rowNumber, campo, nuevo);
+	if (!result) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_CONCLUIDO_REFUSAL, { reply_markup: keyboard([menuButtonRow()]) });
+		return;
+	}
+	const anterior = result.anterior || '(vacío)';
+	const { label, articulo } = REPORTE_CAMPOS[campo];
+	await logAction(accessToken, env.SHEET_ID, {
+		userId,
+		userLabel,
+		action: 'editar',
+		domain: 'reportes',
+		key: ip,
+		detail: `${label}: ${anterior} → ${nuevo}`,
+	});
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Actualicé ${articulo} del reporte de ${ip}: ${anterior} → ${nuevo}.`, {
+		reply_markup: keyboard([menuButtonRow()]),
+	});
+}
+
+/** Kind 'rvc': a color tap writes COLOR right away (no Confirmar -- the tap
+ * itself is the choice, same as Crear's color pick), after a fresh re-read. */
+async function handleReporteCardColorTap(env: Env, callbackQuery: any, rowNumber: number, colorId: string): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+	if (!TONER_COLOR_LABELS.some((c) => c.id === colorId)) return { text: 'Acción no reconocida.', show_alert: true };
+	const report = await readOpenReporteForEdit(env, chatId, rowNumber);
+	if (!report) return undefined;
+	if (!isTintaRow(report.row)) return { text: 'Ese campo no aplica a este reporte.', show_alert: true };
+	if (colorId !== 'negro') {
+		// The picker only offers Negro for a B/N printer; enforce it server-side too.
+		const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+		const printer = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, report.row[1] ?? '');
+		const tipoIndex = DOMAINS.impresora.fields.findIndex((f) => f.id === 'tipo');
+		if ((printer?.row[tipoIndex] ?? '').trim().toUpperCase() === 'B/N') {
+			return { text: 'Ese color no aplica a una impresora B/N.', show_alert: true };
+		}
+	}
+	if ((report.row[3] ?? '').trim() === colorId) {
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `El color ya es ${colorId}. No cambié nada.`, { reply_markup: keyboard([menuButtonRow()]) });
+		return undefined;
+	}
+	await applyReporteCampoEdit(env, userId, userLabelFor(callbackQuery.from), chatId, report.rowNumber, report.row[1] ?? '', 'color', colorId);
+	return undefined;
+}
+
+/** Confirmar on a Descripción/Notas edit (flow stage 'editar'). */
+async function confirmReporteEditar(env: Env, userId: string, chatId: number, flow: FlowState, userLabel: string): Promise<Alert> {
+	await clearFlow(env.FLOW_KV, userId);
+	await applyReporteCampoEdit(env, userId, userLabel, chatId, flow.reporteRowNumber!, flow.key, flow.reporteEditCampo!, flow.value!);
+	return undefined;
 }
 
 async function handleReportesListar(env: Env, chatId: number, role: Role): Promise<void> {
@@ -2592,14 +3153,33 @@ function reportesAmbiguousKeyboard(ip: string, reports: FoundReporteRow[]): Inli
 // immediate force_reply -- "Usar hoy" is the fast path (feeds today's date
 // through the exact same reply handler a manual date would use), "Escribir
 // otra fecha" is the escape hatch for the real "the box arrived the next
-// day"-style case.
-function reporteFechaKeyboard(): InlineKeyboardMarkup {
+// day"-style case. `agregarNumero` adds the "Agregar # de reporte" side path
+// (kind 'ra') for a report whose # REPORTE PROVEEDOR is still blank.
+function reporteFechaKeyboard(agregarNumero = false): InlineKeyboardMarkup {
 	return keyboard([
 		[button('Usar hoy', encodeCb(['rh']))],
 		[button('Escribir otra fecha', encodeCb(['rf']))],
+		...(agregarNumero ? [[button('Agregar # de reporte', encodeCb(['ra']))]] : []),
 		[button('❌ Cancelar', encodeCb(['x']))],
 		menuButtonRow(),
 	]);
+}
+
+/** The three stages that open on reporteFechaKeyboard -- the only ones its
+ * buttons (rh/rf/ra) may act on, so a stale tap can never feed a date into the
+ * levantamiento/numero/observaciones steps. */
+function isReporteFechaStage(stage: FlowState['reporteStage']): stage is 'entrega' | 'inicio' | 'cierre' {
+	return stage === 'entrega' || stage === 'inicio' || stage === 'cierre';
+}
+
+async function showLevantamientoSummary(env: Env, userId: string, chatId: number, flow: FlowState, numero: string): Promise<void> {
+	await putFlow(env.FLOW_KV, userId, { ...flow, value: numero });
+	await sendMessage(
+		env.TELEGRAM_BOT_TOKEN,
+		chatId,
+		`¿Registrar levantamiento del reporte de ${flow.key} (${flow.reporteColor})? # Reporte proveedor: ${numero}`,
+		{ reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]) },
+	);
 }
 
 const REPORTE_FECHA_LABEL: Record<'entrega' | 'inicio' | 'cierre', string> = {
@@ -2628,6 +3208,7 @@ async function beginReporteUpdate(env: Env, userId: string, chatId: number, ip: 
 	const tipo = report.row[2];
 	const estado = report.row[5];
 	const color = report.row[3];
+	const numeroReporte = (report.row[7] ?? '').trim();
 	const isTinta = tipo === 'tinta';
 
 	const openEstados = isTinta ? ['pendiente de pedido', 'esperando entrega'] : ['pendiente', 'en proceso'];
@@ -2663,6 +3244,12 @@ async function beginReporteUpdate(env: Env, userId: string, chatId: number, ip: 
 	};
 
 	if (reporteStage === 'levantamiento') {
+		// Number already captured at creation: don't ask it again, go straight to
+		// the levantamiento confirm using it.
+		if (numeroReporte) {
+			await showLevantamientoSummary(env, userId, chatId, baseFlow, numeroReporte);
+			return;
+		}
 		const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_LEVANTAMIENTO_PROMPT, {
 			reply_markup: { force_reply: true },
 		});
@@ -2679,8 +3266,38 @@ async function beginReporteUpdate(env: Env, userId: string, chatId: number, ip: 
 		env.TELEGRAM_BOT_TOKEN,
 		chatId,
 		`Fecha de ${REPORTE_FECHA_LABEL[reporteStage]} para ${ip}: ${today} (hoy).\n¿La usamos o quieres escribir otra fecha?`,
-		{ reply_markup: reporteFechaKeyboard() },
+		{ reply_markup: reporteFechaKeyboard(!numeroReporte) },
 	);
+}
+
+/** Tapping "Agregar # de reporte" on reporteFechaKeyboard -- moves the flow to
+ * the 'numero' side path and asks the number (force_reply). Whether column H
+ * is still blank is re-checked at write time by recordNumeroReporte. */
+async function handleReporteAgregarNumeroTap(env: Env, callbackQuery: any): Promise<Alert> {
+	const userId = String(callbackQuery.from.id);
+	const chatId = callbackQuery.message.chat.id;
+
+	const flow = await getFlow(env.FLOW_KV, userId);
+	if (!flow || flow.kind !== 'reporte' || !isReporteFechaStage(flow.reporteStage) || flow.value !== undefined) {
+		return { text: EDIT_EXPIRED, show_alert: true };
+	}
+
+	await startReporteAgregarNumero(env, userId, chatId, flow);
+	return undefined;
+}
+
+/** Asks the # de reporte (force_reply) and stores `flow` at stage 'numero' --
+ * shared by Actualizar's 'ra' and the Listar card's 'rva'. */
+async function startReporteAgregarNumero(env: Env, userId: string, chatId: number, flow: FlowState): Promise<void> {
+	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_AGREGAR_NUMERO_PROMPT, {
+		reply_markup: { force_reply: true },
+	});
+	await putFlow(env.FLOW_KV, userId, {
+		...flow,
+		reporteStage: 'numero',
+		value: undefined,
+		promptMessageId: await extractSentMessageId(promptResponse),
+	});
 }
 
 /** Tapping "Usar hoy" on reporteFechaKeyboard -- feeds today's date through
@@ -2692,7 +3309,7 @@ async function handleReporteFechaHoyTap(env: Env, callbackQuery: any): Promise<v
 	const chatId = callbackQuery.message.chat.id;
 
 	const flow = await getFlow(env.FLOW_KV, userId);
-	if (!flow || flow.kind !== 'reporte') {
+	if (!flow || flow.kind !== 'reporte' || !isReporteFechaStage(flow.reporteStage)) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED, { reply_markup: keyboard([menuButtonRow()]) });
 		return;
 	}
@@ -2707,7 +3324,7 @@ async function handleReporteFechaEscribirTap(env: Env, callbackQuery: any): Prom
 	const chatId = callbackQuery.message.chat.id;
 
 	const flow = await getFlow(env.FLOW_KV, userId);
-	if (!flow || flow.kind !== 'reporte') {
+	if (!flow || flow.kind !== 'reporte' || !isReporteFechaStage(flow.reporteStage)) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EDIT_EXPIRED, { reply_markup: keyboard([menuButtonRow()]) });
 		return;
 	}
@@ -2776,18 +3393,37 @@ async function handleReportesActualizarReply(env: Env, userId: string, chatId: n
 async function handleReporteValueReply(env: Env, userId: string, chatId: number, flow: FlowState, text: string): Promise<void> {
 	const value = text.trim();
 
+	if (flow.reporteStage === 'editar') {
+		const campo = flow.reporteEditCampo!;
+		if (!value) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, REPORTE_TEXT_CAMPOS[campo].empty);
+			return;
+		}
+		await putFlow(env.FLOW_KV, userId, { ...flow, value });
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Cambiar ${REPORTE_CAMPOS[campo].articulo} del reporte de ${flow.key} a "${value}"?`, {
+			reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+		});
+		return;
+	}
+
 	if (flow.reporteStage === 'levantamiento') {
 		if (!value) {
 			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe el # de reporte del proveedor.');
 			return;
 		}
+		await showLevantamientoSummary(env, userId, chatId, flow, value);
+		return;
+	}
+
+	if (flow.reporteStage === 'numero') {
+		if (!value) {
+			await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, 'Escribe el # de reporte.');
+			return;
+		}
 		await putFlow(env.FLOW_KV, userId, { ...flow, value });
-		await sendMessage(
-			env.TELEGRAM_BOT_TOKEN,
-			chatId,
-			`¿Registrar levantamiento del reporte de ${flow.key} (${flow.reporteColor})? # Reporte proveedor: ${value}`,
-			{ reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]) },
-		);
+		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `¿Agregar el # de reporte ${value} al reporte de ${flow.key}?`, {
+			reply_markup: keyboard([[button('Confirmar', encodeCb(['y'])), button('Cancelar', encodeCb(['x']))]]),
+		});
 		return;
 	}
 
@@ -3119,6 +3755,40 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 			} else {
 				await handleReporteFechaEscribirTap(env, callbackQuery);
 			}
+		} else if (kind === 'ra') {
+			// "Agregar # de reporte": same role as the rest of Actualizar reporte.
+			alert = hasRole(role, ACTION_ROLE.editar) ? await handleReporteAgregarNumeroTap(env, callbackQuery) : insufficientRoleAlert();
+		} else if (kind === 'rv' && letter) {
+			// Listar → tap a report: its card. 'letter' carries the sheet row,
+			// rest[0]/rest[1] the listing's page/filter for "Volver a la lista".
+			alert = hasRole(role, ACTION_ROLE.listar)
+				? await handleReporteCardTap(env, callbackQuery, role, Number(letter), rest[0] || '1', parseReportesFiltro(rest[1]))
+				: insufficientRoleAlert();
+		} else if (kind === 'rva' && letter) {
+			// Card edit callbacks: same role as Actualizar reporte, re-checked here
+			// (a viewer never sees them, but could forge one).
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReporteCardAgregarNumeroTap(env, callbackQuery, Number(letter));
+			}
+		} else if (kind === 'rve' && letter) {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleReporteCardEditarTap(env, callbackQuery, Number(letter));
+			}
+		} else if (kind === 'rvf' && letter && parseReporteCampo(rest[0])) {
+			alert = hasRole(role, ACTION_ROLE.editar)
+				? await handleReporteCardCampoTap(env, callbackQuery, Number(letter), parseReporteCampo(rest[0])!)
+				: insufficientRoleAlert();
+		} else if (kind === 'rvc' && letter && rest[0]) {
+			alert = hasRole(role, ACTION_ROLE.editar)
+				? await handleReporteCardColorTap(env, callbackQuery, Number(letter), rest[0])
+				: insufficientRoleAlert();
+		} else if (kind === 'rco') {
+			// "Omitir" on Crear reporte's optional # de reporte: same role as the Crear flow.
+			alert = hasRole(role, ACTION_ROLE.crear) ? await handleReportesCrearOmitirTap(env, callbackQuery) : insufficientRoleAlert();
 		} else if (kind === 'rn') {
 			if (!hasRole(role, ACTION_ROLE.crear)) {
 				alert = insufficientRoleAlert();
@@ -3178,6 +3848,21 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 				alert = insufficientRoleAlert();
 			} else {
 				await handleStockAgregarPrompt(env, userId, chatId, role, 'instalar');
+			}
+		} else if (kind === 'kj') {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else {
+				await handleStockAgregarPrompt(env, userId, chatId, role, 'ajustar');
+			}
+		} else if (kind === 'kx' && letter && rest[0]) {
+			if (!hasRole(role, ACTION_ROLE.editar)) {
+				alert = insufficientRoleAlert();
+			} else if (!TONER_COLOR_LABELS.some((c) => c.id === letter)) {
+				// Only reachable with hand-crafted callback_data: never let an unknown color reach adjustStock.
+				alert = { text: 'Color de tóner inválido.', show_alert: true };
+			} else {
+				await handleStockAjusteColorTap(env, callbackQuery, letter, rest[0]);
 			}
 		} else if (kind === 'ks' && letter && rest[0]) {
 			if (!hasRole(role, ACTION_ROLE.crear)) {

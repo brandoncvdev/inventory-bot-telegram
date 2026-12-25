@@ -2352,8 +2352,10 @@ async function handleConfirmStockAjuste(env: Env, userId: string, chatId: number
 	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
 	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
 
-	const result = await adjustStock(accessToken, env.SHEET_ID, { ip, modelo, color: colorId, delta, fecha: todayInMexicoCity() });
+	// Clear the flow BEFORE the write: the delta is relative, so a double tap
+	// on Confirmar must not find the flow still pending and apply it twice.
 	await clearFlow(env.FLOW_KV, userId);
+	const result = await adjustStock(accessToken, env.SHEET_ID, { ip, modelo, color: colorId, delta, fecha: todayInMexicoCity() });
 	if (!result) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No pude ajustar ${label} de ${ip}: el stock quedaría en negativo. No cambié nada.`, {
 			reply_markup: keyboard([menuButtonRow()]),
@@ -3376,6 +3378,9 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 		} else if (kind === 'kx' && letter && rest[0]) {
 			if (!hasRole(role, ACTION_ROLE.editar)) {
 				alert = insufficientRoleAlert();
+			} else if (!TONER_COLOR_LABELS.some((c) => c.id === letter)) {
+				// Only reachable with hand-crafted callback_data: never let an unknown color reach adjustStock.
+				alert = { text: 'Color de tóner inválido.', show_alert: true };
 			} else {
 				await handleStockAjusteColorTap(env, callbackQuery, letter, rest[0]);
 			}

@@ -3639,6 +3639,26 @@ describe('telegram inventory bot webhook', () => {
 				});
 			}
 
+			it('Confirmar clears the flow before writing, so a double tap cannot apply the relative delta twice', async () => {
+				vi.mocked(getFlow).mockResolvedValue(confirmedAjusteFlow());
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 2, row: printerRow() });
+				vi.mocked(adjustStock).mockResolvedValue({ before: 3, after: 2 });
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
+
+				expect(vi.mocked(clearFlow).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(adjustStock).mock.invocationCallOrder[0]);
+			});
+
+			it('a forged kx callback with an unknown color is rejected before any read, flow or write', async () => {
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['kx', 'verde', IP])));
+
+				expect(calledMethods()).toEqual(['answerCallbackQuery']);
+				expect(bodyOf(0)).toMatchObject({ text: 'Color de tóner inválido.', show_alert: true });
+				expect(putFlow).not.toHaveBeenCalled();
+				expect(getGoogleAccessToken).not.toHaveBeenCalled();
+				expect(adjustStock).not.toHaveBeenCalled();
+			});
+
 			function confirmedAjusteFlow(): FlowState {
 				return ajusteFlow({ value: '-1 conteo físico', stockAjusteDelta: -1, stockAjusteMotivo: 'conteo físico' });
 			}

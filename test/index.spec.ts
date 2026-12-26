@@ -8,7 +8,7 @@ import { encodeCb } from '../src/telegram';
 import { clearFlow, getFlow, putFlow, type FlowState } from '../src/state';
 import { logAction } from '../src/audit';
 import { findAllTonerReadings, findTonerReadingsByIp, logTonerReading } from '../src/toner';
-import { addStock, adjustStock, consumeStock, countAvailable, findAllStockUnits, seedStockPorImpresora } from '../src/stock';
+import { addStock, adjustStock, consumeStock, countAvailable, findAllStockUnits } from '../src/stock';
 import {
 	createCorrectivoReport,
 	createLimpiezaReport,
@@ -69,7 +69,6 @@ vi.mock('../src/stock', async (importOriginal) => ({
 	countAvailable: vi.fn(),
 	consumeStock: vi.fn(),
 	findAllStockUnits: vi.fn(),
-	seedStockPorImpresora: vi.fn(),
 }));
 
 vi.mock('../src/reportes', async (importOriginal) => ({
@@ -320,7 +319,6 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(countAvailable).mockReset().mockResolvedValue({ total: 0, hasAnyRecord: false });
 		vi.mocked(consumeStock).mockReset().mockResolvedValue(true);
 		vi.mocked(findAllStockUnits).mockReset().mockResolvedValue([]);
-		vi.mocked(seedStockPorImpresora).mockReset();
 		vi.mocked(createTintaReport).mockReset().mockResolvedValue({ rowNumber: 2, row: [] });
 		vi.mocked(createLimpiezaReport).mockReset().mockResolvedValue({ rowNumber: 2, row: [] });
 		vi.mocked(createCorrectivoReport).mockReset().mockResolvedValue({ rowNumber: 2, row: [] });
@@ -1452,33 +1450,6 @@ describe('telegram inventory bot webhook', () => {
 		});
 	});
 
-	describe('/admin_fix_servidor_header (temporary, to be removed once confirmed)', () => {
-		it('reports and does not write when the header already matches', async () => {
-			vi.mocked(ensureHeader).mockResolvedValue({ before: 'ULTIMA ACTUALIZACION', wrote: false });
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_servidor_header'));
-
-			expect(ensureHeader).toHaveBeenCalledWith(
-				'fake-access-token',
-				testEnv.SHEET_ID,
-				expect.objectContaining({ id: 'servidor' }),
-				'ultima-actualizacion',
-			);
-			expect(calledMethods()).toEqual(['sendMessage']);
-			expect(bodyOf(0).text).toContain('Ya existía');
-		});
-
-		it('writes the header when missing and reports what it did', async () => {
-			vi.mocked(ensureHeader).mockResolvedValue({ before: '', wrote: true });
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_servidor_header'));
-
-			expect(calledMethods()).toEqual(['sendMessage']);
-			expect(bodyOf(0).text).toContain('No existía');
-			expect(bodyOf(0).text).toContain('la creé');
-		});
-	});
-
 	describe('Crear ip-libre', () => {
 		it('/nf sends a force_reply prompt and stores a create-kind flow', async () => {
 			fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 501 } }));
@@ -2187,149 +2158,6 @@ describe('telegram inventory bot webhook', () => {
 			expect(deleteRow).not.toHaveBeenCalled();
 			expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
 			expect(sentTexts()[0]).toBe('Eliminación cancelada.');
-		});
-	});
-
-	describe('/admin_fix_ip_libres_header (temporary, to be removed once confirmed)', () => {
-		it('reports and does not write when the header already matches', async () => {
-			vi.mocked(ensureHeader).mockResolvedValue({ before: 'ULTIMA ACTUALIZACION', wrote: false });
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_ip_libres_header'));
-
-			expect(ensureHeader).toHaveBeenCalledWith(
-				'fake-access-token',
-				testEnv.SHEET_ID,
-				expect.objectContaining({ id: 'ip-libre' }),
-				'ultima-actualizacion',
-			);
-			expect(calledMethods()).toEqual(['sendMessage']);
-			expect(bodyOf(0).text).toContain('Ya existía');
-		});
-
-		it('writes the header when missing and reports what it did', async () => {
-			vi.mocked(ensureHeader).mockResolvedValue({ before: '', wrote: true });
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_ip_libres_header'));
-
-			expect(calledMethods()).toEqual(['sendMessage']);
-			expect(bodyOf(0).text).toContain('No existía');
-			expect(bodyOf(0).text).toContain('la creé');
-		});
-	});
-
-	describe('/admin_fix_impresora_tipo_header (temporary, to be removed once confirmed)', () => {
-		it('reports and does not write when the header already matches', async () => {
-			vi.mocked(ensureHeader).mockResolvedValue({ before: 'TIPO', wrote: false });
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_impresora_tipo_header'));
-
-			expect(ensureHeader).toHaveBeenCalledWith(
-				'fake-access-token',
-				testEnv.SHEET_ID,
-				expect.objectContaining({ id: 'impresora' }),
-				'tipo',
-			);
-			expect(calledMethods()).toEqual(['sendMessage']);
-			expect(bodyOf(0).text).toContain('Ya existía');
-		});
-
-		it('writes the header when missing and reports what it did', async () => {
-			vi.mocked(ensureHeader).mockResolvedValue({ before: '', wrote: true });
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_impresora_tipo_header'));
-
-			expect(calledMethods()).toEqual(['sendMessage']);
-			expect(bodyOf(0).text).toContain('No existía');
-			expect(bodyOf(0).text).toContain('la creé');
-		});
-
-		it('requires admin, same as the other /admin_fix_* commands', async () => {
-			await runWebhook(telegramUpdate(222222222, 1, '/admin_fix_impresora_tipo_header'), undefined, envWithRoles('222222222:editor'));
-
-			expect(ensureHeader).not.toHaveBeenCalled();
-			expect(sentTexts()).toEqual(['No tienes permiso para esa acción.']);
-		});
-	});
-
-	describe('/admin_seed_stock_por_impresora (temporary, one-time data seed)', () => {
-		it('requires admin', async () => {
-			await runWebhook(telegramUpdate(222222222, 1, '/admin_seed_stock_por_impresora'), undefined, envWithRoles('222222222:editor'));
-
-			expect(seedStockPorImpresora).not.toHaveBeenCalled();
-			expect(sentTexts()).toEqual(['No tienes permiso para esa acción.']);
-		});
-
-		it('reports and does not write further when the tab already matches the per-printer header', async () => {
-			vi.mocked(seedStockPorImpresora).mockResolvedValue({ status: 'already-seeded' });
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_seed_stock_por_impresora'));
-
-			expect(seedStockPorImpresora).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID);
-			expect(calledMethods()).toEqual(['sendMessage']);
-			expect(bodyOf(0).text).toContain('ya está en el formato por impresora');
-		});
-
-		it('reports every printer row and its counts when the seed succeeds', async () => {
-			vi.mocked(seedStockPorImpresora).mockResolvedValue({
-				status: 'seeded',
-				rows: [
-					{ ip: '172.16.1.72', modelo: 'E73130', negro: 1, azul: 0, rosa: 0, amarillo: 0 },
-					{ ip: '172.16.1.203', modelo: 'X4300LX', negro: 0, azul: 0, rosa: 2, amarillo: 1 },
-				],
-			});
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_seed_stock_por_impresora'));
-
-			const text = bodyOf(0).text;
-			expect(text).toContain('172.16.1.72 (E73130): negro=1, azul=0, rosa=0, amarillo=0');
-			expect(text).toContain('172.16.1.203 (X4300LX): negro=0, azul=0, rosa=2, amarillo=1');
-			expect(text).toContain('2 impresora(s)');
-			expect(text).toContain('4 unidad(es)');
-		});
-	});
-
-	describe('/admin_seed_lecturas_toner (temporary, one-time data migration)', () => {
-		it('writes every historical reading via logTonerReading, tagged "Migración inicial", and reports the count', async () => {
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_seed_lecturas_toner'));
-
-			// 19 negro-only + 7 color readings from the brief.
-			expect(logTonerReading).toHaveBeenCalledTimes(26);
-			expect(logTonerReading).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
-				ip: '172.16.1.099',
-				negro: 80,
-				fecha: '2026-09-01',
-				capturadoPor: 'Migración inicial',
-			});
-			expect(logTonerReading).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID, {
-				ip: '172.16.1.028',
-				negro: 92,
-				azul: 32,
-				rosa: 27,
-				amarillo: 93,
-				fecha: '2026-08-10',
-				capturadoPor: 'Migración inicial',
-			});
-			expect(sentTexts()[0]).toContain('26');
-		});
-
-		it('reports failures instead of throwing when one row fails to write', async () => {
-			vi.mocked(logTonerReading)
-				.mockResolvedValueOnce(undefined)
-				.mockRejectedValueOnce(new Error('append failed'))
-				.mockResolvedValue(undefined);
-			vi.spyOn(console, 'error').mockImplementation(() => {});
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_seed_lecturas_toner'));
-
-			expect(sentTexts()[0]).toContain('25');
-			expect(sentTexts()[0]).toContain('1');
-		});
-
-		it('requires admin', async () => {
-			await runWebhook(telegramUpdate(222222222, 1, '/admin_seed_lecturas_toner'), undefined, envWithRoles('222222222:editor'));
-
-			expect(logTonerReading).not.toHaveBeenCalled();
-			expect(sentTexts()).toEqual(['No tienes permiso para esa acción.']);
 		});
 	});
 
@@ -6156,15 +5984,6 @@ describe('telegram inventory bot webhook', () => {
 	describe('role-based permissions', () => {
 		const INSUFFICIENT_ROLE = 'No tienes permiso para esa acción.';
 
-		it('a legacy bare user id (no ":role" suffix) is treated as admin and can use the admin-only /admin_fix_servidor_header command', async () => {
-			vi.mocked(ensureHeader).mockResolvedValue({ before: 'ULTIMA ACTUALIZACION', wrote: false });
-
-			await runWebhook(telegramUpdate(111111111, 1, '/admin_fix_servidor_header'), undefined, envWithRoles('111111111'));
-
-			expect(ensureHeader).toHaveBeenCalled();
-			expect(sentTexts()[0]).toContain('Ya existía');
-		});
-
 		it('a user listed with an unrecognized role string gets the same NOT_ALLOWED message as an unlisted user', async () => {
 			await runWebhook(telegramUpdate(444444444, 1, '/menu'), undefined, envWithRoles('444444444:bogus'));
 
@@ -6371,21 +6190,6 @@ describe('telegram inventory bot webhook', () => {
 			});
 		});
 
-		describe('/admin_fix_* temporary commands require admin', () => {
-			it('an editor gets the insufficient-role message for /admin_fix_servidor_header; ensureHeader is never called', async () => {
-				await runWebhook(telegramUpdate(222222222, 1, '/admin_fix_servidor_header'), undefined, envWithRoles('222222222:editor'));
-
-				expect(ensureHeader).not.toHaveBeenCalled();
-				expect(sentTexts()).toEqual([INSUFFICIENT_ROLE]);
-			});
-
-			it('a viewer gets the insufficient-role message for /admin_fix_ip_libres_header; ensureHeader is never called', async () => {
-				await runWebhook(telegramUpdate(333333333, 1, '/admin_fix_ip_libres_header'), undefined, envWithRoles('333333333:viewer'));
-
-				expect(ensureHeader).not.toHaveBeenCalled();
-				expect(sentTexts()).toEqual([INSUFFICIENT_ROLE]);
-			});
-		});
 	});
 
 	describe('audit log', () => {

@@ -19,8 +19,8 @@ export interface TonerReadingEntry {
 	capturadoPor: string;
 	/**
 	 * Overrides the FECHA cell (defaults to today in America/Mexico_City).
-	 * Not part of a live Crear flow's input -- it exists so the historical
-	 * seed (/admin_seed_lecturas_toner) can backdate real past readings.
+	 * Not part of a live Crear flow's input -- lets a caller backdate an
+	 * imported historical reading.
 	 */
 	fecha?: string;
 }

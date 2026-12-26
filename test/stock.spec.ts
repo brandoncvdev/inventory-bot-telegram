@@ -7,7 +7,6 @@ import {
 	stockForColor,
 	ensureStockSheet,
 	findAllStockUnits,
-	seedStockPorImpresora,
 	STOCK_SHEET_TITLE,
 } from '../src/stock';
 
@@ -325,50 +324,4 @@ describe('stock.ts', () => {
 		});
 	});
 
-	describe('seedStockPorImpresora (TEMPORARY, for /admin_seed_stock_por_impresora)', () => {
-		// The exact real data the project owner pasted (16 units, per-printer),
-		// which the seed hardcodes -- see the module's doc comment for why this
-		// isn't read from the live sheet.
-		it('seeds the exact real 16-unit dataset into 13 per-printer rows', async () => {
-			fetchSpy
-				.mockResolvedValueOnce(valuesResponse([['MODELO', 'COLOR', 'CANTIDAD', 'ULTIMA ACTUALIZACION']])) // already-migrated 4-col shape, not the new one
-				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }))
-				.mockResolvedValueOnce(jsonResponse({ spreadsheetId: SHEET_ID }));
-
-			const result = await seedStockPorImpresora(TOKEN, SHEET_ID);
-
-			expect(result.status).toBe('seeded');
-			if (result.status !== 'seeded') throw new Error('unreachable');
-			expect(result.rows).toHaveLength(13);
-
-			const byIp = Object.fromEntries(result.rows.map((r) => [r.ip, r]));
-			expect(byIp['172.16.1.72']).toEqual({ ip: '172.16.1.72', modelo: 'E73130', negro: 1, azul: 0, rosa: 0, amarillo: 0 });
-			expect(byIp['172.16.1.28']).toEqual({ ip: '172.16.1.28', modelo: 'X4300LX', negro: 0, azul: 1, rosa: 1, amarillo: 0 });
-			expect(byIp['172.16.1.203']).toEqual({ ip: '172.16.1.203', modelo: 'X4300LX', negro: 0, azul: 0, rosa: 2, amarillo: 1 });
-
-			const totalUnits = result.rows.reduce((sum, r) => sum + r.negro + r.azul + r.rosa + r.amarillo, 0);
-			expect(totalUnits).toBe(16);
-
-			const [clearUrl] = fetchSpy.mock.calls[1];
-			expect(clearUrl).toContain(':clear');
-			expect(clearUrl).toContain(encodeURIComponent("'Stock de Consumibles'!A1:Z1000"));
-			const writeBody = JSON.parse((fetchSpy.mock.calls[2][1] as RequestInit).body as string);
-			expect(writeBody.values[0]).toEqual(HEADER);
-			expect(writeBody.values).toHaveLength(14); // header + 13 rows
-			// Blank cells (not "0") for colors a printer never had, and the real
-			// original capture date (2026-09-14) -- not whatever day the seed
-			// happens to run on.
-			const row72 = writeBody.values.find((v: string[]) => v[0] === '172.16.1.72');
-			expect(row72).toEqual(['172.16.1.72', 'E73130', '1', '', '', '', '2026-09-14']);
-		});
-
-		it('is a no-op (no write) when the tab already matches the new 7-column header', async () => {
-			fetchSpy.mockResolvedValueOnce(valuesResponse([HEADER, ['172.16.1.72', 'E73130', '1', '', '', '', '2026-09-14']]));
-
-			const result = await seedStockPorImpresora(TOKEN, SHEET_ID);
-
-			expect(result).toEqual({ status: 'already-seeded' });
-			expect(fetchSpy).toHaveBeenCalledTimes(1);
-		});
-	});
 });

@@ -168,3 +168,6 @@ dist
 
 # local tooling cache (machine-specific, not project data)
 .atl/
+
+# local code-intelligence index
+.codegraph/

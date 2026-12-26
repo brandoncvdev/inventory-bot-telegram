@@ -17,7 +17,7 @@ import { EQUIPO_AREAS, findEquipoArea, nextNoControl, pickDireccion, type Equipo
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
 import { findAllTonerReadings, findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
-import { addStock, adjustStock, consumeStock, countAvailable, findAllStockUnits, seedStockPorImpresora, stockForColor } from './stock';
+import { addStock, adjustStock, consumeStock, countAvailable, findAllStockUnits, stockForColor } from './stock';
 import { buildTonerReportCsv, latestReadingByIp, stockByIp } from './tonerReport';
 import {
 	createCorrectivoReport,
@@ -111,7 +111,6 @@ const TONER_LABEL = 'Lecturas de Tóner';
 const TONER_CREAR_IP_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora:';
 const TONER_LISTAR_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora para ver su historial:';
 const LOW_TONER_THRESHOLD = 20;
-const TONER_SEED_CAPTURADO_POR = 'Migración inicial';
 
 // Reportes and Stock de Consumibles are, like Lecturas de Tóner, hand-rolled
 // rather than a DomainConfig (their own menu entries, own action selectors,
@@ -172,40 +171,6 @@ const REPORTE_AGREGAR_NUMERO_PROMPT = 'Escribe el # de reporte:';
 // from its Impresora row (same as everywhere else it's needed), never typed.
 // Cartridge color is then picked via buttons, filtered to the printer's TIPO,
 // so there's no free-text MODELO/COLOR/CANTIDAD to get wrong.
-
-// TEMPORARY: real historical readings from the user's legacy spreadsheet
-// (reviewed and approved for this one-time migration), consumed only by
-// /admin_seed_lecturas_toner. Remove alongside that command once the
-// migration is confirmed done. Already correctly split negro-only vs
-// full-color by construction -- no TIPO re-derivation needed here.
-const LECTURAS_TONER_SEED: { ip: string; negro: number; azul?: number; rosa?: number; amarillo?: number; fecha: string }[] = [
-	{ ip: '172.16.1.099', negro: 80, fecha: '2026-09-01' },
-	{ ip: '172.16.1.077', negro: 20, fecha: '2026-09-01' },
-	{ ip: '172.16.1.072', negro: 10, fecha: '2026-09-01' },
-	{ ip: '172.16.1.176', negro: 90, fecha: '2026-09-01' },
-	{ ip: '172.16.1.186', negro: 20, fecha: '2026-09-01' },
-	{ ip: '172.16.1.161', negro: 100, fecha: '2026-09-01' },
-	{ ip: '172.16.1.219', negro: 90, fecha: '2026-09-01' },
-	{ ip: '172.16.1.095', negro: 50, fecha: '2026-09-01' },
-	{ ip: '172.16.1.088', negro: 60, fecha: '2026-09-01' },
-	{ ip: '172.16.1.200', negro: 60, fecha: '2026-09-01' },
-	{ ip: '172.16.1.210', negro: 70, fecha: '2026-09-01' },
-	{ ip: '172.16.1.215', negro: 10, fecha: '2026-09-01' },
-	{ ip: '172.16.1.222', negro: 70, fecha: '2026-09-01' },
-	{ ip: '172.16.1.060', negro: 80, fecha: '2026-09-01' },
-	{ ip: '172.16.1.061', negro: 100, fecha: '2026-09-01' },
-	{ ip: '172.16.1.169', negro: 20, fecha: '2026-09-01' },
-	{ ip: '172.16.1.201', negro: 70, fecha: '2026-09-01' },
-	{ ip: '172.16.1.202', negro: 20, fecha: '2026-09-07' },
-	{ ip: '172.16.1.223', negro: 100, fecha: '2026-09-01' },
-	{ ip: '172.16.1.028', negro: 92, azul: 32, rosa: 27, amarillo: 93, fecha: '2026-08-10' },
-	{ ip: '172.16.1.086', negro: 96, azul: 37, rosa: 87, amarillo: 91, fecha: '2026-08-10' },
-	{ ip: '172.16.1.218', negro: 90, azul: 30, rosa: 30, amarillo: 75, fecha: '2026-08-10' },
-	{ ip: '172.16.1.203', negro: 47, azul: 79, rosa: 1, amarillo: 83, fecha: '2026-08-10' },
-	{ ip: '172.16.1.044', negro: 91, azul: 91, rosa: 99, amarillo: 93, fecha: '2026-08-10' },
-	{ ip: '172.16.1.170', negro: 10, azul: 90, rosa: 80, amarillo: 75, fecha: '2026-08-10' },
-	{ ip: '172.16.1.220', negro: 15, azul: 80, rosa: 99, amarillo: 55, fecha: '2026-08-10' },
-];
 
 function chunk<T>(items: T[], size: number): T[][] {
 	const rows: T[][] = [];
@@ -754,7 +719,8 @@ async function handleEquipoCrearPrompt(env: Env, userId: string, chatId: number,
 		return;
 	}
 
-	// One área per row: the full labels ("DOPS — Operaciones y Soporte") are too long to sit two abreast without Telegram truncating them.
+	// One área per row: the full labels ("DOPS — Operaciones y Soporte") are
+	// too long to sit two abreast without Telegram truncating them.
 	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EQUIPO_AREA_PROMPT, {
 		reply_markup: keyboard([
 			...EQUIPO_AREAS.map((area) => [button(`${area.prefix} — ${area.short}`, encodeCb(['ea', area.prefix]))]),
@@ -4053,124 +4019,7 @@ export default {
 		const command = parts[0];
 
 		try {
-			if (command === '/admin_fix_servidor_header') {
-				// TEMPORARY: confirms/creates the real "ULTIMA ACTUALIZACION" header
-				// in Servidores. Remove this branch once confirmed (see ensureHeader).
-				// Gated behind admin now that roles exist -- previously anyone in
-				// ALLOWED_USER_IDS at all could run it.
-				if (!hasRole(role, 'admin')) {
-					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
-				} else {
-					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-					const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS.servidor, 'ultima-actualizacion');
-					await sendMessage(
-						env.TELEGRAM_BOT_TOKEN,
-						chatId,
-						result.wrote
-							? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en D1 de Servidores.`
-							: `Ya existía: "${result.before}". No toqué nada.`,
-					);
-				}
-			} else if (command === '/admin_fix_ip_libres_header') {
-				// TEMPORARY: confirms/creates the real "ULTIMA ACTUALIZACION" header
-				// in IPs Libres (column B does not exist there yet). Remove this
-				// branch once confirmed (see ensureHeader and /admin_fix_servidor_header above).
-				// Gated behind admin now that roles exist, same as above.
-				if (!hasRole(role, 'admin')) {
-					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
-				} else {
-					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-					const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS['ip-libre'], 'ultima-actualizacion');
-					await sendMessage(
-						env.TELEGRAM_BOT_TOKEN,
-						chatId,
-						result.wrote
-							? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "ULTIMA ACTUALIZACION" en B1 de IPs Libres.`
-							: `Ya existía: "${result.before}". No toqué nada.`,
-					);
-				}
-			} else if (command === '/admin_fix_impresora_tipo_header') {
-				// TEMPORARY: confirms the "TIPO" header cell in Impresoras matches
-				// (it already exists with real B/N|COLOR data per the user -- this is
-				// read-only in that case, same as the other /admin_fix_* commands).
-				// Remove this branch once confirmed (see ensureHeader above).
-				if (!hasRole(role, 'admin')) {
-					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
-				} else {
-					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-					const result = await ensureHeader(accessToken, env.SHEET_ID, DOMAINS.impresora, 'tipo');
-					await sendMessage(
-						env.TELEGRAM_BOT_TOKEN,
-						chatId,
-						result.wrote
-							? `No existía (encontré: "${result.before || '(vacío)'}"), la creé: "TIPO" en H1 de Impresoras.`
-							: `Ya existía: "${result.before}". No toqué nada.`,
-					);
-				}
-			} else if (command === '/admin_seed_lecturas_toner') {
-				// TEMPORARY: one-time data migration. Writes each historical reading
-				// below (extracted from the user's legacy spreadsheet, already
-				// correctly split negro-only vs full-color) via logTonerReading,
-				// tagged as "Migración inicial" rather than a real user. Does not
-				// re-derive or validate TIPO -- the rows are written as given.
-				// Remove this branch once the migration is confirmed done.
-				if (!hasRole(role, 'admin')) {
-					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
-				} else {
-					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-					let writtenCount = 0;
-					let failedCount = 0;
-
-					for (const reading of LECTURAS_TONER_SEED) {
-						try {
-							await logTonerReading(accessToken, env.SHEET_ID, { ...reading, capturadoPor: TONER_SEED_CAPTURADO_POR });
-							writtenCount++;
-						} catch (err) {
-							console.error('Failed to seed toner reading:', reading.ip, err);
-							failedCount++;
-						}
-					}
-
-					await sendMessage(
-						env.TELEGRAM_BOT_TOKEN,
-						chatId,
-						`Escribí ${writtenCount} lectura(s) de tóner.${failedCount > 0 ? ` Fallaron ${failedCount}.` : ''}`,
-					);
-				}
-			} else if (command === '/admin_seed_stock_por_impresora') {
-				// TEMPORARY: one-time data seed. Writes "Stock de Consumibles" in the
-				// per-printer (IP) shape (IP, MODELO, NEGRO, AZUL, ROSA, AMARILLO,
-				// ULTIMA ACTUALIZACION) from the real, known-good original 16-unit
-				// dataset -- NOT a transformation of whatever is currently in the
-				// sheet, since an earlier migration already collapsed that data down
-				// to a per-MODELO+COLOR pool (losing which IP each unit belonged to).
-				// Idempotent: safe to run more than once (a no-op once already
-				// seeded). Remove this branch once run in production and confirmed.
-				// See seedStockPorImpresora's doc comment for the exact source data.
-				if (!hasRole(role, 'admin')) {
-					await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
-				} else {
-					const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
-					const result = await seedStockPorImpresora(accessToken, env.SHEET_ID);
-
-					if (result.status === 'already-seeded') {
-						await sendMessage(
-							env.TELEGRAM_BOT_TOKEN,
-							chatId,
-							'"Stock de Consumibles" ya está en el formato por impresora (IP, MODELO, NEGRO, AZUL, ROSA, AMARILLO, ULTIMA ACTUALIZACION). No hice ningún cambio.',
-						);
-					} else {
-						const totalUnidades = result.rows.reduce((sum, r) => sum + r.negro + r.azul + r.rosa + r.amarillo, 0);
-						const lines = [
-							`Sembré "Stock de Consumibles" en el formato por impresora: ${result.rows.length} impresora(s), ${totalUnidades} unidad(es) en total.`,
-							...result.rows.map(
-								(r) => `• ${r.ip} (${r.modelo}): negro=${r.negro}, azul=${r.azul}, rosa=${r.rosa}, amarillo=${r.amarillo}`,
-							),
-						];
-						await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, lines.join('\n'));
-					}
-				}
-			} else if (command === '/nt') {
+			if (command === '/nt') {
 				await handleTonerCrearPrompt(env, userId, chatId, role);
 			} else if (command === '/lt') {
 				await handleTonerListarPrompt(env, chatId, role);

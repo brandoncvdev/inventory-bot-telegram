@@ -13,7 +13,9 @@ import {
 	type FieldDef,
 } from './domains';
 import { findInsertionIndex, isValidIpv4 } from './ip';
-import { EQUIPO_AREAS, findEquipoArea, nextNoControl, pickDireccion, type EquipoArea } from './equipoControl';
+import { findEquipoArea, nextNoControl, pickDireccion, type EquipoArea } from './equipoControl';
+import { areasErrorMessage, loadEquipoAreas } from './areas';
+import { configureTimezone, resolveLowTonerThreshold, todayInTimezone } from './config';
 import { hasRole, parseUserRoles, type Role } from './roles';
 import { logAction } from './audit';
 import { findAllTonerReadings, findTonerReadingsByIp, isLowToner, logTonerReading } from './toner';
@@ -58,6 +60,10 @@ export interface Env {
 	WEBHOOK_SECRET: string;
 	SHEET_ID: string;
 	FLOW_KV: KVNamespace;
+	/** Optional IANA time zone for every date stamp (default America/Mexico_City, see config.ts). */
+	TIMEZONE?: string;
+	/** Optional low-toner warning threshold, a whole % from 0 to 100 (default 20, see config.ts). */
+	LOW_TONER_THRESHOLD?: string;
 }
 
 const DEPRECATION_NOTICE = 'Ese comando ya no existe. Usa /ce <no-control> o abre /menu.';
@@ -110,7 +116,6 @@ const TONER_LETTER = 't';
 const TONER_LABEL = 'Lecturas de Tóner';
 const TONER_CREAR_IP_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora:';
 const TONER_LISTAR_PROMPT = 'Escribe la IP, el último octeto, o el # de control de la impresora para ver su historial:';
-const LOW_TONER_THRESHOLD = 20;
 
 // Reportes and Stock de Consumibles are, like Lecturas de Tóner, hand-rolled
 // rather than a DomainConfig (their own menu entries, own action selectors,
@@ -129,7 +134,7 @@ const REPORTES_ACTUALIZAR_PROMPT = 'Escribe la IP, el último octeto, o el # de 
 // purely for this hand-rolled slash command, same spirit as toner's /nt /lt.
 const REPORTE_LEVANTAMIENTO_PROMPT = 'Escribe el # de reporte del proveedor:';
 // Levantamiento's FECHA is never asked -- it always defaults to today
-// (todayInMexicoCity()), the same "keep it simple" convention already used
+// (todayInTimezone()), the same "keep it simple" convention already used
 // everywhere else an autoStamp date is written (ip-libre, servidor): one
 // thing to type, not two, and nobody has ever needed to backdate a
 // levantamiento in practice. Entrega's date IS asked below, since it's
@@ -142,7 +147,7 @@ const REPORTE_ENTREGA_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 // tinta's levantamiento/entrega shape above, reusing REPORTE_ENTREGA_DATE_PATTERN's
 // validation convention for both. Only sent when the user taps "Escribir otra
 // fecha" on the date-decision screen (reporteFechaKeyboard) -- "Usar hoy"
-// skips typing entirely by feeding todayInMexicoCity() through the same reply
+// skips typing entirely by feeding todayInTimezone() through the same reply
 // handler, per live-testing feedback that the common case never needs typing.
 const REPORTE_INICIO_PROMPT = 'Escribe la fecha de inicio (visita del técnico) en YYYY-MM-DD:';
 const REPORTE_CIERRE_FECHA_PROMPT = 'Escribe la fecha de cierre en formato YYYY-MM-DD:';
@@ -479,10 +484,6 @@ async function handleEditar(env: Env, chatId: number, domain: DomainConfig, part
 	});
 }
 
-function todayInMexicoCity(): string {
-	return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Mexico_City' }).format(new Date());
-}
-
 async function extractSentMessageId(response: Response): Promise<number> {
 	const body = (await response.json()) as { result?: { message_id?: number } };
 	return body.result?.message_id ?? 0;
@@ -676,7 +677,7 @@ async function handleCrearReply(env: Env, userId: string, chatId: number, flow: 
 // ip-libre's single-prompt Crear above -- startCrear routes each domain's
 // "Crear" button / /n<letter> alias to the right one:
 //   1. inline Área picker (equipoCrearStage 'area', kind 'ea' carrying the
-//      EQUIPO_AREAS prefix) -- the tap assigns the next No. Control for that
+//      área prefix -- áreas come from the "Áreas" tab, see areas.ts) -- the tap assigns the next No. Control for that
 //      prefix (MAX + 1, see equipoControl.ts) and shows it; nobody types it.
 //   2. force_reply for the Usuario (stage 'usuario') -- rejected if empty.
 //   3. inline picker of every IP in IPs Libres (stage 'ip', paginated like
@@ -713,17 +714,40 @@ function equipoCrearAssignment(rows: string[][], area: EquipoArea): { noControl:
 	};
 }
 
+/** The deployment's áreas (the "Áreas" tab, or the demo ones when there is
+ * no such tab), or null after telling the user the tab is malformed. A broken
+ * tab never silently falls back to the demo áreas; with `endFlow` the pending
+ * equipoCrear flow is cleared too, so it can't continue on stale áreas. */
+async function equipoAreasOrReport(
+	env: Env,
+	accessToken: string,
+	userId: string,
+	chatId: number,
+	endFlow: boolean,
+): Promise<EquipoArea[] | null> {
+	const result = await loadEquipoAreas(accessToken, env.SHEET_ID);
+	if (result.ok) return result.areas;
+
+	if (endFlow) await clearFlow(env.FLOW_KV, userId);
+	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, areasErrorMessage(result.error), { reply_markup: keyboard([menuButtonRow()]) });
+	return null;
+}
+
 async function handleEquipoCrearPrompt(env: Env, userId: string, chatId: number, role: Role): Promise<void> {
 	if (!hasRole(role, ACTION_ROLE.crear)) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, INSUFFICIENT_ROLE);
 		return;
 	}
 
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const areas = await equipoAreasOrReport(env, accessToken, userId, chatId, false);
+	if (!areas) return;
+
 	// One área per row: the full labels ("DOPS — Operaciones y Soporte") are
 	// too long to sit two abreast without Telegram truncating them.
 	const promptResponse = await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, EQUIPO_AREA_PROMPT, {
 		reply_markup: keyboard([
-			...EQUIPO_AREAS.map((area) => [button(`${area.prefix} — ${area.short}`, encodeCb(['ea', area.prefix]))]),
+			...areas.map((area) => [button(`${area.prefix} — ${area.short}`, encodeCb(['ea', area.prefix]))]),
 			[button('❌ Cancelar', encodeCb(['x']))],
 			menuButtonRow(),
 		]),
@@ -749,14 +773,19 @@ async function handleEquipoCrearAreaTap(env: Env, callbackQuery: any, prefix: st
 	const userId = String(callbackQuery.from.id);
 	const chatId = callbackQuery.message.chat.id;
 	const flow = await getFlow(env.FLOW_KV, userId);
-	const area = findEquipoArea(prefix);
-	// A tap on an old picker (flow gone or already past this step) or a forged
-	// prefix both just bounce -- the área is only ever chosen once per flow.
-	if (flow?.kind !== 'equipoCrear' || flow.equipoCrearStage !== 'area' || !area) {
+	// A tap on an old picker (flow gone or already past this step) or a
+	// prefix that isn't (or no longer is) an área both just bounce -- the área
+	// is only ever chosen once per flow.
+	if (flow?.kind !== 'equipoCrear' || flow.equipoCrearStage !== 'area') {
 		return { text: EDIT_EXPIRED, show_alert: true };
 	}
 
 	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const areas = await equipoAreasOrReport(env, accessToken, userId, chatId, true);
+	if (!areas) return undefined;
+	const area = findEquipoArea(prefix, areas);
+	if (!area) return { text: EDIT_EXPIRED, show_alert: true };
+
 	const { rows } = await fetchRows(accessToken, env.SHEET_ID, DOMAINS.equipo);
 	const { noControl } = equipoCrearAssignment(rows, area);
 
@@ -869,13 +898,15 @@ async function handleEquipoCrearIpTap(env: Env, callbackQuery: any, ip: string):
 	const flow = await getEquipoCrearIpFlow(env, userId);
 	if (!flow) return { text: EDIT_EXPIRED, show_alert: true };
 
-	const area = findEquipoArea(flow.equipoCrearArea ?? '');
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const areas = await equipoAreasOrReport(env, accessToken, userId, chatId, true);
+	if (!areas) return undefined;
+	const area = findEquipoArea(flow.equipoCrearArea ?? '', areas);
 	if (!area) return { text: EDIT_EXPIRED, show_alert: true };
 
 	// Re-derived from fresh rows (rather than reusing flow.key) so the summary
 	// shows what Confirmar will actually write, even if another equipo of the
 	// same área was added while this user was typing the Usuario.
-	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	const { rows } = await fetchRows(accessToken, env.SHEET_ID, DOMAINS.equipo);
 	const { noControl, direccion } = equipoCrearAssignment(rows, area);
 	await putFlow(env.FLOW_KV, userId, { ...flow, key: noControl, value: ip });
@@ -899,16 +930,19 @@ async function handleConfirmEquipoCrear(env: Env, userId: string, chatId: number
 	const shownNoControl = flow.key;
 	const usuario = flow.equipoCrearUsuario!;
 	const ip = flow.value!;
-	const area = findEquipoArea(flow.equipoCrearArea ?? '');
+	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
+	const areas = await equipoAreasOrReport(env, accessToken, userId, chatId, true);
+	if (!areas) return undefined;
+	const area = findEquipoArea(flow.equipoCrearArea ?? '', areas);
 	if (!area) {
-		// Only a flow saved before the Área step existed can lack it -- there's
+		// A flow saved before the Área step existed lacks it, and an área
+		// removed from the "Áreas" tab meanwhile is gone -- either way there's
 		// no prefix to number from, so make the user start over.
 		await clearFlow(env.FLOW_KV, userId);
 		return { text: EDIT_EXPIRED, show_alert: true };
 	}
 	const restartRows = () => keyboard([[button('➕ Crear equipo', encodeCb(['a', aliasFor('crear', domain.id)]))], menuButtonRow()]);
 
-	const accessToken = await getGoogleAccessToken(env.GOOGLE_CLIENT_EMAIL, env.GOOGLE_PRIVATE_KEY);
 	// Race: someone else may have taken this IP (or deleted it) since the picker was shown.
 	const freeIp = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS['ip-libre'], ip);
 	if (!freeIp) {
@@ -1468,7 +1502,7 @@ async function handleConfirmCreate(env: Env, userId: string, chatId: number, flo
 	);
 	const rowNumber = insertionIndex + 2; // +1 for the header row, +1 for 1-indexing.
 
-	await insertRow(accessToken, env.SHEET_ID, domain, rowNumber, [newIp, todayInMexicoCity()]);
+	await insertRow(accessToken, env.SHEET_ID, domain, rowNumber, [newIp, todayInTimezone()]);
 	await logAction(accessToken, env.SHEET_ID, { userId, userLabel, action: 'crear', domain: domain.id, key: newIp, detail: newIp });
 	await clearFlow(env.FLOW_KV, userId);
 	await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `Agregué "${newIp}" a IPs libres.`, { reply_markup: keyboard([menuButtonRow()]) });
@@ -1588,7 +1622,7 @@ async function handleConfirmToner(env: Env, userId: string, chatId: number, flow
 	const flaggedColorIds: string[] = [];
 	for (const { id, label } of TONER_COLOR_LABELS) {
 		const value = values[id];
-		if (value !== undefined && isLowToner(value, LOW_TONER_THRESHOLD)) {
+		if (value !== undefined && isLowToner(value, resolveLowTonerThreshold(env.LOW_TONER_THRESHOLD))) {
 			const detail = typeof value === 'number' ? `está en ${value}%` : 'está bajo';
 			warnings.push(`⚠️ ${label} ${detail}, por debajo del umbral.`);
 			flaggedColorIds.push(id);
@@ -1648,7 +1682,7 @@ async function handleStockAgregarColorTap(env: Env, callbackQuery: any, colorId:
 	const printerFound = await findRowByKey(accessToken, env.SHEET_ID, DOMAINS.impresora, ip);
 	const modelo = printerFound?.row[MODELO_FIELD_INDEX] ?? '';
 
-	await addStock(accessToken, env.SHEET_ID, { ip, modelo, color: colorId, cantidad: 1, fecha: todayInMexicoCity() });
+	await addStock(accessToken, env.SHEET_ID, { ip, modelo, color: colorId, cantidad: 1, fecha: todayInTimezone() });
 	await logAction(accessToken, env.SHEET_ID, {
 		userId,
 		userLabel,
@@ -1702,7 +1736,7 @@ async function handleConfirmReporte(env: Env, userId: string, chatId: number, fl
 
 	if (flow.reporteStage === 'levantamiento') {
 		const numeroReporteProveedor = flow.value!;
-		const fecha = todayInMexicoCity();
+		const fecha = todayInTimezone();
 		await recordLevantamiento(accessToken, env.SHEET_ID, rowNumber, { fecha, numeroReporteProveedor });
 		await logAction(accessToken, env.SHEET_ID, {
 			userId,
@@ -1866,7 +1900,7 @@ async function handleConfirmFlow(env: Env, callbackQuery: any, role: Role): Prom
 	const currentValue = found.row[domain.fields.indexOf(field)] ?? '';
 	const updates: CellUpdate[] = [{ fieldId: flow.fieldId!, value: flow.value! }];
 	if (domain.autoStamp && domain.autoStamp.fieldId !== flow.fieldId) {
-		updates.push({ fieldId: domain.autoStamp.fieldId, value: todayInMexicoCity() });
+		updates.push({ fieldId: domain.autoStamp.fieldId, value: todayInTimezone() });
 	}
 
 	await updateCells(accessToken, env.SHEET_ID, domain, found.rowNumber, updates);
@@ -2060,7 +2094,7 @@ async function handleTonerInformePrompt(env: Env, chatId: number, role: Role): P
 	]);
 
 	const csv = buildTonerReportCsv(impresoraRows, latestReadingByIp(allReadings), stockByIp(allStockUnits));
-	const filename = `informe-toner-${todayInMexicoCity()}.csv`;
+	const filename = `informe-toner-${todayInTimezone()}.csv`;
 	await sendDocument(env.TELEGRAM_BOT_TOKEN, chatId, filename, csv, { caption: 'Informe de tóner' });
 }
 
@@ -2362,7 +2396,7 @@ async function handleConfirmStockAjuste(env: Env, userId: string, chatId: number
 	// Clear the flow BEFORE the write: the delta is relative, so a double tap
 	// on Confirmar must not find the flow still pending and apply it twice.
 	await clearFlow(env.FLOW_KV, userId);
-	const result = await adjustStock(accessToken, env.SHEET_ID, { ip, modelo, color: colorId, delta, fecha: todayInMexicoCity() });
+	const result = await adjustStock(accessToken, env.SHEET_ID, { ip, modelo, color: colorId, delta, fecha: todayInTimezone() });
 	if (!result) {
 		await sendMessage(env.TELEGRAM_BOT_TOKEN, chatId, `No pude ajustar ${label} de ${ip}: el stock quedaría en negativo. No cambié nada.`, {
 			reply_markup: keyboard([menuButtonRow()]),
@@ -3227,7 +3261,7 @@ async function beginReporteUpdate(env: Env, userId: string, chatId: number, ip: 
 	// at this point, only the date-decision buttons below, and no plain text
 	// reply reaches handleFlowReply without an active force_reply to quote.
 	await putFlow(env.FLOW_KV, userId, baseFlow);
-	const today = todayInMexicoCity();
+	const today = todayInTimezone();
 	await sendMessage(
 		env.TELEGRAM_BOT_TOKEN,
 		chatId,
@@ -3280,7 +3314,7 @@ async function handleReporteFechaHoyTap(env: Env, callbackQuery: any): Promise<v
 		return;
 	}
 
-	await handleReporteValueReply(env, userId, chatId, flow, todayInMexicoCity());
+	await handleReporteValueReply(env, userId, chatId, flow, todayInTimezone());
 }
 
 /** Tapping "Escribir otra fecha" on reporteFechaKeyboard -- sends the same
@@ -3941,6 +3975,7 @@ async function handleCallbackQuery(env: Env, callbackQuery: any): Promise<void> 
 
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
+		configureTimezone(env.TIMEZONE);
 		if (request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== env.WEBHOOK_SECRET) {
 			return new Response('Unauthorized', { status: 401 });
 		}

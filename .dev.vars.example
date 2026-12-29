@@ -22,3 +22,11 @@ WEBHOOK_SECRET=change-me
 
 # ID del Google Sheet (el valor entre /d/ y /edit en la URL)
 SHEET_ID=your-google-sheet-id
+
+# --- Opcionales (no son secretos; si faltan o son inválidos se usa el valor por defecto) ---
+
+# Zona horaria IANA para las fechas que escribe el bot. Por defecto: America/Mexico_City
+# TIMEZONE=America/Mexico_City
+
+# Umbral de tóner bajo: porcentaje entero de 0 a 100. Por defecto: 20
+# LOW_TONER_THRESHOLD=20

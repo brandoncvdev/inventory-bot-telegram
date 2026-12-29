@@ -1,3 +1,4 @@
+import { todayInTimezone } from './config';
 import { quoteSheetName } from './domains';
 
 export const REPORTES_SHEET_TITLE = 'Reportes';
@@ -86,12 +87,6 @@ export interface FoundReporteRow {
 	row: string[];
 }
 
-/** "YYYY-MM-DD" in America/Mexico_City -- see stock.ts's/toner.ts's copy of this same
- * small helper for why it isn't shared via import. */
-function todayInMexicoCity(): string {
-	return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Mexico_City' }).format(new Date());
-}
-
 /**
  * Confirms the "Reportes" tab exists, creating it (structure, not just a header cell)
  * if it doesn't. Idempotent and cheap to call before every create -- same shape as
@@ -177,7 +172,7 @@ async function appendReporteRow(accessToken: string, sheetId: string, row: strin
 export async function createTintaReport(accessToken: string, sheetId: string, entry: CreateTintaReportEntry): Promise<FoundReporteRow> {
 	const descripcion = `${entry.descripcion} (Modelo: ${entry.modelo})`;
 	const row = [
-		todayInMexicoCity(),
+		todayInTimezone(),
 		entry.ip,
 		'tinta',
 		entry.color,
@@ -212,7 +207,7 @@ export async function createLimpiezaReport(
 	sheetId: string,
 	entry: CreateLimpiezaReportEntry,
 ): Promise<FoundReporteRow> {
-	const row = [todayInMexicoCity(), entry.ip, 'limpieza', '', 'Limpieza G. y Mantenimiento', 'pendiente', '', entry.numeroReporte, '', ''];
+	const row = [todayInTimezone(), entry.ip, 'limpieza', '', 'Limpieza G. y Mantenimiento', 'pendiente', '', entry.numeroReporte, '', ''];
 	return appendReporteRow(accessToken, sheetId, row);
 }
 
@@ -236,7 +231,7 @@ export async function createCorrectivoReport(
 	sheetId: string,
 	entry: CreateCorrectivoReportEntry,
 ): Promise<FoundReporteRow> {
-	const row = [todayInMexicoCity(), entry.ip, 'correctivo', '', entry.detalle, 'pendiente', '', entry.numeroReporte, '', ''];
+	const row = [todayInTimezone(), entry.ip, 'correctivo', '', entry.detalle, 'pendiente', '', entry.numeroReporte, '', ''];
 	return appendReporteRow(accessToken, sheetId, row);
 }
 

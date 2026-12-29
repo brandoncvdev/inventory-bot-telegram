@@ -7,9 +7,10 @@ export interface EquipoArea {
 	short: string;
 }
 
-// The single source of truth for Equipos Crear's área picker. The prefix is
-// what gets stored in FlowState and stamped into the No. Control
-// (`${prefix}-${NNN}`); VIS is for visitors' equipos, not a real dirección.
+// Demo áreas for Equipos Crear's picker, used only when the spreadsheet has
+// no "Áreas" tab (see areas.ts) -- each deployment lists its real áreas there.
+// The prefix is what gets stored in FlowState and stamped into the No.
+// Control (`${prefix}-${NNN}`); VIS is for visitors' equipos.
 export const EQUIPO_AREAS: readonly EquipoArea[] = [
 	{ prefix: 'DA', name: 'Dirección Administrativa', short: 'Administrativa' },
 	{ prefix: 'DG', name: 'Dirección General', short: 'General' },
@@ -21,8 +22,8 @@ export const EQUIPO_AREAS: readonly EquipoArea[] = [
 	{ prefix: 'VIS', name: 'Visitante', short: 'Visitante' },
 ];
 
-export function findEquipoArea(prefix: string): EquipoArea | undefined {
-	return EQUIPO_AREAS.find((area) => area.prefix === prefix);
+export function findEquipoArea(prefix: string, areas: readonly EquipoArea[] = EQUIPO_AREAS): EquipoArea | undefined {
+	return areas.find((area) => area.prefix === prefix);
 }
 
 /** The numeric part of a No. Control belonging to `prefix`, or null when it

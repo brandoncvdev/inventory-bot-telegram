@@ -24,7 +24,7 @@ deployment configures its own. Áreas come from a sheet tab; timezone and thresh
 
 ## Tasks
 
-- T1 — S1-S6 implementation + tests + README — gentle-ai-worker (context backstop) — commit: pending
+- T1 — S1-S6 implementation + tests + README — gentle-ai-worker (context backstop) + parent fix (400 only when 'Unable to parse range') — commit: cb02e10 (796 tests pass)
 
 ## Log
 

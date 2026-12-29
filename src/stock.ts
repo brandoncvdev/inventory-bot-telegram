@@ -1,3 +1,4 @@
+import { todayInTimezone } from './config';
 import { quoteSheetName } from './domains';
 
 export const STOCK_SHEET_TITLE = 'Stock de Consumibles';
@@ -39,13 +40,6 @@ export interface StockAvailability {
 	 * apart from "stock was configured but is currently 0" (total=0, still
 	 * worth surfacing). */
 	hasAnyRecord: boolean;
-}
-
-/** "YYYY-MM-DD" in America/Mexico_City -- a small local helper rather than importing
- * index.ts's private todayInMexicoCity (circular import) or reusing another module's
- * as-is, same reasoning as toner.ts's own copy of this helper. */
-function todayInMexicoCity(): string {
-	return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Mexico_City' }).format(new Date());
 }
 
 /**
@@ -290,7 +284,7 @@ export async function consumeStock(accessToken: string, sheetId: string, ip: str
 		{ range: `${quoteSheetName(STOCK_SHEET_TITLE)}!${colorColumn}${found.rowNumber}`, values: [[String(currentCantidad - 1)]] },
 		{
 			range: `${quoteSheetName(STOCK_SHEET_TITLE)}!${COL.ULTIMA_ACTUALIZACION}${found.rowNumber}`,
-			values: [[todayInMexicoCity()]],
+			values: [[todayInTimezone()]],
 		},
 	];
 

@@ -1,3 +1,4 @@
+import { todayInTimezone } from './config';
 import { quoteSheetName } from './domains';
 
 export const TONER_SHEET_TITLE = 'Lecturas de Tóner';
@@ -18,20 +19,11 @@ export interface TonerReadingEntry {
 	amarillo?: number;
 	capturadoPor: string;
 	/**
-	 * Overrides the FECHA cell (defaults to today in America/Mexico_City).
+	 * Overrides the FECHA cell (defaults to today in the configured TIMEZONE).
 	 * Not part of a live Crear flow's input -- lets a caller backdate an
 	 * imported historical reading.
 	 */
 	fecha?: string;
-}
-
-/** "YYYY-MM-DD" in America/Mexico_City -- a small local helper rather than
- * importing index.ts's private todayInMexicoCity (which would be a circular
- * import) or audit.ts's nowInMexicoCity (which also stamps a time, and this
- * column is date-only), same reasoning as audit.ts's own nowInMexicoCity
- * comment for not reusing index.ts's version as-is. */
-function todayInMexicoCity(): string {
-	return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Mexico_City' }).format(new Date());
 }
 
 /**
@@ -84,7 +76,7 @@ export async function logTonerReading(accessToken: string, sheetId: string, entr
 	await ensureTonerSheet(accessToken, sheetId);
 
 	const row = [
-		entry.fecha ?? todayInMexicoCity(),
+		entry.fecha ?? todayInTimezone(),
 		entry.ip,
 		String(entry.negro),
 		entry.azul !== undefined ? String(entry.azul) : '',

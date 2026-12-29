@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ensureAuditSheet, logAction, nowInMexicoCity, type AuditLogEntry } from '../src/audit';
+import { ensureAuditSheet, logAction, type AuditLogEntry } from '../src/audit';
+import { nowInTimezone } from '../src/config';
 
 const TOKEN = 'fake-access-token';
 const SHEET_ID = 'test-sheet-id';
@@ -36,9 +37,9 @@ describe('audit.ts', () => {
 		vi.restoreAllMocks();
 	});
 
-	describe('nowInMexicoCity', () => {
-		it('formats as "YYYY-MM-DD HH:mm" in the America/Mexico_City timezone', () => {
-			expect(nowInMexicoCity()).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+	describe('nowInTimezone (FECHA stamp)', () => {
+		it('formats as "YYYY-MM-DD HH:mm" in the configured timezone (default America/Mexico_City)', () => {
+			expect(nowInTimezone()).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
 		});
 	});
 

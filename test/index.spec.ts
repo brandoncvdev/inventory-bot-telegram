@@ -7,6 +7,8 @@ import { DOMAINS, keyIndexOf, type DomainId } from '../src/domains';
 import { encodeCb } from '../src/telegram';
 import { clearFlow, getFlow, putFlow, type FlowState } from '../src/state';
 import { logAction } from '../src/audit';
+import { loadEquipoAreas } from '../src/areas';
+import { EQUIPO_AREAS } from '../src/equipoControl';
 import { findAllTonerReadings, findTonerReadingsByIp, logTonerReading } from '../src/toner';
 import { addStock, adjustStock, consumeStock, countAvailable, findAllStockUnits } from '../src/stock';
 import {
@@ -40,6 +42,12 @@ vi.mock('../src/sheets', () => ({
 
 vi.mock('../src/audit', () => ({
 	logAction: vi.fn(),
+}));
+
+vi.mock('../src/areas', async (importOriginal) => ({
+	// Only the sheet read is mocked; the message builder stays real.
+	...(await importOriginal<typeof import('../src/areas')>()),
+	loadEquipoAreas: vi.fn(),
 }));
 
 vi.mock('../src/toner', () => ({
@@ -89,6 +97,8 @@ vi.mock('../src/reportes', async (importOriginal) => ({
 }));
 
 const IncomingRequest = Request<unknown, IncomingRequestCfProperties>;
+
+const DEMO_AREAS = { ok: true as const, areas: [...EQUIPO_AREAS] };
 
 const testEnv: Env = {
 	GOOGLE_CLIENT_EMAIL: 'test-bot@test-project.iam.gserviceaccount.com',
@@ -311,6 +321,8 @@ describe('telegram inventory bot webhook', () => {
 		vi.mocked(putFlow).mockReset();
 		vi.mocked(clearFlow).mockReset();
 		vi.mocked(logAction).mockReset().mockResolvedValue(undefined);
+		// No "Áreas" tab by default -> the demo áreas, exactly as before the tab existed.
+		vi.mocked(loadEquipoAreas).mockReset().mockResolvedValue(DEMO_AREAS);
 		vi.mocked(logTonerReading).mockReset().mockResolvedValue(undefined);
 		vi.mocked(findTonerReadingsByIp).mockReset().mockResolvedValue([]);
 		vi.mocked(findAllTonerReadings).mockReset().mockResolvedValue([]);
@@ -1547,6 +1559,32 @@ describe('telegram inventory bot webhook', () => {
 			expect(bodyOf(0).reply_markup.inline_keyboard.flat()).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
 		});
 
+		describe('FECHA stamp time zone', () => {
+			// 03:30 UTC on Mar 10 is still Mar 9 in Mexico City (UTC-6).
+			const NOW = new Date('2026-03-10T03:30:00Z');
+
+			beforeEach(() => {
+				vi.useFakeTimers({ toFake: ['Date'] });
+				vi.setSystemTime(NOW);
+				vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow({ value: '10.0.0.10' }));
+				vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [] });
+			});
+
+			afterEach(() => {
+				vi.useRealTimers();
+			});
+
+			it.each<[string, string | undefined, string]>([
+				['no TIMEZONE (default America/Mexico_City)', undefined, '2026-03-09'],
+				['TIMEZONE=UTC', 'UTC', '2026-03-10'],
+				['an invalid TIMEZONE (falls back to the default)', 'Nope/Nowhere', '2026-03-09'],
+			])('with %s the auto-stamped date follows it', async (_label, timezone, expected) => {
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])), undefined, { ...testEnv, TIMEZONE: timezone });
+
+				expect(vi.mocked(insertRow).mock.calls[0][4]).toEqual(['10.0.0.10', expected]);
+			});
+		});
+
 		it('Confirmar inserts at index 0 (row 2) when the new IP is the new minimum', async () => {
 			vi.mocked(getFlow).mockResolvedValue(pendingCreateFlow({ value: '10.0.0.1' }));
 			vi.mocked(fetchRows).mockResolvedValue({ header: [], rows: [['10.0.0.5', '2026-01-01']] });
@@ -1642,6 +1680,149 @@ describe('telegram inventory bot webhook', () => {
 			expect(calledMethods()).toEqual(['answerCallbackQuery']);
 			expect(bodyOf(0).text).toBe('No tienes permiso para esa acción.');
 			expect(putFlow).not.toHaveBeenCalled();
+		});
+
+		describe('áreas from the "Áreas" tab', () => {
+			const SHEET_AREAS = [
+				{ prefix: 'ADM', name: 'Dirección de Ejemplo', short: 'Ejemplo' },
+				{ prefix: 'OPS', name: 'Operaciones Demo', short: 'Operaciones' },
+			];
+			const TAB_ERROR = 'la fila 3 no tiene NOMBRE';
+			const TAB_ERROR_MESSAGE = `La pestaña "Áreas" tiene un problema: ${TAB_ERROR}. Corrígela en la hoja y vuelve a intentar.`;
+
+			function useSheetAreas() {
+				vi.mocked(loadEquipoAreas).mockResolvedValue({ ok: true, areas: SHEET_AREAS });
+			}
+
+			function useBrokenTab() {
+				vi.mocked(loadEquipoAreas).mockResolvedValue({ ok: false, error: TAB_ERROR });
+			}
+
+			it('/ne builds the picker from the tab, in row order ("PREFIJO — ETIQUETA")', async () => {
+				useSheetAreas();
+				fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, result: { message_id: 901 } }));
+
+				await runWebhook(telegramUpdate(111111111, 1, '/ne'));
+
+				expect(loadEquipoAreas).toHaveBeenCalledWith('fake-access-token', testEnv.SHEET_ID);
+				expect(bodyOf(0).text).toBe(AREA_PROMPT);
+				expect(bodyOf(0).reply_markup.inline_keyboard).toEqual([
+					[{ text: 'ADM — Ejemplo', callback_data: encodeCb(['ea', 'ADM']) }],
+					[{ text: 'OPS — Operaciones', callback_data: encodeCb(['ea', 'OPS']) }],
+					[{ text: '❌ Cancelar', callback_data: encodeCb(['x']) }],
+					[{ text: '◀ Menú', callback_data: encodeCb(['m']) }],
+				]);
+				expect(putFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111', expect.objectContaining({ equipoCrearStage: 'area' }));
+			});
+
+			it('tapping a tab área numbers the No. Control from its PREFIJO (MAX+1)', async () => {
+				useSheetAreas();
+				vi.mocked(getFlow).mockResolvedValue(pendingEquipoCrearFlow());
+				mockFetchRowsByDomain({ equipo: [equipoRow({ 'no-control': 'ADM-007' }), equipoRow({ 'no-control': 'OPS-020' })] });
+
+				await runWebhook(telegramCallback(111111111, 1, 901, encodeCb(['ea', 'ADM'])));
+
+				expect(bodyOf(0).text).toBe(`No. Control asignado: ADM-008\n${USUARIO_PROMPT}`);
+				expect(putFlow).toHaveBeenCalledWith(
+					testEnv.FLOW_KV,
+					'111111111',
+					expect.objectContaining({ key: 'ADM-008', equipoCrearArea: 'ADM', equipoCrearStage: 'usuario' }),
+				);
+			});
+
+			it('a demo prefix that is not in the tab is rejected as expired', async () => {
+				useSheetAreas();
+				vi.mocked(getFlow).mockResolvedValue(pendingEquipoCrearFlow());
+
+				await runWebhook(telegramCallback(111111111, 1, 901, encodeCb(['ea', 'DPF'])));
+
+				expect(calledMethods()).toEqual(['answerCallbackQuery']);
+				expect(bodyOf(0).text).toBe(EXPIRED);
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it("the summary and the written row use the tab's NOMBRE as the DIRECCION fallback", async () => {
+				useSheetAreas();
+				const flow = pendingEquipoCrearFlow({
+					key: 'OPS-001',
+					equipoCrearArea: 'OPS',
+					equipoCrearStage: 'ip',
+					equipoCrearUsuario: 'Juan',
+					promptMessageId: 903,
+				});
+				vi.mocked(getFlow).mockResolvedValue(flow);
+				mockFetchRowsByDomain({ equipo: [] });
+
+				await runWebhook(telegramCallback(111111111, 1, 903, encodeCb(['ei', '10.0.0.5'])));
+
+				expect(bodyOf(0).text).toContain('Área: OPS — Operaciones Demo\nDirección: Operaciones Demo\nNo. Control: OPS-001');
+
+				vi.mocked(getFlow).mockResolvedValue({ ...flow, value: '10.0.0.5' });
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 4, row: ['10.0.0.5', '2026-01-01'] });
+
+				await runWebhook(telegramCallback(111111111, 1, 904, encodeCb(['y'])));
+
+				const values = vi.mocked(insertRow).mock.calls[0][4];
+				expect(values[4]).toBe('Operaciones Demo');
+				expect(values[6]).toBe('OPS-001');
+			});
+
+			it('a broken tab at /ne explains the problem and starts no flow (no demo fallback)', async () => {
+				useBrokenTab();
+
+				await runWebhook(telegramUpdate(111111111, 1, '/ne'));
+
+				expect(sentTexts()).toEqual([TAB_ERROR_MESSAGE]);
+				expect(bodyOf(0).reply_markup.inline_keyboard.flat()).toEqual([{ text: '◀ Menú', callback_data: encodeCb(['m']) }]);
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('a broken tab at the área tap explains the problem and ends the flow', async () => {
+				useBrokenTab();
+				vi.mocked(getFlow).mockResolvedValue(pendingEquipoCrearFlow());
+
+				await runWebhook(telegramCallback(111111111, 1, 901, encodeCb(['ea', 'DPF'])));
+
+				expect(sentTexts()[0]).toBe(TAB_ERROR_MESSAGE);
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(putFlow).not.toHaveBeenCalled();
+				expect(fetchRows).not.toHaveBeenCalled();
+			});
+
+			it('a broken tab at the IP pick explains the problem and ends the flow', async () => {
+				useBrokenTab();
+				vi.mocked(getFlow).mockResolvedValue(
+					pendingEquipoCrearFlow({ key: 'DPF-021', equipoCrearArea: 'DPF', equipoCrearStage: 'ip', equipoCrearUsuario: 'Juan' }),
+				);
+
+				await runWebhook(telegramCallback(111111111, 1, 903, encodeCb(['ei', '10.0.0.5'])));
+
+				expect(sentTexts()[0]).toBe(TAB_ERROR_MESSAGE);
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(putFlow).not.toHaveBeenCalled();
+			});
+
+			it('a broken tab at Confirmar explains the problem, ends the flow and writes nothing', async () => {
+				useBrokenTab();
+				vi.mocked(getFlow).mockResolvedValue(
+					pendingEquipoCrearFlow({
+						key: 'DPF-021',
+						equipoCrearArea: 'DPF',
+						equipoCrearStage: 'ip',
+						equipoCrearUsuario: 'Juan',
+						value: '10.0.0.5',
+					}),
+				);
+				vi.mocked(findRowByKey).mockResolvedValue({ rowNumber: 4, row: ['10.0.0.5', '2026-01-01'] });
+
+				await runWebhook(telegramCallback(111111111, 1, 904, encodeCb(['y'])));
+
+				expect(sentTexts()[0]).toBe(TAB_ERROR_MESSAGE);
+				expect(clearFlow).toHaveBeenCalledWith(testEnv.FLOW_KV, '111111111');
+				expect(insertRow).not.toHaveBeenCalled();
+				expect(deleteRow).not.toHaveBeenCalled();
+				expect(logAction).not.toHaveBeenCalled();
+			});
 		});
 
 		describe('Área step', () => {
@@ -2579,6 +2760,30 @@ describe('telegram inventory bot webhook', () => {
 				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])));
 
 				expect(sentTexts()[0]).not.toContain('⚠️');
+			});
+
+			it('LOW_TONER_THRESHOLD replaces the default threshold (40 -> 30% warns)', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '30' }));
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])), undefined, { ...testEnv, LOW_TONER_THRESHOLD: '40' });
+
+				expect(sentTexts()[0]).toContain('⚠️ Negro está en 30%, por debajo del umbral.');
+			});
+
+			it('LOW_TONER_THRESHOLD can also lower the threshold (10 -> 15% does not warn)', async () => {
+				vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])), undefined, { ...testEnv, LOW_TONER_THRESHOLD: '10' });
+
+				expect(sentTexts()[0]).not.toContain('⚠️');
+			});
+
+			it.each(['abc', '-5', '150'])('an invalid LOW_TONER_THRESHOLD (%j) falls back to 20', async (raw) => {
+				vi.mocked(getFlow).mockResolvedValue(pendingTonerValuesFlow({ value: '15' }));
+
+				await runWebhook(telegramCallback(111111111, 1, 60, encodeCb(['y'])), undefined, { ...testEnv, LOW_TONER_THRESHOLD: raw });
+
+				expect(sentTexts()[0]).toContain('⚠️ Negro está en 15%, por debajo del umbral.');
 			});
 
 			it('the confirmation offers "Agregar otra lectura" (reusing the tc kind) so a batch of printers doesn\'t need the menu each time', async () => {

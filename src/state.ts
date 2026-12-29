@@ -67,7 +67,7 @@ export type ReporteStage = 'levantamiento' | 'entrega' | 'inicio' | 'cierre' | '
 export type ReporteCrearStage = 'ip' | 'detalle' | 'numero';
 
 /** Which step of the Equipos "Crear" flow is in progress (kind 'equipoCrear'
- * only): 'area' is an inline button picker of EQUIPO_AREAS (tapping one
+ * only): 'area' is an inline button picker of the áreas (tapping one
  * assigns the next No. Control for its prefix); 'usuario' is a force_reply
  * step; 'ip' is an inline button picker listing the rows of IPs Libres
  * (tapping one fills `value` and shows the Confirmar/Cancelar summary). */

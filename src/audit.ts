@@ -1,3 +1,4 @@
+import { nowInTimezone } from './config';
 import { quoteSheetName } from './domains';
 
 const AUDIT_SHEET_TITLE = 'Auditoría';
@@ -11,24 +12,6 @@ export interface AuditLogEntry {
 	domain: string;
 	key: string;
 	detail: string;
-}
-
-/** "YYYY-MM-DD HH:mm" in America/Mexico_City -- an audit log needs more than
- * the day-granularity of index.ts's todayInMexicoCity(), so this is a small
- * new helper rather than reusing that one as-is. */
-export function nowInMexicoCity(): string {
-	const parts = new Intl.DateTimeFormat('en-CA', {
-		timeZone: 'America/Mexico_City',
-		year: 'numeric',
-		month: '2-digit',
-		day: '2-digit',
-		hour: '2-digit',
-		minute: '2-digit',
-		hour12: false,
-	}).formatToParts(new Date());
-
-	const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
-	return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}`;
 }
 
 /**
@@ -87,7 +70,7 @@ export async function logAction(accessToken: string, sheetId: string, entry: Aud
 	try {
 		await ensureAuditSheet(accessToken, sheetId);
 
-		const row = [nowInMexicoCity(), entry.userLabel, entry.action, entry.domain, entry.key, entry.detail];
+		const row = [nowInTimezone(), entry.userLabel, entry.action, entry.domain, entry.key, entry.detail];
 		const res = await fetch(
 			`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${encodeURIComponent(AUDIT_RANGE)}:append?valueInputOption=USER_ENTERED`,
 			{
